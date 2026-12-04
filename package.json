@@ -2,9 +2,9 @@
   "name": "guildhall",
   "private": true,
   "type": "module",
-  "workspaces": ["packages/*", "agent"],
+  "workspaces": ["packages/*", "agent", "web"],
   "scripts": {
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b && npm run typecheck -w web",
     "agent": "tsc -b && npm run dev -w agent",
     "contracts:test": "cd contracts && forge test -vv",
     "test": "npm test --workspaces --if-present"

@@ -83,7 +83,14 @@ export function verifyControl(s: SignedControl, o: VerifyOpts): Promise<RoomMsgC
   return verify("RoomControl", s.message, s.signature, o);
 }
 
-/** Every message a browser sends on WS /rooms/<name>. Task 8 shapes (lead.*, credit, release) are provisional. */
+/**
+ * Every message a browser sends on WS /rooms/<name>. Escrow messages are signed with `escrowDomain`
+ * (GuildEscrowRelay address, TACHI_SALT, Sepolia chain id); the server relays them.
+ *   lead.accept  the invited lead's AcceptLead for the pending job (roomNode, client, leadBps from the draft)
+ *   credit       the lead's Credit; the steerer must be an approved member (their certName gets the points)
+ *   release      the lead's Release (approve or reject)
+ *   lead.change  the client's SetEvaluator plus the new lead's AcceptLead
+ */
 export type ClientMsg =
   | { type: "hello"; address: Address }
   | { type: "steer"; steer: SignedSteer }
@@ -91,7 +98,7 @@ export type ClientMsg =
   | { type: "member.added"; certName: string }
   | { type: "control"; control: SignedControl }
   | { type: "lead.accept"; leadSig: Hex; leadNonce: bigint; leadExpiry: bigint }
-  | { type: "credit"; credit: Credit; sig: Hex; certName: string }
+  | { type: "credit"; credit: Credit; sig: Hex }
   | { type: "release"; release: Release; sig: Hex }
   | { type: "lead.change"; setEvaluator: SetEvaluator; sig: Hex; accept: AcceptLead; leadSig: Hex };
 
@@ -117,11 +124,15 @@ export type ServerEvent =
   | E<"playbook.lesson", { id: number; rule: string; from: string }>
   | E<"apply.received", { certName: string; wallet: Address }>
   | E<"member.approved", { certName: string; wallet: Address; member: string }>
-  // Task 8 (provisional)
-  | E<"lead.invited", { lead: Address }>
-  | E<"job.funded", { jobId: string; tx: string }>
-  | E<"steer.credited", { certName: string; points: number; tx: string }>
+  // Escrow (relayed). relay.failed changes no state: the same signed message can be retried.
+  | E<"lead.invited", { lead: Address; client: Address }>
+  /** reconciled: our tx reverted but the job exists (someone submitted the signed call first). */
+  | E<"job.funded", { jobId: string; tx: string; reconciled?: true }>
+  | E<"steer.credited", { certName: string; steerer: Address; points: number; tx: string }>
   | E<"score.updated", { certName: string; score: number }>
-  | E<"job.approved" | "job.rejected", { tx: string }>
+  /** The on-chain credit stands; only the guild.score write failed. */
+  | E<"score.failed", { certName: string; points: number; reason: string }>
+  | E<"job.approved" | "job.rejected", { jobId: string; tx: string }>
   | E<"lead.changed", { lead: Address; tx: string }>
-  | E<"relay.failed", { action: string; reason: string; tx?: string }>;
+  /** reason "unavailable" (no relay configured) goes to the sender only. */
+  | E<"relay.failed", { action: "createJob" | "credit" | "release" | "setEvaluator"; reason: "rpc" | "reverted" | "timeout" | "unavailable"; tx?: string }>;

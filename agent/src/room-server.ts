@@ -4,7 +4,14 @@
  *   GET  /targets                 audit targets (contracts/src/demo/*.sol)
  *   GET  /rooms/<ens-name>/state  RoomState for catch-up: history, applications, pending, paused, presence
  *   POST /jobs { room, jobId, target }   start an audit (target must be in GET /targets)
+ *   POST /jobs/draft { room, req, clientSig, permit, client? }   a client's signed CreateJob + permit;
+ *                                 stored as `pending` until the named lead accepts (event lead.invited)
  *   WS   /rooms/<ens-name>        live feed; ClientMsg in, ServerEvent out (see @guildhall/steer room.ts)
+ *
+ * Escrow decisions (lead.accept, credit, release, lead.change) are signed by users and relayed to
+ * GuildEscrowRelay. The server checks each signer's role first (so junk never reaches the chain),
+ * but the contract re-checks everything: the server delivers, it never decides. A relay failure is
+ * broadcast as relay.failed and changes no state, so the same signed message can be retried.
  *
  * A steer must pass: EIP-712 signature, text hash, expiry, nonce, room, live ENS role (certification
  * resolves to the signer and meets the room's skill/score), AND membership (alice.<room> resolves to the
@@ -16,11 +23,23 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, WebSocket } from "ws";
-import { getAddress, isAddress, type Address, type PublicClient } from "viem";
-import { normalize } from "viem/ens";
+import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient } from "viem";
+import { namehash, normalize } from "viem/ens";
 import { CERT_PARENT, cached, isMember, meets, memberName, readCertification, readRoom, roleIn, type RoomRules } from "@guildhall/ens";
 import {
+  escrowDomain,
   memoryNonceStore,
+  recoverAcceptLead,
+  recoverCreateJob,
+  recoverCredit,
+  recoverRelease,
+  recoverSetEvaluator,
+  type AcceptLead,
+  type CreateJobReq,
+  type Credit,
+  type PermitSig,
+  type Release,
+  type SetEvaluator,
   verifyApply,
   verifyControl,
   verifySteer,
@@ -31,7 +50,9 @@ import {
 import { audit, checkSteer, type Emit, type Finding, type SteerVerdict, type WaitIfPaused } from "./audit.js";
 import { addLesson } from "./playbook.js";
 import { isTarget, listTargets } from "./targets.js";
-import type { RoomEvent, RoomState, Store } from "./store.js";
+import type { PendingJob, RoomEvent, RoomState, Store } from "./store.js";
+import { RelayError, type EscrowRelay } from "./relay.js";
+import { isPoints, type ScoreWriter } from "./scores.js";
 
 /** The server always passes waitIfPaused, so a runner can rely on it. */
 export type AgentRunner = {
@@ -43,10 +64,12 @@ export type AgentRunner = {
 export type RoomServerDeps = {
   ens: PublicClient;
   store: Store;
-  /** Task 8: EscrowRelay. Unused until then. */
-  relay?: unknown;
-  /** Task 8: ScoreWriter. Unused until then. */
-  scores?: unknown;
+  /** Relays signed escrow decisions. Absent: those flows reply relay.failed { reason: "unavailable" }. */
+  relay?: EscrowRelay;
+  /** Writes guild.score after a credit. Absent: credits still relay, then score.failed. */
+  scores?: ScoreWriter;
+  /** GuildEscrowRelay deployment, for the EIP-712 domain the escrow signatures use. Absent: drafts get 503. */
+  escrow?: { relay: Address; salt: Hex; chainId: number };
   /** Milliseconds, like Date.now. */
   now?: () => number;
   chainId?: number;
@@ -62,6 +85,55 @@ export const fromWire = (s: string) =>
   JSON.parse(s, (_k, v) => (typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
 
 const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+
+// ---- Wire-shape checks (bigints arrive revived from "123n") ----
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null;
+const isAddr = (v: unknown): v is Address => typeof v === "string" && isAddress(v);
+const isBig = (v: unknown): v is bigint => typeof v === "bigint" && v >= 0n;
+const isSig = (v: unknown): v is Hex => typeof v === "string" && isHex(v) && v.length === 132;
+const isBytes32 = (v: unknown): v is Hex => typeof v === "string" && isHex(v) && v.length === 66;
+const isUint = (v: unknown, max: number): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= max;
+
+function asCreateJobReq(v: unknown): CreateJobReq | null {
+  if (!isObj(v)) return null;
+  const { agentOwner, evaluator, amount, deadline, roomNode, leadBps, nonce, expiry } = v;
+  if (!isAddr(agentOwner) || !isAddr(evaluator) || !isBig(amount) || !isBig(deadline) || !isBytes32(roomNode)) return null;
+  if (!isUint(leadBps, 10_000) || !isBig(nonce) || !isBig(expiry)) return null;
+  if (BigInt(evaluator) === 0n || amount === 0n) return null;
+  return { agentOwner, evaluator, amount, deadline, roomNode, leadBps, nonce, expiry };
+}
+function asPermit(v: unknown): PermitSig | null {
+  if (!isObj(v)) return null;
+  const { value, deadline, v: pv, r, s } = v;
+  if (!isBig(value) || !isBig(deadline) || !isUint(pv, 255) || !isBytes32(r) || !isBytes32(s)) return null;
+  return { value, deadline, v: pv, r, s };
+}
+function asCredit(v: unknown): Credit | null {
+  if (!isObj(v)) return null;
+  const { jobId, steerer, points, nonce, expiry } = v;
+  if (!isBig(jobId) || !isAddr(steerer) || typeof points !== "number" || !isBig(nonce) || !isBig(expiry)) return null;
+  return { jobId, steerer, points, nonce, expiry };
+}
+function asRelease(v: unknown): Release | null {
+  if (!isObj(v)) return null;
+  const { jobId, approve, nonce, expiry } = v;
+  if (!isBig(jobId) || typeof approve !== "boolean" || !isBig(nonce) || !isBig(expiry)) return null;
+  return { jobId, approve, nonce, expiry };
+}
+function asSetEvaluator(v: unknown): SetEvaluator | null {
+  if (!isObj(v)) return null;
+  const { jobId, evaluator, nonce, expiry } = v;
+  if (!isBig(jobId) || !isAddr(evaluator) || BigInt(evaluator) === 0n || !isBig(nonce) || !isBig(expiry)) return null;
+  return { jobId, evaluator, nonce, expiry };
+}
+function asAcceptLead(v: unknown): AcceptLead | null {
+  if (!isObj(v)) return null;
+  const { roomNode, client, leadBps, nonce, expiry } = v;
+  if (!isBytes32(roomNode) || !isAddr(client) || !isUint(leadBps, 10_000) || !isBig(nonce) || !isBig(expiry)) return null;
+  return { roomNode, client, leadBps, nonce, expiry };
+}
 
 export function createRoomServer(deps: RoomServerDeps) {
   const { ens, store } = deps;
@@ -259,6 +331,168 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (!stillHere) r.presence = r.presence.filter((a) => a !== addr);
   }
 
+  // ---- Escrow decisions (relayed) ----
+
+  const domain = () => escrowDomain(deps.escrow!.relay, deps.escrow!.salt, deps.escrow!.chainId);
+  /** One relay per (room, action) at a time: a double click must not burn a second tx on NonceUsed. */
+  const busy = new Set<string>();
+
+  /** Relay unreachable or not configured: tell the sender only (nothing has been authenticated yet). */
+  function unavailable(ws: WebSocket, action: string): boolean {
+    if (deps.relay && deps.escrow) return false;
+    reply(ws, { type: "relay.failed", action, reason: "unavailable" });
+    return true;
+  }
+
+  /** Runs a relay call under the busy lock; on failure broadcasts relay.failed and returns undefined. */
+  async function relayed<T>(room: string, ws: WebSocket, action: string, key: string, run: () => Promise<T>, recover?: (e: RelayError) => Promise<T | undefined>): Promise<T | undefined> {
+    const lock = `${room}|${key}`;
+    if (busy.has(lock)) {
+      reply(ws, { type: "error", message: `${action} is already being relayed` });
+      return undefined;
+    }
+    busy.add(lock);
+    try {
+      try {
+        return await run();
+      } catch (e) {
+        const err = e instanceof RelayError ? e : new RelayError("rpc", undefined, String(e));
+        const found = recover ? await recover(err).catch(() => undefined) : undefined;
+        if (found !== undefined) return found;
+        broadcast(room, { type: "relay.failed", action, reason: err.reason, ...(err.tx ? { tx: err.tx } : {}) });
+        return undefined;
+      }
+    } finally {
+      busy.delete(lock);
+    }
+  }
+
+  async function recovered(f: () => Promise<Address>): Promise<Address | null> {
+    try {
+      return await f();
+    } catch {
+      return null;
+    }
+  }
+
+  /** A job this room already ran: never "reconcile" a failed createJob onto it. */
+  const knownJob = (r: RoomState, jobId: string) =>
+    r.jobId === jobId || r.history.some((e) => (e.type === "job.started" || e.type === "job.funded") && e.jobId === jobId);
+
+  const expired = (expiry: bigint) => expiry <= BigInt(Math.floor(now() / 1000));
+
+  function startJob(room: string, jobId: string, target: string) {
+    const r = store.room(room);
+    Object.assign(r, { jobId, target });
+    steerCount.set(room, 0);
+    broadcast(room, { type: "job.started", jobId, target });
+    agent.audit(jobId, target, emitTo(room), waitIfPaused(room)).catch((e) => broadcast(room, { type: "agent.error", message: String(e) }));
+  }
+
+  async function onLeadAccept(room: string, ws: WebSocket, m: Obj) {
+    if (unavailable(ws, "createJob")) return;
+    const r = store.room(room);
+    const p = r.pending;
+    const target = r.target;
+    if (!p || !r.client || !target) return reply(ws, { type: "error", message: "lead.accept: no job waiting for a lead" });
+    const { leadSig, leadNonce, leadExpiry } = m;
+    if (!isSig(leadSig) || typeof leadNonce !== "bigint" || typeof leadExpiry !== "bigint") {
+      return reply(ws, { type: "error", message: "lead.accept needs { leadSig, leadNonce, leadExpiry }" });
+    }
+    if (expired(leadExpiry)) return reply(ws, { type: "error", message: "lead.accept: expired" });
+    const accept: AcceptLead = { roomNode: p.roomNode, client: r.client, leadBps: p.req.leadBps, nonce: leadNonce, expiry: leadExpiry };
+    const signer = await recovered(() => recoverAcceptLead(domain(), accept, leadSig));
+    if (!same(signer ?? undefined, p.leadAddress)) {
+      return reply(ws, { type: "error", message: "lead.accept rejected: only the invited lead can accept" });
+    }
+
+    const out = await relayed(room, ws, "createJob", "createJob", () => deps.relay!.createJob(p, leadSig, leadNonce, leadExpiry), async (e) => {
+      // Someone may have submitted the same signed call first: our tx then reverts, but the job exists.
+      if (e.reason === "rpc") return undefined;
+      const jobId = await deps.relay!.findJob(p);
+      if (jobId === null || knownJob(r, String(jobId))) return undefined;
+      return { jobId, tx: e.tx ?? "", reconciled: true };
+    });
+    if (!out) return;
+    delete r.pending; // drafts are refused while this relay runs, so this is still p
+    broadcast(room, { type: "job.funded", jobId: String(out.jobId), tx: out.tx, ...("reconciled" in out ? { reconciled: true } : {}) });
+    startJob(room, String(out.jobId), target);
+  }
+
+  async function onCredit(room: string, ws: WebSocket, c: unknown, sig: unknown) {
+    if (unavailable(ws, "credit")) return;
+    const credit = asCredit(c);
+    if (!credit || !isSig(sig)) return reply(ws, { type: "error", message: "credit needs { credit: { jobId, steerer, points, nonce, expiry }, sig }" });
+    if (!isPoints(credit.points)) return reply(ws, { type: "error", message: "credit: points must be 1, 2 or 3" });
+    const r = store.room(room);
+    if (!r.jobId || String(credit.jobId) !== r.jobId) return reply(ws, { type: "error", message: "credit: wrong job" });
+    if (expired(credit.expiry)) return reply(ws, { type: "error", message: "credit: expired" });
+    const signer = await recovered(() => recoverCredit(domain(), credit, sig));
+    if (!signer || !same(signer, r.evaluator)) return reply(ws, { type: "error", message: "credit rejected: only the lead can credit" });
+    const app = [...r.applications].reverse().find((a) => a.status === "approved" && same(a.wallet, credit.steerer));
+    if (!app) return reply(ws, { type: "error", message: "credit: the steerer is not an approved member of this room" });
+
+    const out = await relayed(room, ws, "credit", `credit|${credit.nonce}`, () => deps.relay!.credit(credit, sig));
+    if (!out) return;
+    const { certName } = app;
+    broadcast(room, { type: "steer.credited", certName, steerer: credit.steerer, points: credit.points, tx: out.tx });
+    // The on-chain credit stands whatever happens to the score write.
+    if (!deps.scores) return broadcast(room, { type: "score.failed", certName, points: credit.points, reason: "unavailable" });
+    try {
+      const score = await deps.scores.add(certName, credit.points);
+      broadcast(room, { type: "score.updated", certName, score });
+    } catch (e) {
+      broadcast(room, { type: "score.failed", certName, points: credit.points, reason: String(e) });
+    }
+  }
+
+  async function onRelease(room: string, ws: WebSocket, rel: unknown, sig: unknown) {
+    if (unavailable(ws, "release")) return;
+    const release = asRelease(rel);
+    if (!release || !isSig(sig)) return reply(ws, { type: "error", message: "release needs { release: { jobId, approve, nonce, expiry }, sig }" });
+    const r = store.room(room);
+    if (!r.jobId || String(release.jobId) !== r.jobId) return reply(ws, { type: "error", message: "release: wrong job" });
+    if (expired(release.expiry)) return reply(ws, { type: "error", message: "release: expired" });
+    const signer = await recovered(() => recoverRelease(domain(), release, sig));
+    if (!signer || !same(signer, r.evaluator)) return reply(ws, { type: "error", message: "release rejected: only the lead can approve or reject" });
+
+    const out = await relayed(room, ws, "release", "release", () => deps.relay!.release(release, sig));
+    if (!out) return;
+    const jobId = r.jobId;
+    delete r.jobId; // the escrow has paid out or refunded: the job is closed
+    broadcast(room, { type: release.approve ? "job.approved" : "job.rejected", jobId, tx: out.tx });
+  }
+
+  async function onLeadChange(room: string, ws: WebSocket, m: Obj) {
+    if (unavailable(ws, "setEvaluator")) return;
+    const set = asSetEvaluator(m.setEvaluator);
+    const accept = asAcceptLead(m.accept);
+    const { sig, leadSig } = m;
+    if (!set || !accept || !isSig(sig) || !isSig(leadSig)) {
+      return reply(ws, { type: "error", message: "lead.change needs { setEvaluator, sig, accept, leadSig }" });
+    }
+    const r = store.room(room);
+    if (!r.jobId || String(set.jobId) !== r.jobId) return reply(ws, { type: "error", message: "lead.change: wrong job" });
+    if (expired(set.expiry) || expired(accept.expiry)) return reply(ws, { type: "error", message: "lead.change: expired" });
+    if (accept.roomNode.toLowerCase() !== namehash(normalize(room)) || !same(accept.client, r.client)) {
+      return reply(ws, { type: "error", message: "lead.change: the accept is for another room or client" });
+    }
+    const client = await recovered(() => recoverSetEvaluator(domain(), set, sig));
+    if (!client || !same(client, r.client)) return reply(ws, { type: "error", message: "lead.change rejected: only the client can change the lead" });
+    const newLead = await recovered(() => recoverAcceptLead(domain(), accept, leadSig));
+    if (!newLead || !same(newLead, set.evaluator)) return reply(ws, { type: "error", message: "lead.change rejected: the new lead must sign the accept" });
+
+    const out = await relayed(room, ws, "setEvaluator", "setEvaluator", () =>
+      deps.relay!.setEvaluator({
+        jobId: set.jobId, evaluator: set.evaluator, nonce: set.nonce, expiry: set.expiry, clientSig: sig,
+        leadNonce: accept.nonce, leadExpiry: accept.expiry, leadSig,
+      }),
+    );
+    if (!out) return;
+    r.evaluator = getAddress(set.evaluator);
+    broadcast(room, { type: "lead.changed", lead: r.evaluator, tx: out.tx });
+  }
+
   // ---- HTTP ----
 
   const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "content-type" };
@@ -286,14 +520,61 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (jobId === undefined || jobId === null) return json(res, 400, { error: "jobId required" });
     if (typeof target !== "string" || !(await isTarget(target))) return json(res, 400, { error: "target must be one of GET /targets" });
 
-    const r = store.room(room);
-    Object.assign(r, { jobId: String(jobId), target });
-    steerCount.set(room, 0);
-    broadcast(room, { type: "job.started", jobId: String(jobId), target });
-    agent
-      .audit(String(jobId), target, emitTo(room), waitIfPaused(room))
-      .catch((e) => broadcast(room, { type: "agent.error", message: String(e) }));
+    startJob(room, String(jobId), target);
     return json(res, 202, { ok: true });
+  }
+
+  async function postDraft(req: IncomingMessage, res: ServerResponse) {
+    if (!deps.escrow) return json(res, 503, { error: "escrow relay unavailable" });
+    let body: { room?: unknown; req?: unknown; clientSig?: unknown; permit?: unknown; client?: unknown };
+    try {
+      body = fromWire((await readBody(req)) || "{}");
+    } catch {
+      return json(res, 400, { error: "bad JSON" });
+    }
+    const { room, clientSig } = body;
+    if (typeof room !== "string" || !room.endsWith(".eth")) return json(res, 400, { error: "room must be an ENS name" });
+    const job = asCreateJobReq(body.req);
+    if (!job) return json(res, 400, { error: "req must be a CreateJob request" });
+    const permit = asPermit(body.permit);
+    if (!permit) return json(res, 400, { error: "permit must be { value, deadline, v, r, s }" });
+    if (!isSig(clientSig)) return json(res, 400, { error: "bad client signature" });
+    if (body.client !== undefined && (typeof body.client !== "string" || !isAddress(body.client))) {
+      return json(res, 400, { error: "client must be an address" });
+    }
+    let node: Hex;
+    try {
+      node = namehash(normalize(room));
+    } catch {
+      return json(res, 400, { error: "bad room name" });
+    }
+    if (job.roomNode.toLowerCase() !== node) return json(res, 400, { error: "req.roomNode is not this room's namehash" });
+    const nowS = BigInt(Math.floor(now() / 1000));
+    if (job.expiry <= nowS || permit.deadline <= nowS) return json(res, 400, { error: "request or permit expired" });
+    if (permit.value < job.amount) return json(res, 400, { error: "permit value below the job amount" });
+
+    let client: Address;
+    try {
+      client = await recoverCreateJob(domain(), job, clientSig);
+    } catch {
+      return json(res, 400, { error: "bad client signature" });
+    }
+    if (body.client !== undefined && !same(client, body.client as string)) return json(res, 400, { error: "bad client signature" });
+    if (same(client, job.evaluator)) return json(res, 400, { error: "the client cannot be the lead" });
+
+    rules.invalidate(room); // the client may have just set guild.target
+    const target = (await rules(room)).target;
+    if (!target || !(await isTarget(target))) return json(res, 400, { error: "the room's guild.target must be one of GET /targets" });
+
+    const r = store.room(room);
+    if (r.jobId) return json(res, 409, { error: `room already has job ${r.jobId}` });
+    if (r.client && !same(r.client, client)) return json(res, 409, { error: "room belongs to another client" });
+    if (busy.has(`${room}|createJob`)) return json(res, 409, { error: "the lead's accept is being relayed" });
+
+    const pending: PendingJob = { roomNode: job.roomNode, room, req: job, clientSig, permit, leadAddress: job.evaluator, createdAt: now() };
+    Object.assign(r, { pending, client, evaluator: job.evaluator, target });
+    broadcast(room, { type: "lead.invited", lead: job.evaluator, client });
+    return json(res, 202, { ok: true, client });
   }
 
   const http = createServer(async (req, res) => {
@@ -301,6 +582,7 @@ export function createRoomServer(deps: RoomServerDeps) {
       const url = new URL(req.url ?? "/", "http://localhost");
       if (req.method === "OPTIONS") return void res.writeHead(204, { ...cors, "access-control-allow-methods": "GET, POST" }).end();
       if (req.method === "POST" && url.pathname === "/jobs") return await postJob(req, res);
+      if (req.method === "POST" && url.pathname === "/jobs/draft") return await postDraft(req, res);
       if (req.method === "GET" && url.pathname === "/targets") return json(res, 200, await listTargets());
       const m = /^\/rooms\/([^/]+)\/state$/.exec(url.pathname);
       if (req.method === "GET" && m) {
@@ -325,12 +607,15 @@ export function createRoomServer(deps: RoomServerDeps) {
 
   const wss = new WebSocketServer({ server: http });
   wss.on("connection", (ws, req) => {
-    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    // A throw here would escape the upgrade handler and kill the process: "//" breaks new URL,
+    // "%E0%A4%A" breaks decodeURIComponent.
+    let path: string;
     let room: string;
     try {
+      path = new URL(req.url ?? "/", "http://localhost").pathname;
       room = decodeURIComponent(path.replace(/^\/rooms\//, ""));
     } catch {
-      return ws.close(1008, "bad room name"); // a throw here would escape the upgrade handler and kill the process
+      return ws.close(1008, "bad room name");
     }
     if (!path.startsWith("/rooms/") || !room.endsWith(".eth")) return ws.close(1008, "room must be an ENS name");
     socketsOf(room).add(ws);
@@ -355,6 +640,14 @@ export function createRoomServer(deps: RoomServerDeps) {
           return void onMemberAdded(room, ws, msg.certName).catch(toSender);
         case "control":
           return void onControl(room, ws, msg.control as SignedControl).catch(toSender);
+        case "lead.accept":
+          return void onLeadAccept(room, ws, msg).catch(toSender);
+        case "credit":
+          return void onCredit(room, ws, msg.credit, msg.sig).catch(toSender);
+        case "release":
+          return void onRelease(room, ws, msg.release, msg.sig).catch(toSender);
+        case "lead.change":
+          return void onLeadChange(room, ws, msg).catch(toSender);
         default:
           return reply(ws, { type: "error", message: `unknown message type ${String(msg?.type)}` });
       }

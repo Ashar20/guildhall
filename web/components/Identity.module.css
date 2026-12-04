@@ -1,0 +1,2 @@
+.identity { display: inline-flex; align-items: center; gap: 0.4rem; font-family: ui-monospace, monospace; }
+.avatar { width: 1.4rem; height: 1.4rem; border-radius: 50%; object-fit: cover; }

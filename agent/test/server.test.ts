@@ -242,3 +242,32 @@ test("member.added ignores certNames outside the cert parent", async () => {
   assert.equal(store.room(ROOM).history.some((e) => e.type === "member.approved"), false);
   w.ws.close();
 });
+
+test("a WS request target of \"//\" closes with 1008 and the server keeps serving", async () => {
+  const net = await import("node:net");
+  // ws clients can't send a bare "//" path, so speak the upgrade by hand.
+  const sock = net.connect(port, "127.0.0.1");
+  await new Promise((r) => sock.once("connect", r));
+  sock.write(
+    "GET // HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+  );
+  const data = await new Promise<Buffer>((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const t = setTimeout(() => resolve(buf), 1000);
+    sock.on("data", (d) => {
+      buf = Buffer.concat([buf, d]);
+      // 101 headers, then a close frame (opcode 0x88) carrying 1008 (0x03f0)
+      const i = buf.indexOf("\r\n\r\n");
+      if (i >= 0 && buf.length >= i + 6) { clearTimeout(t); resolve(buf); }
+    });
+    sock.once("error", (e) => { clearTimeout(t); reject(e); });
+  });
+  sock.destroy();
+  const i = data.indexOf("\r\n\r\n");
+  assert.match(data.subarray(0, i).toString(), /^HTTP\/1\.1 101/);
+  const frame = data.subarray(i + 4);
+  assert.equal(frame[0], 0x88, "expected a close frame");
+  assert.equal(frame.readUInt16BE(2), 1008);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/targets`)).status, 200);
+});
