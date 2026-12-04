@@ -2,7 +2,7 @@
  * ENS layer for Guildhall: rooms, certifications and agents are all ENS names (ENSv2 on Sepolia).
  *
  * - Room:          demo.guildhall.eth            rules in text records (guild.*)
- * - Member:        bob.demo.guildhall.eth        subname issued on join
+ * - Member:        alice.demo.rooms.guildhall.eth  alice.<room>, minted on approval (membership = the name resolves to the wallet)
  * - Certification: alice.certified.guildhall.eth skills + score in text records, revocable
  * - Agent:         audit.agents.guildhall.eth    ENSIP-26 agent-context / agent-endpoint[...]
  *                                               ENSIP-25 agent-registration[...][...] = "1"
@@ -24,6 +24,7 @@ export const ROOM_KEYS = {
   vault: "guild.vault",       // Bloxchain account address (Sepolia)
   escrow: "guild.escrow",     // GuildEscrow address (Tachi Signet)
   sync: "guild.sync",         // live channel id (never put private data in records)
+  target: "guild.target",     // audit target, e.g. src/demo/VulnerableVault.sol
 } as const;
 
 export const CERT_KEYS = { skills: "guild.skills", score: "guild.score", status: "guild.status" } as const;
@@ -46,6 +47,7 @@ export type RoomRules = {
   vault: Address | null;
   escrow: Address | null;
   sync: string | null;
+  target: string | null;
 };
 
 export type Requirement = { skill: string; minScore: number };
@@ -73,7 +75,7 @@ function parseSplit(v: string | null): Record<string, number> {
 
 /** Read a room's rules straight from its ENS records: the name IS the room. */
 export async function readRoom(c: PublicClient, name: string): Promise<RoomRules> {
-  const [view, join, steer, evaluate, split, vault, escrow, sync] = await Promise.all(
+  const [view, join, steer, evaluate, split, vault, escrow, sync, target] = await Promise.all(
     Object.values(ROOM_KEYS).map((k) => text(c, name, k)),
   );
   return {
@@ -86,7 +88,27 @@ export async function readRoom(c: PublicClient, name: string): Promise<RoomRules
     vault: (vault as Address) ?? null,
     escrow: (escrow as Address) ?? null,
     sync,
+    target,
   };
+}
+
+/** "alice.certified.guildhall.eth" in room "demo.rooms.guildhall.eth" -> "alice.demo.rooms.guildhall.eth" */
+export function memberName(room: string, certName: string): string {
+  return `${certName.split(".")[0]}.${room}`;
+}
+
+/** Membership = the member name exists under the room AND resolves to this wallet. Lookup errors count as "no". */
+export async function isMember(c: PublicClient, room: string, certName: string, wallet: Address): Promise<boolean> {
+  const addr = await c.getEnsAddress({ name: normalize(memberName(room, certName)) }).catch(() => null);
+  return !!addr && addr.toLowerCase() === wallet.toLowerCase();
+}
+
+/** Primary ENS name (reverse record) and its avatar, for showing people instead of addresses. */
+export async function primaryProfile(c: PublicClient, addr: Address): Promise<{ name: string | null; avatar: string | null }> {
+  const name = await c.getEnsName({ address: addr }).catch(() => null);
+  if (!name) return { name: null, avatar: null };
+  const avatar = await c.getEnsAvatar({ name: normalize(name) }).catch(() => null);
+  return { name, avatar };
 }
 
 export type Certification = { name: string; skills: string[]; score: number; active: boolean };
@@ -137,14 +159,21 @@ export async function roleIn(
   return { role: isMember || room.join.kind === "open" ? "member" : "viewer", missing };
 }
 
-/** Small TTL cache so per-message role checks don't hammer the RPC. */
+/**
+ * Small TTL cache so per-message role checks don't hammer the RPC. `invalidate(key)` drops one
+ * entry so the next call re-reads (e.g. right after a member name is minted). A rejected read
+ * is not kept.
+ */
 export function cached<T>(ttlMs: number, fn: (key: string) => Promise<T>) {
   const m = new Map<string, { at: number; v: Promise<T> }>();
-  return (key: string) => {
+  const get = (key: string) => {
     const hit = m.get(key);
     if (hit && Date.now() - hit.at < ttlMs) return hit.v;
     const v = fn(key);
-    m.set(key, { at: Date.now(), v });
+    const entry = { at: Date.now(), v };
+    m.set(key, entry);
+    v.catch(() => { if (m.get(key) === entry) m.delete(key); });
     return v;
   };
+  return Object.assign(get, { invalidate: (key: string) => void m.delete(key) });
 }

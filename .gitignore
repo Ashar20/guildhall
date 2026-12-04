@@ -6,6 +6,8 @@ dist/
 !.env.example
 contracts/out/
 contracts/cache/
+contracts/out-tachi/
+contracts/cache-tachi/
 contracts/lib/
 contracts/broadcast/
 contracts/test/generated/

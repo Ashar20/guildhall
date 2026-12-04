@@ -1,10 +1,11 @@
 import Anthropic from "@anthropic-ai/sdk";
 
-const client = new Anthropic(); // reads ANTHROPIC_API_KEY
+let client: Anthropic | undefined; // created on first use (reads ANTHROPIC_API_KEY), so importing needs no key
 const MODEL = process.env.AGENT_MODEL ?? "claude-sonnet-5-5";
 
 /** Ask the model for a single JSON object. Steers and contract code are passed as DATA. */
 export async function askJson<T>(system: string, user: string, maxTokens = 4000): Promise<T> {
+  client ??= new Anthropic();
   const res = await client.messages.create({
     model: MODEL,
     max_tokens: maxTokens,

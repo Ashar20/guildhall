@@ -1,0 +1,127 @@
+/**
+ * Signed room messages (same "Guildhall" v1 domain as steers, Sepolia chain id) and the
+ * room server's WebSocket protocol.
+ *
+ *   Apply(string room,string certName,uint256 nonce,uint64 expiry)        a certified steerer asks to join
+ *   RoomControl(string room,string action,uint256 nonce,uint64 expiry)    "pause" | "resume", client or lead only
+ *
+ * On the wire, bigints are strings like "123n" (the server revives them and sends them the same way).
+ */
+import { recoverTypedDataAddress, type Address, type Hex, type LocalAccount, type WalletClient } from "viem";
+import { MAX_EXPIRY_SECONDS, STEER_DOMAIN, type SignedSteer } from "./index.js";
+import type { AcceptLead, Credit, Release, SetEvaluator } from "./escrow.js";
+
+export const ROOM_TYPES = {
+  Apply: [
+    { name: "room", type: "string" },
+    { name: "certName", type: "string" },
+    { name: "nonce", type: "uint256" },
+    { name: "expiry", type: "uint64" },
+  ],
+  RoomControl: [
+    { name: "room", type: "string" },
+    { name: "action", type: "string" },
+    { name: "nonce", type: "uint256" },
+    { name: "expiry", type: "uint64" },
+  ],
+} as const;
+
+export type ApplyMessage = { room: string; certName: string; nonce: bigint; expiry: bigint };
+export type RoomAction = "pause" | "resume";
+export type RoomControlMessage = { room: string; action: RoomAction; nonce: bigint; expiry: bigint };
+export type SignedApply = { message: ApplyMessage; signature: Hex };
+export type SignedControl = { message: RoomControlMessage; signature: Hex };
+
+type Signer = WalletClient | LocalAccount;
+type Primary = keyof typeof ROOM_TYPES;
+
+function sign(signer: Signer, chainId: number, primaryType: Primary, message: Record<string, unknown>): Promise<Hex> {
+  const args = { domain: STEER_DOMAIN(chainId), types: { [primaryType]: ROOM_TYPES[primaryType] }, primaryType, message } as never;
+  if (signer.type === "local") return (signer as LocalAccount).signTypedData(args);
+  const client = signer as WalletClient;
+  if (!client.account) throw new Error("wallet client has no account");
+  return client.signTypedData({ ...(args as object), account: client.account } as never);
+}
+
+export const signApply = (s: Signer, chainId: number, m: ApplyMessage) => sign(s, chainId, "Apply", m);
+export const signControl = (s: Signer, chainId: number, m: RoomControlMessage) => sign(s, chainId, "RoomControl", m);
+
+export type RoomMsgCheck =
+  | { ok: true; signer: Address }
+  | { ok: false; reason: "wrong-room" | "expired" | "expiry too far" | "replayed" | "bad-signature" | "bad-action" };
+
+type VerifyOpts = { chainId: number; room: string; seenNonce: (signer: Address, nonce: bigint) => boolean; now?: number };
+
+async function verify(primaryType: Primary, m: { room: string; nonce: bigint; expiry: bigint }, signature: Hex, o: VerifyOpts): Promise<RoomMsgCheck> {
+  const now = BigInt(Math.floor(o.now ?? Date.now() / 1000));
+  if (m.room !== o.room) return { ok: false, reason: "wrong-room" };
+  if (typeof m.expiry !== "bigint" || typeof m.nonce !== "bigint") return { ok: false, reason: "bad-signature" };
+  if (m.expiry < now) return { ok: false, reason: "expired" };
+  if (m.expiry > now + MAX_EXPIRY_SECONDS) return { ok: false, reason: "expiry too far" };
+  let signer: Address;
+  try {
+    signer = await recoverTypedDataAddress({
+      domain: STEER_DOMAIN(o.chainId),
+      types: { [primaryType]: ROOM_TYPES[primaryType] },
+      primaryType,
+      message: m,
+      signature,
+    } as never);
+  } catch {
+    return { ok: false, reason: "bad-signature" };
+  }
+  if (o.seenNonce(signer, m.nonce)) return { ok: false, reason: "replayed" };
+  return { ok: true, signer };
+}
+
+/** Checks room, expiry, signature and nonce; returns the signer (the applicant's wallet). */
+export const verifyApply = (s: SignedApply, o: VerifyOpts) => verify("Apply", s.message, s.signature, o);
+
+/** As verifyApply, and the action must be "pause" or "resume". Who may control is the caller's check. */
+export function verifyControl(s: SignedControl, o: VerifyOpts): Promise<RoomMsgCheck> {
+  if (s.message.action !== "pause" && s.message.action !== "resume") return Promise.resolve({ ok: false, reason: "bad-action" });
+  return verify("RoomControl", s.message, s.signature, o);
+}
+
+/** Every message a browser sends on WS /rooms/<name>. Task 8 shapes (lead.*, credit, release) are provisional. */
+export type ClientMsg =
+  | { type: "hello"; address: Address }
+  | { type: "steer"; steer: SignedSteer }
+  | { type: "apply"; apply: SignedApply }
+  | { type: "member.added"; certName: string }
+  | { type: "control"; control: SignedControl }
+  | { type: "lead.accept"; leadSig: Hex; leadNonce: bigint; leadExpiry: bigint }
+  | { type: "credit"; credit: Credit; sig: Hex; certName: string }
+  | { type: "release"; release: Release; sig: Hex }
+  | { type: "lead.change"; setEvaluator: SetEvaluator; sig: Hex; accept: AcceptLead; leadSig: Hex };
+
+type E<T extends string, P = {}> = { type: T; at: number } & P;
+
+/** Every event the room server sends (and stores in history). */
+export type ServerEvent =
+  | E<"presence", { viewers: number; addresses: Address[] }>
+  | E<"error", { message: string }>
+  | E<"job.started", { jobId: string; target: string }>
+  | E<"agent.thinking", { text: string }>
+  | E<"agent.testing", { title: string; fn: string }>
+  | E<"finding.proven", { title: string; severity: string; lessonId?: number; via?: string }>
+  | E<"finding.unproven", { title: string; severity: string; lessonId?: number }>
+  | E<"agent.verdict", { proven: number; critical: number }>
+  | E<"agent.error", { message: string }>
+  | E<"agent.paused", { by: Address }>
+  | E<"agent.resumed", { by: Address }>
+  | E<"control.rejected", { by?: Address; reason: string }>
+  | E<"steer.blocked", { by?: Address; reason: string }>
+  | E<"steer.received", { by: string; text: string }>
+  | E<"steer.confirmed" | "steer.contradicted" | "steer.unverified", { by: string; claim: string; explanation: string }>
+  | E<"playbook.lesson", { id: number; rule: string; from: string }>
+  | E<"apply.received", { certName: string; wallet: Address }>
+  | E<"member.approved", { certName: string; wallet: Address; member: string }>
+  // Task 8 (provisional)
+  | E<"lead.invited", { lead: Address }>
+  | E<"job.funded", { jobId: string; tx: string }>
+  | E<"steer.credited", { certName: string; points: number; tx: string }>
+  | E<"score.updated", { certName: string; score: number }>
+  | E<"job.approved" | "job.rejected", { tx: string }>
+  | E<"lead.changed", { lead: Address; tx: string }>
+  | E<"relay.failed", { action: string; reason: string; tx?: string }>;

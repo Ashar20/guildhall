@@ -59,9 +59,13 @@ export function buildSteer(room: string, jobId: bigint, text: string, nonce: big
   };
 }
 
+/** Signed messages may not expire further ahead than this: nonces live in memory, so a long-lived
+ * signature could be replayed after a server restart. */
+export const MAX_EXPIRY_SECONDS = 600n;
+
 export type SteerCheck =
   | { ok: true; signer: Address }
-  | { ok: false; reason: "bad-text-hash" | "expired" | "replayed" | "wrong-room" | "bad-signature" };
+  | { ok: false; reason: "bad-text-hash" | "expired" | "expiry too far" | "replayed" | "wrong-room" | "bad-signature" };
 
 /**
  * Verifies signature, text hash, expiry, room and nonce (replay protection).
@@ -75,6 +79,7 @@ export async function verifySteer(
   if (s.message.room !== opts.room) return { ok: false, reason: "wrong-room" };
   if (hashSteerText(s.text) !== s.message.textHash) return { ok: false, reason: "bad-text-hash" };
   if (s.message.expiry < now) return { ok: false, reason: "expired" };
+  if (s.message.expiry > now + MAX_EXPIRY_SECONDS) return { ok: false, reason: "expiry too far" };
 
   let signer: Address;
   try {
@@ -102,3 +107,6 @@ export function memoryNonceStore() {
     return false;
   };
 }
+
+export * from "./escrow.js";
+export * from "./room.js";

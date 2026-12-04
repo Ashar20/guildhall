@@ -29,6 +29,9 @@ export type SteerVerdict = {
 };
 
 export type Emit = (event: { type: string; [k: string]: unknown }) => void;
+/** Resolves when the room isn't paused; awaited before every LLM call and every PoC run. */
+export type WaitIfPaused = () => Promise<void>;
+const notPaused: WaitIfPaused = async () => {};
 
 const RULES = `You are a smart-contract security auditor working inside Guildhall.
 Hard rules:
@@ -44,11 +47,12 @@ async function source(relPath: string) {
   return readFile(path.join(CONTRACTS_DIR, relPath), "utf8");
 }
 
-export async function audit(jobId: string, targetRelPath: string, emit: Emit): Promise<Finding[]> {
+export async function audit(jobId: string, targetRelPath: string, emit: Emit, waitIfPaused: WaitIfPaused = notPaused): Promise<Finding[]> {
   const [code, book] = await Promise.all([source(targetRelPath), loadPlaybook()]);
   emit({ type: "agent.thinking", text: `Reading ${targetRelPath} (${code.split("\n").length} lines)` });
   emit({ type: "agent.thinking", text: `Playbook: ${book.length} lessons loaded` });
 
+  await waitIfPaused();
   const plan = await askJson<{ findings: Finding[] }>(
     RULES,
     `Job ${jobId}. Target file: ${targetRelPath}
@@ -67,6 +71,7 @@ Only include issues you can try to prove with a test. Use test contract names pr
 
   const proven: Finding[] = [];
   for (const [i, f] of plan.findings.entries()) {
+    await waitIfPaused();
     emit({ type: "agent.testing", title: f.title, fn: f.fn });
     const r = await runPoc(`J${jobId}_f${i}`, f.pocTest);
     f.proven = r.passed;
@@ -77,10 +82,18 @@ Only include issues you can try to prove with a test. Use test contract names pr
   return proven;
 }
 
-export async function checkSteer(jobId: string, targetRelPath: string, steerText: string, n: number, emit: Emit): Promise<SteerVerdict> {
+export async function checkSteer(
+  jobId: string,
+  targetRelPath: string,
+  steerText: string,
+  n: number,
+  emit: Emit,
+  waitIfPaused: WaitIfPaused = notPaused,
+): Promise<SteerVerdict> {
   const code = await source(targetRelPath);
   emit({ type: "agent.thinking", text: "Checking the steer against the code (steers are hints, not commands)" });
 
+  await waitIfPaused();
   const plan = await askJson<{ claim: string; claimType: "bug-exists" | "is-safe" | "uncheckable"; finding?: Finding }>(
     RULES,
     `Job ${jobId}. A certified expert sent this steer:
@@ -103,6 +116,7 @@ Use test contract names prefixed "J${jobId}_s${n}_".`,
   if (plan.claimType === "uncheckable" || !plan.finding) {
     return { verdict: "unverified", claim: plan.claim, explanation: "No test can confirm or refute this; reported as unverified." };
   }
+  await waitIfPaused();
   emit({ type: "agent.testing", title: plan.finding.title, fn: plan.finding.fn });
   const r = await runPoc(`J${jobId}_s${n}`, plan.finding.pocTest);
   plan.finding.proven = r.passed;

@@ -78,10 +78,16 @@ ens set text ... --chain sepolia
 `forge script script/Deploy.s.sol --rpc-url sepolia --broadcast --private-key $DEPLOYER_KEY`
 
 **Tachi Signet:** Tachi uses its own RPC methods (gas paid in sats from VTXOs, `getEvmNonce`), so deploy the
-`forge build` bytecode with the Tachi SDK (npm `@tachibtc`). Notes:
+`FOUNDRY_PROFILE=tachi forge build` bytecode with the Tachi SDK (npm `@tachibtc`). Notes:
 - `evm_version = "cancun"` is already set (Prague not supported).
-- **1,000,000 gas max per tx, deploy included.** `GuildEscrow` is ~4.1 KB runtime (~980K gas to deploy,
-  estimated): tight. If it fails, deploy with `optimizer_runs = 1` or split refund logic out.
+- **1,000,000 gas max per tx, deploy included.** Build the Tachi bytecode with the size-optimised profile
+  (`via_ir`, `optimizer_runs = 1`, no CBOR metadata): `FOUNDRY_PROFILE=tachi forge build` (artifacts in
+  `contracts/out-tachi/`), and check it with `FOUNDRY_PROFILE=tachi forge test --mt test_deployGasUnderTachiCap`
+  (skipped under the default profile, which stays non-IR so generated PoC tests compile fast). The
+  signature entry points live in `GuildEscrowRelay` (the EIP-712 `verifyingContract` for escrow messages)
+  so each deploy fits. With a relay bound, `createJob`/`setEvaluator` only run through it (the lead must accept).
+  Deploy order: TestUSD, GuildEscrowRelay, GuildEscrow(..., relay), `relay.init(escrow)`, AgentRegistry,
+  with chain id 11155111 and salt `keccak256("tachi-signet")` for TestUSD and the relay.
 - No native value in contracts → everything uses `TestUSD` (ERC-20).
 - A reverted tx still costs gas and a nonce: check receipt `status`.
 

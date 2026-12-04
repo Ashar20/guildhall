@@ -21,7 +21,7 @@ contract GuildEscrowTest is Test {
 
     function setUp() public {
         usd = new TestUSD(11155111, keccak256("sepolia"));
-        escrow = new GuildEscrow(IERC20Min(address(usd)), platform, 1000, 3000); // 10% platform, 30% steerers
+        escrow = new GuildEscrow(IERC20Min(address(usd)), platform, 1000, 3000, address(0)); // 10% platform, 30% steerers
         registry = new AgentRegistry(escrow);
         usd.mint(client, 100e6);
         vm.prank(client);

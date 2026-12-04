@@ -10,5 +10,18 @@ evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
 
+# Tachi build: Tachi caps a transaction at 1,000,000 gas, deploy included (200 gas per byte of
+# code), so deploy bytecode comes from this size-optimised profile:
+#   FOUNDRY_PROFILE=tachi forge build
+#   FOUNDRY_PROFILE=tachi forge test --mt test_deployGasUnderTachiCap
+# The default profile stays non-IR so the agent's generated PoC tests compile fast.
+[profile.tachi]
+via_ir = true
+optimizer_runs = 1
+cbor_metadata = false
+bytecode_hash = "none"
+out = "out-tachi"
+cache_path = "cache-tachi"
+
 [rpc_endpoints]
 sepolia = "${SEPOLIA_RPC_URL}"
