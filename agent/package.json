@@ -1,0 +1,17 @@
+{
+  "name": "@guildhall/agent",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -b",
+    "dev": "node --env-file=../.env --import tsx src/server.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.40.0",
+    "@guildhall/ens": "*",
+    "@guildhall/steer": "*",
+    "viem": "^2.21.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": { "@types/ws": "^8.5.0", "tsx": "^4.19.0" }
+}

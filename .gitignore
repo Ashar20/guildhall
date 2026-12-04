@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+contracts/out/
+contracts/cache/
+contracts/lib/
+contracts/broadcast/
+contracts/test/generated/
+agent/playbook.json
+.DS_Store
+.superpowers/
+agent/rooms.json

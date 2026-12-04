@@ -1,0 +1,4 @@
+{
+  "files": [],
+  "references": [{ "path": "packages/steer" }, { "path": "packages/ens" }, { "path": "agent" }]
+}
