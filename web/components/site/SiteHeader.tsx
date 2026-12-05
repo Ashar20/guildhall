@@ -2,6 +2,7 @@ import styles from "./SiteHeader.module.css";
 
 const NAV = [
   { href: "/tasks", label: "Tasks" },
+  { href: "/fleet", label: "Fleet" },
   { href: "/post", label: "Post a task" },
   { href: "/register", label: "Get certified" },
 ];

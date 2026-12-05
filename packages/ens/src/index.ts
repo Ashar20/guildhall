@@ -28,7 +28,19 @@ export const ROOM_KEYS = {
 } as const;
 
 export const CERT_KEYS = { skills: "guild.skills", score: "guild.score", status: "guild.status" } as const;
-export const AGENT_KEYS = { context: "agent-context", endpoint: (proto: string) => `agent-endpoint[${proto}]` } as const;
+export const AGENT_KEYS = {
+  context: "agent-context",
+  endpoint: (proto: string) => `agent-endpoint[${proto}]`,
+  parent: "guild.parent",
+  generation: "guild.generation",
+  status: "guild.status",
+  capability: "guild.capability",
+  jobs: "guild.jobs",
+  findings: "guild.findings",
+  rating: "guild.rating",
+} as const;
+/** Keys the agent itself may set (per-key setter grants); the rest are fleet-owner records. */
+export const AGENT_SELF_KEYS = ["guild.jobs", "guild.findings", "guild.rating"] as const;
 
 export function ensClient(rpcUrl = process.env.SEPOLIA_RPC_URL): PublicClient {
   return createPublicClient({ chain: sepolia, transport: http(rpcUrl) }) as PublicClient;
@@ -181,3 +193,5 @@ export function cached<T>(ttlMs: number, fn: (key: string) => Promise<T>) {
 // ENSv2 write side (calldata builders, addresses, roles) and registry reads.
 export * from "./v2.js";
 export * from "./erc7930.js";
+export * from "./payment.js";
+export * from "./agent-profile.js";

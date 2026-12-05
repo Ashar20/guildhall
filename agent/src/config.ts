@@ -12,6 +12,10 @@ export const DEPS = {
   agents: ["TACHI_RPC_URL", "AGENT_REGISTRY_ADDRESS", "AGENT_REGISTRY_FROM_HEIGHT"],
   llm: ["ANTHROPIC_API_KEY"],
 } as const;
+/**
+ * AGENT_KEYS_FILE (optional, not in DEPS): the agent key store (agent-keys.ts). When the file exists the
+ * server lets each agent write its own guild.jobs/findings/rating to ENS after a job closes; else disabled.
+ */
 export type Dep = keyof typeof DEPS;
 
 /**

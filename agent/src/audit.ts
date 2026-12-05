@@ -48,8 +48,8 @@ async function source(relPath: string) {
   return readFile(path.join(CONTRACTS_DIR, relPath), "utf8");
 }
 
-export async function audit(jobId: string, targetRelPath: string, emit: Emit, waitIfPaused: WaitIfPaused = notPaused): Promise<Finding[]> {
-  const [code, book] = await Promise.all([source(targetRelPath), loadPlaybook()]);
+export async function audit(jobId: string, targetRelPath: string, emit: Emit, waitIfPaused: WaitIfPaused = notPaused, agentName?: string): Promise<Finding[]> {
+  const [code, book] = await Promise.all([source(targetRelPath), loadPlaybook(agentName)]);
   emit({ type: "agent.thinking", text: `Reading ${targetRelPath} (${code.split("\n").length} lines)` });
   emit({ type: "agent.thinking", text: `Playbook: ${book.length} lessons loaded` });
 

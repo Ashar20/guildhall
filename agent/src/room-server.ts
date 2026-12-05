@@ -12,6 +12,13 @@
  *   POST /jobs/draft { room, req, clientSig, permit, client? }   a client's signed CreateJob + permit;
  *                                 stored as `pending` until the named lead accepts (event lead.invited).
  *                                 The signer must own the room name in ENS (ENSv2 registry holder).
+ *                                 With an agent registry configured the draft's agentOwner must be a registered agent
+ *                                 (400 otherwise) whose name's ENS records carry the ENSIP-25 agent-registration record
+ *                                 for that registry entry (400 "<name> is not verified by its ENS records"; anyone can
+ *                                 register any name, only the name's records prove it); its ENS profile is read fresh: a retired agent takes no new jobs (400),
+ *                                 an unreadable profile is 502, and (with a relay, for the escrow token) the agent must
+ *                                 list that token on Tachi in its ENS payment preference (400). The room records the
+ *                                 agent's name (RoomState.agentName); its audits and lessons use that agent's playbook.
  *   POST /certs { certName, address }   record a wallet's certification after checking in ENS that
  *                                 certName is <label>.CERT_PARENT and resolves to address (readCertification)
  *   GET  /certs/<address>         the certification recorded for a wallet, or 404
@@ -19,6 +26,16 @@
  *   GET  /agents[?capability=]    AgentRegistry entries on Tachi, optionally only one capability ([] when no registry is configured).
  *                                 Each entry gains { jobs, scoreSum } (feedback count and score sum, AgentRegistry.agents)
  *                                 read through the relay, cached 30 s per agent; a read slower than 1 s or failing omits them.
+ *                                 Agents whose ENS profile says status "retired" are omitted (profile read cached 30 s;
+ *                                 a read that fails keeps the agent).
+ *   GET  /fleet                   every registry agent joined with its ENS profile and reputation, for the fleet page:
+ *                                 { agentId, ensName, owner, capability, generation, parent, status, jobs?, scoreSum?,
+ *                                 selfReported: { jobs, findings, rating } (the agent's own ENS records), payment, resolver,
+ *                                 teachers: [{ certName, lessons, inherited }] (steerers behind its playbook; inherited =
+ *                                 lessons copied from its parent) }, sorted by generation then agentId. A profile read that
+ *                                 fails or takes over 1 s gives status "unknown" with null fields; teachers come from disk.
+ *                                 [] without a registry; 502 when the registry read fails.
+ *   GET  /escrow/terms           { token, platformBps, steererBps }: GuildEscrow's immutable terms (503 without a relay)
  *   GET  /stats                   read-only landing numbers over posted rooms: { rooms, open, paidOut, steerers,
  *                                 proven, credited, agents, lastRun? }; lastRun = the latest paid-out job with
  *                                 the tx hashes its history/findings recorded (fundTx, creditTx, releaseTx; each
@@ -29,7 +46,8 @@
  *                                 (an escrow tx waits behind at most one mint), at most `perHour` mints, a
  *                                 per-address cooldown kept in the store, and no mint to a wallet that already
  *                                 holds FAUCET_CAP.
- *   GET  /playbook                the agent's lessons: { id, rule, taughtBy (the steerer's cert name), jobId, status, hits }
+ *   GET  /playbook[?agent=<ens>]  the agent's lessons: { id, rule, taughtBy (the steerer's cert name), jobId, status, hits };
+ *                                 with ?agent= that agent's own playbook, without it the legacy one
  *   GET  /permit/<address>        { token, spender, nonce, pending } for signing the TestUSD permit of a draft;
  *                                 pending = the room where this client already has an unfunded draft, or null
  *   WS   /rooms/<ens-name>        live feed; ClientMsg in, ServerEvent out (see @guildhall/steer room.ts)
@@ -62,7 +80,7 @@ import type { AddressInfo } from "node:net";
 import { WebSocketServer, WebSocket } from "ws";
 import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient } from "viem";
 import { namehash, normalize } from "viem/ens";
-import { CERT_PARENT, cached, isMember, meets, memberName, nameOwner, readCertification, readRoom, roleIn, type RoomRules } from "@guildhall/ens";
+import { CERT_PARENT, TACHI_CHAIN_ID, acceptsToken, agentRegistrationKey, cached, readTextFrom, isMember, readAgentProfile, type AgentProfile, meets, memberName, nameOwner, readCertification, readRoom, roleIn, type RoomRules } from "@guildhall/ens";
 import {
   MAX_FEEDBACK_URI,
   escrowDomain,
@@ -90,18 +108,19 @@ import {
   type SignedSteer,
 } from "@guildhall/steer";
 import { audit, checkSteer, type Emit, type Finding, type SteerVerdict, type WaitIfPaused } from "./audit.js";
-import { addLesson, loadPlaybook, type Lesson } from "./playbook.js";
+import { addLesson, loadPlaybook, teachersOf, type Lesson } from "./playbook.js";
 import { isTarget, listTargets } from "./targets.js";
 import type { FinishedJob, LeadOffer, PendingJob, ProvenFinding, RoomEvent, RoomState, Store } from "./store.js";
 import { findingKey } from "./findings.js";
-import { FAUCET_CAP, RelayError, type EscrowRelay, type Reputation } from "./relay.js";
+import type { AgentRecordWriter } from "./agent-records.js";
+import { FAUCET_CAP, RelayError, type EscrowRelay, type EscrowTerms, type Reputation } from "./relay.js";
 import type { AgentDirectory } from "./agents.js";
 import { isPoints, type ScoreWriter } from "./scores.js";
 
 /** The server always passes waitIfPaused, so a runner can rely on it. */
 export type AgentRunner = {
-  audit: (jobId: string, target: string, emit: Emit, waitIfPaused: WaitIfPaused) => Promise<Finding[]>;
-  checkSteer: (jobId: string, target: string, text: string, n: number, emit: Emit, waitIfPaused: WaitIfPaused) => Promise<SteerVerdict>;
+  audit: (jobId: string, target: string, emit: Emit, waitIfPaused: WaitIfPaused, agentName?: string) => Promise<Finding[]>;
+  checkSteer: (jobId: string, target: string, text: string, n: number, emit: Emit, waitIfPaused: WaitIfPaused, agentName?: string) => Promise<SteerVerdict>;
   addLesson: typeof addLesson;
 };
 
@@ -112,6 +131,8 @@ export type RoomServerDeps = {
   relay?: EscrowRelay;
   /** Writes guild.score after a credit. Absent: credits still relay, then score.failed. */
   scores?: ScoreWriter;
+  /** Writes an agent's own guild.jobs/findings/rating after a job closes. Absent: agent.records.failed { unavailable }. */
+  agentRecords?: AgentRecordWriter;
   /** GuildEscrowRelay deployment, for the EIP-712 domain the escrow signatures use. Absent: drafts get 503. */
   escrow?: { relay: Address; salt: Hex; chainId: number };
   /** AgentRegistry deployment, for the EIP-712 domain of feedback. Absent: feedback replies relay.failed { unavailable }. */
@@ -127,6 +148,13 @@ export type RoomServerDeps = {
   faucet?: { cooldownMs?: number; perHour?: number };
   /** The agent's lessons. Default: playbook.json (agent/src/playbook.ts). */
   playbook?: () => Promise<Lesson[]>;
+  /** An agent's ENS profile. Default: readAgentProfile(ens, name), cached 30 s (drafts without the cache). */
+  profiles?: (ensName: string) => Promise<AgentProfile>;
+  /**
+   * An agent name's ENSIP-25 agent-registration[<registry>][<agentId>] record ("" if unset). Default: read from the
+   * name's resolver, for deps.registry (no registry: "").
+   */
+  registrationRecord?: (ensName: string, agentId: bigint, resolver: Address | null) => Promise<string>;
   /** Bearer token for POST /jobs. Absent or empty: the route is disabled (404). */
   adminToken?: string;
   /** Minimum time between two steers of one member in one room. Default 30 s. */
@@ -237,6 +265,10 @@ export function createRoomServer(deps: RoomServerDeps) {
   const now = deps.now ?? Date.now;
   const chainId = deps.chainId ?? 11155111;
   const agent = deps.agent ?? { audit, checkSteer, addLesson };
+  const freshProfile = deps.profiles ?? ((name: string) => readAgentProfile(ens, name));
+  const profileOf = deps.profiles ?? cached(30_000, (name: string) => readAgentProfile(ens, name));
+  const registrationRecord = deps.registrationRecord ?? (async (name: string, agentId: bigint, resolver: Address | null) =>
+    resolver && deps.registry ? readTextFrom(resolver, name, agentRegistrationKey(TACHI_CHAIN_ID, deps.registry.address, agentId), ens) : "");
 
   const seenSteer = memoryNonceStore();
   const seenApply = memoryNonceStore();
@@ -389,7 +421,7 @@ export function createRoomServer(deps: RoomServerDeps) {
 
     const received = broadcast(room, { type: "steer.received", by: certName, text: signed.text });
     const n = nextSteer(room);
-    const v = await agent.checkSteer(jobId, target, signed.text, n, emitTo(room), waitIfPaused(room));
+    const v = await agent.checkSteer(jobId, target, signed.text, n, emitTo(room), waitIfPaused(room), r.agentName);
     broadcast(room, { type: `steer.${v.verdict}`, by: certName, claim: v.claim, explanation: v.explanation });
 
     if (v.verdict === "confirmed" && v.finding) {
@@ -402,8 +434,9 @@ export function createRoomServer(deps: RoomServerDeps) {
       });
       broadcast(room, { type: "finding.proven", id: f.id, title: f.title, severity: f.severity, fn: f.fn, via: certName, ...(dup ? { duplicateOf: dup.id } : {}) });
       if (dup) return; // the agent already knew it: no lesson either
-      const lesson = await agent.addLesson({ rule: v.finding.hypothesis, learnedFrom: certName, jobId, pocFile: `J${jobId}_s${n}` });
-      broadcast(room, { type: "playbook.lesson", id: lesson.id, rule: lesson.rule, from: certName });
+      const book = r.agentName;
+      const lesson = await agent.addLesson({ rule: v.finding.hypothesis, learnedFrom: certName, jobId, pocFile: `J${jobId}_s${n}` }, book);
+      broadcast(room, { type: "playbook.lesson", id: lesson.id, rule: lesson.rule, from: certName, ...(book ? { agent: book } : {}) });
     }
   }
 
@@ -564,7 +597,7 @@ export function createRoomServer(deps: RoomServerDeps) {
     };
     auditing.add(room);
     agent
-      .audit(jobId, target, emit, waitIfPaused(room))
+      .audit(jobId, target, emit, waitIfPaused(room), r.agentName)
       .catch((e) => broadcast(room, { type: "agent.error", message: String(e) }))
       .finally(() => auditing.delete(room));
   }
@@ -678,8 +711,51 @@ export function createRoomServer(deps: RoomServerDeps) {
     const jobId = r.jobId;
     delete r.jobId; // the escrow has paid out or refunded: the job is closed
     r.leadOffers = [];
-    r.finished = { jobId, lead: getAddress(signer), outcome: release.approve ? "approved" : "rejected", ...(r.agentOwner ? { agentOwner: r.agentOwner } : {}) };
+    r.finished = { jobId, lead: getAddress(signer), outcome: release.approve ? "approved" : "rejected", ...(r.agentOwner ? { agentOwner: r.agentOwner } : {}), ...(r.agentName ? { agentName: r.agentName } : {}) };
     broadcast(room, { type: release.approve ? "job.approved" : "job.rejected", jobId, tx: out.tx });
+    const name = r.finished.agentName;
+    if (name) {
+      const proven = (r.findings ?? []).filter((f) => f.jobId === jobId && !f.duplicateOf).length;
+      void agentRecords(room, name, r.finished.agentOwner, async () => {
+        const jobs = (await num(name, "guild.jobs")) + 1;
+        const findings = (await num(name, "guild.findings")) + proven;
+        return [["guild.jobs", String(jobs)], ["guild.findings", String(findings)]];
+      });
+    }
+  }
+
+  /** Per-agent queue for record writes: a rating's reputation read and its write stay in order. */
+  const recordTails = new Map<string, Promise<unknown>>();
+  const num = async (name: string, key: string) => {
+    const raw = await deps.agentRecords!.read(name, key);
+    if (raw === "") return 0;
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error(`${key} is not a number: ${raw}`);
+    return Number(raw);
+  };
+  /**
+   * Fire-and-forget: the agent writes its own records after the reply. Never throws and never delays
+   * the release/feedback flow; failures are broadcast as agent.records.failed. Writes nothing unless the
+   * name's key is the job's agent owner.
+   */
+  function agentRecords(room: string, name: string, owner: Address | undefined, compute: () => Promise<[string, string][]>): Promise<void> {
+    const w = deps.agentRecords;
+    if (!w) {
+      broadcast(room, { type: "agent.records.failed", agent: name, reason: "unavailable" });
+      return Promise.resolve();
+    }
+    const run = (recordTails.get(name) ?? Promise.resolve()).then(async () => {
+      const keyAddr = await w.keyAddress(name);
+      if (!keyAddr) throw new Error(`no key for ${name}`);
+      // the key writes for the agent that did the job only (a name's registry entry can be an impostor's)
+      if (!owner || !same(keyAddr, owner)) throw new Error(`key for ${name} does not own this job`);
+      const records = await compute();
+      const txs = await w.write(name, records);
+      broadcast(room, { type: "agent.records", agent: name, records: Object.fromEntries(records), txs });
+    }).catch((e) => {
+      broadcast(room, { type: "agent.records.failed", agent: name, reason: e instanceof Error ? e.message : String(e) });
+    });
+    recordTails.set(name, run);
+    return run;
   }
 
   /**
@@ -748,6 +824,18 @@ export function createRoomServer(deps: RoomServerDeps) {
     (r.feedback ??= []).push({ ...entry, at: now() });
     invalidateReputation(agentId); // the next GET /agents reads the new totals
     broadcast(room, { type: "agent.feedback", ...entry });
+    // Only the finished job's own agent name: a job finished before it was recorded never borrows the room's
+    // current (possibly newer draft's) agent.
+    const name = done.agentName;
+    if (!name && r.agentName) {
+      broadcast(room, { type: "agent.records.failed", agent: `agent #${agentId}`, reason: "the finished job has no recorded agent name" });
+    } else if (name) {
+      void agentRecords(room, name, done.agentOwner, async () => {
+        const rep = await deps.relay!.reputation(f.agentId); // fresh, inside the agent's queue
+        if (rep.jobs <= 0) throw new Error("no ratings to average");
+        return [["guild.rating", String(Math.round(Number(rep.scoreSum) / rep.jobs))]];
+      });
+    }
   }
 
   async function onLeadChange(room: string, ws: WebSocket, m: Obj) {
@@ -970,6 +1058,45 @@ export function createRoomServer(deps: RoomServerDeps) {
     const problem = await leadProblem(room, job.evaluator);
     if (problem) return json(res, 403, { error: `the lead ${problem} (recorded with POST /certs)` });
 
+    // The agent the client picked: registered, not retired, and paid in the escrow's token (its ENS preference).
+    let agentName: string | undefined;
+    if (deps.agents) {
+      let entry: Awaited<ReturnType<AgentDirectory["list"]>>[number] | undefined;
+      try {
+        entry = (await deps.agents.list()).find((a) => same(a.owner, job.agentOwner));
+      } catch (e) {
+        console.error("agent registry read failed:", e);
+        return json(res, 502, { error: "could not read the agent registry from Tachi" });
+      }
+      if (!entry) return json(res, 400, { error: "agentOwner is not a registered agent" });
+      agentName = entry.ensName;
+      let profile: AgentProfile;
+      try {
+        profile = await freshProfile(agentName);
+      } catch (e) {
+        console.error(`profile read for ${agentName} failed:`, e);
+        return json(res, 502, { error: "could not read the agent's ENS payment preferences" });
+      }
+      // AgentRegistry.register is permissionless: the name is the agent's only if its own records point at this entry.
+      // Unverified, the job never runs under the claimed name (its playbook, its key-backed records).
+      let registration: string;
+      try {
+        registration = await registrationRecord(agentName, entry.agentId, profile.resolver);
+      } catch (e) {
+        console.error(`agent-registration read for ${agentName} failed:`, e);
+        return json(res, 502, { error: "could not read the agent's ENS records" });
+      }
+      if (!registration.trim()) return json(res, 400, { error: `${agentName} is not verified by its ENS records` });
+      if (profile.status === "retired") return json(res, 400, { error: `${agentName} is retired and takes no new jobs` });
+      if (deps.relay) {
+        const terms = await termsOr502(res);
+        if (!terms) return;
+        if (!acceptsToken(profile.payment, TACHI_CHAIN_ID, terms.token)) {
+          return json(res, 400, { error: `${agentName} does not list tUSD on Tachi in its ENS payment preferences` });
+        }
+      }
+    }
+
     const r = posted(room);
     if (r.jobId) return json(res, 409, { error: `room already has job ${r.jobId}` });
     if (r.client && !same(r.client, client)) return json(res, 409, { error: "room belongs to another client" });
@@ -979,6 +1106,8 @@ export function createRoomServer(deps: RoomServerDeps) {
 
     const pending: PendingJob = { roomNode: job.roomNode, room, req: job, clientSig, permit, leadAddress: job.evaluator, createdAt: now() };
     Object.assign(r, { pending, client, evaluator: job.evaluator, target, reward: job.amount, leadBps: job.leadBps, agentOwner: job.agentOwner, deadline: job.deadline });
+    if (agentName) r.agentName = agentName;
+    else delete r.agentName;
     broadcast(room, { type: "lead.invited", lead: job.evaluator, client });
     return json(res, 202, { ok: true, client });
   }
@@ -1138,15 +1267,90 @@ export function createRoomServer(deps: RoomServerDeps) {
     try {
       const all = await deps.agents.list();
       const want = capability?.trim().toLowerCase();
-      return json(res, 200, await withReputation(want ? all.filter((a) => a.capability.trim().toLowerCase() === want) : all));
+      const listed = want ? all.filter((a) => a.capability.trim().toLowerCase() === want) : all;
+      // Retired agents take no new jobs: hide them. A profile read that fails keeps the agent.
+      const live = (
+        await Promise.all(listed.map(async (a) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            // a read slower than REP_WAIT_MS keeps the agent, like a failed one
+            const p = await Promise.race([profileOf(a.ensName), new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), REP_WAIT_MS); })]);
+            return p?.status === "retired" ? null : a;
+          } catch (e) {
+            console.error(`profile read for ${a.ensName} failed:`, e);
+            return a;
+          } finally {
+            clearTimeout(timer);
+          }
+        }))
+      ).filter((a): a is NonNullable<typeof a> => a !== null);
+      return json(res, 200, await withReputation(live));
     } catch (e) {
       console.error("agent registry read failed:", e);
       return json(res, 502, { error: "could not read the agent registry from Tachi" });
     }
   }
 
-  async function getPlaybook(res: ServerResponse) {
-    const book = await (deps.playbook ?? loadPlaybook)();
+  /**
+   * How long GET /fleet waits for each agent's ENS profile. Longer than /agents' REP_WAIT_MS: the fleet page is not on
+   * the posting path, and a cold profile read (several resolver calls) can take over a second; on timeout the agent
+   * still shows, as status "unknown".
+   */
+  const FLEET_PROFILE_WAIT_MS = 5000;
+
+  /** The fleet page's feed: registry + ENS profile + reputation + teachers per agent, oldest generation first. */
+  async function getFleet(res: ServerResponse) {
+    if (!deps.agents) return json(res, 200, []);
+    try {
+      const listed = await deps.agents.list();
+      const rows = await Promise.all(listed.map(async (a) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let profile: AgentProfile | undefined;
+        try {
+          profile = await Promise.race([profileOf(a.ensName), new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), FLEET_PROFILE_WAIT_MS); })]);
+        } catch (e) {
+          console.error(`profile read for ${a.ensName} failed:`, e);
+        } finally {
+          clearTimeout(timer);
+        }
+        const teachers = teachersOf(await loadPlaybook(a.ensName));
+        return {
+          agentId: a.agentId, ensName: a.ensName, owner: a.owner, capability: a.capability,
+          generation: profile?.generation ?? 1, parent: profile?.parent ?? null, status: profile?.status ?? "unknown",
+          selfReported: { jobs: profile?.jobs ?? null, findings: profile?.findings ?? null, rating: profile?.rating ?? null },
+          payment: profile?.payment ?? null, resolver: profile?.resolver ?? null, teachers,
+        };
+      }));
+      const withRep = await withReputation(rows);
+      withRep.sort((x, y) => x.generation - y.generation || (x.agentId < y.agentId ? -1 : x.agentId > y.agentId ? 1 : 0));
+      return json(res, 200, withRep);
+    } catch (e) {
+      console.error("agent registry read failed:", e);
+      return json(res, 502, { error: "could not read the agent registry from Tachi" });
+    }
+  }
+
+  async function getTerms(res: ServerResponse) {
+    if (!deps.relay) return json(res, 503, { error: "escrow relay unavailable" });
+    const terms = await termsOr502(res);
+    if (terms) return json(res, 200, terms);
+  }
+
+  /** The escrow's terms, or undefined after replying 502 (needs deps.relay). */
+  async function termsOr502(res: ServerResponse): Promise<EscrowTerms | undefined> {
+    try {
+      return await deps.relay!.terms();
+    } catch (e) {
+      console.error("escrow terms read failed:", e);
+      json(res, 502, { error: "could not read the escrow terms from Tachi" });
+      return undefined;
+    }
+  }
+
+  async function getPlaybook(res: ServerResponse, agentName: string | null) {
+    // the name picks a file in the playbook dir: only ENS-name characters
+    if (agentName && !/^[a-z0-9-]+(\.[a-z0-9-]+)*$/i.test(agentName)) return json(res, 400, { error: "bad agent name" });
+    const book = await (agentName ? loadPlaybook(agentName) : (deps.playbook ?? loadPlaybook)());
     return json(res, 200, book.map((l) => ({ id: l.id, rule: l.rule, taughtBy: l.learnedFrom, jobId: l.jobId, status: l.status, hits: l.hits })));
   }
 
@@ -1235,9 +1439,11 @@ export function createRoomServer(deps: RoomServerDeps) {
       if (req.method === "GET" && url.pathname === "/rooms") {
         return json(res, 200, store.list().filter((r) => r.client).sort((a, b) => lastAt(b) - lastAt(a)).map((r) => roomCard(r, now())));
       }
+      if (req.method === "GET" && url.pathname === "/fleet") return await getFleet(res);
       if (req.method === "GET" && url.pathname === "/agents") return await getAgents(res, url.searchParams.get("capability"));
       if (req.method === "GET" && url.pathname === "/stats") return await getStats(res);
-      if (req.method === "GET" && url.pathname === "/playbook") return await getPlaybook(res);
+      if (req.method === "GET" && url.pathname === "/playbook") return await getPlaybook(res, url.searchParams.get("agent"));
+      if (req.method === "GET" && url.pathname === "/escrow/terms") return await getTerms(res);
       if (req.method === "POST" && url.pathname === "/faucet") return await postFaucet(req, res);
       const p = /^\/permit\/([^/]+)$/.exec(url.pathname);
       if (req.method === "GET" && p) return await getPermit(res, p[1]!);

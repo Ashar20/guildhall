@@ -48,6 +48,8 @@ export type RoomSnapshot = {
   leadOffers?: LeadOffer[];
   /** The posted job's agent owner (the registry agent it hired is the one this address owns). */
   agentOwner?: Address;
+  /** The hired agent's ENS name (verified by its ENS records); its playbook is the room's. Absent: the legacy playbook. */
+  agentName?: string;
   finished?: FinishedJob;
   feedback?: AgentFeedback[];
 };

@@ -86,7 +86,15 @@ export interface EscrowRelay {
   reputation(agentId: bigint): Promise<Reputation>;
   /** AgentRegistry.feedbackGiven(jobId, party) (a view): has this party rated this job on chain? */
   feedbackGiven(jobId: bigint, party: Address): Promise<boolean>;
+  /** GuildEscrow.token(), platformBps(), steererBps() (immutable views). */
+  terms(): Promise<EscrowTerms>;
 }
+
+/** The fake escrow's payment token (what a draft's agent must list in its ENS payment preference). */
+export const FAKE_ESCROW_TOKEN: Address = "0x00000000000000000000000000000000000dEaD1";
+
+/** GuildEscrow's immutable terms: the payment token and the platform / steerer fee shares (bps). */
+export type EscrowTerms = { token: Address; platformBps: number; steererBps: number };
 
 export type PermitContext = { token: Address; spender: Address; nonce: bigint };
 
@@ -107,7 +115,7 @@ export type FakeRelayCall =
  * clear it to succeed again. `frontRun(p)` creates a job as if someone else had submitted the
  * client's signed request first.
  */
-export function fakeRelay(opts: { fail?: RelayReason } = {}) {
+export function fakeRelay(opts: { fail?: RelayReason; terms?: Partial<EscrowTerms> } = {}) {
   let jobCount = 0n;
   let txCount = 0;
   /** jobId -> the request that created it (stands in for JobCreated events + usedNonce). */
@@ -129,6 +137,8 @@ export function fakeRelay(opts: { fail?: RelayReason } = {}) {
     given: new Set<string>(),
     calls,
     jobs,
+    /** What terms() returns; tests may change it. */
+    termsValue: { token: FAKE_ESCROW_TOKEN, platformBps: 1000, steererBps: 3000, ...opts.terms } as EscrowTerms,
     /** Creates the job as if someone else had submitted p's signed call (or any other request) first. */
     frontRun(p: PendingJob): bigint {
       jobs.set(++jobCount, p);
@@ -192,6 +202,10 @@ export function fakeRelay(opts: { fail?: RelayReason } = {}) {
     async feedbackGiven(jobId: bigint, party: Address) {
       if (relay.fail === "rpc") throw new RelayError("rpc");
       return relay.given.has(`${jobId}|${party.toLowerCase()}`);
+    },
+    async terms() {
+      if (relay.fail === "rpc") throw new RelayError("rpc");
+      return relay.termsValue;
     },
   };
   function check() {

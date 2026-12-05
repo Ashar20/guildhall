@@ -136,7 +136,8 @@ export type ServerEvent =
   | E<"steer.blocked", { by?: Address; reason: string }>
   | E<"steer.received", { by: string; text: string }>
   | E<"steer.confirmed" | "steer.contradicted" | "steer.unverified", { by: string; claim: string; explanation: string }>
-  | E<"playbook.lesson", { id: number; rule: string; from: string }>
+  /** agent: the agent whose playbook learned it (ids are per book); absent: the legacy playbook. */
+  | E<"playbook.lesson", { id: number; rule: string; from: string; agent?: string }>
   | E<"apply.received", { certName: string; wallet: Address }>
   | E<"member.approved", { certName: string; wallet: Address; member: string }>
   // Escrow (relayed). relay.failed changes no state: the same signed message can be retried.
@@ -153,6 +154,9 @@ export type ServerEvent =
   | E<"lead.changed", { lead: Address; tx: string }>
   /** Sent live only (the offer itself is in state.leadOffers for catch-up). */
   | E<"lead.offered", { lead: Address; accept: AcceptLead; leadSig: Hex }>
+  /** After a job closes, the agent wrote its own ENS records (guild.jobs/findings/rating) with its own key. */
+  | E<"agent.records", { agent: string; records: Record<string, string>; txs: string[] }>
+  | E<"agent.records.failed", { agent: string; reason: string }>
   /** AgentRegistry.giveFeedbackBySig landed: `from` (the job's client or lead) rated agent `agentId` for `jobId`. */
   /** alreadyRated: the relay failed but the registry already records this party's rating (tx ""; score/uri are this message's). */
   | E<"agent.feedback", { agentId: string; jobId: string; from: Address; score: number; uri: string; tx: string; alreadyRated?: true }>

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeFunctionData, getAddress, type Address, type Hex } from "viem";
 import { namehash } from "viem/ens";
 import { privateKeyToAccount } from "viem/accounts";
-import { ALL_ROLES, ENS_V2, factoryAbi, registryAbi, roomRegistrarAbi, userRegistrySalt } from "@guildhall/ens";
+import { ALL_ROLES, ENS_V2, TACHI_CHAIN_ID, factoryAbi, registryAbi, roomRegistrarAbi, userRegistrySalt } from "@guildhall/ens";
 import { TACHI_SALT, escrowDomain, recoverCreateJob, signCreateJob, signPermit, type CreateJobReq } from "@guildhall/steer";
 
 const me = privateKeyToAccount(`0x${"0c".repeat(32)}`);
@@ -32,6 +32,7 @@ vi.mock("wagmi", async (orig) => ({
 vi.mock("@guildhall/ens", async (orig) => ({
   ...(await orig<typeof import("@guildhall/ens")>()),
   primaryProfile: async () => ({ name: null, avatar: null }),
+  readAgentProfile: vi.fn(),
 }));
 
 // Sepolia, as the browser sees it: names -> addresses, "name|key" -> text, and the factory's prediction.
@@ -58,7 +59,7 @@ const fakeEns = {
 vi.mock("../lib/ens-client", () => ({ browserEnsClient: () => fakeEns }));
 
 const certs: Record<string, string> = { [BOB.toLowerCase()]: "bob.certified.guildhall.eth", [CAROL.toLowerCase()]: "carol.certified.guildhall.eth" };
-const server = { pending: null as string | null, spender: ESCROW as Address, draftStatus: 202 };
+const server = { pending: null as string | null, spender: ESCROW as Address, draftStatus: 202, termsToken: USD as Address, termsStatus: 200 };
 const reply = (status: number, body: unknown) => ({ ok: status < 300, status, json: async () => body });
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = url.replace("http://srv.test", "");
@@ -71,6 +72,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     const cap = new URL(url).searchParams.get("capability");
     return reply(200, cap ? all.filter((a) => a.capability === cap) : all);
   }
+  if (path === "/escrow/terms") return server.termsStatus === 200 ? reply(200, { token: server.termsToken, platformBps: 1000, steererBps: 3000 }) : reply(server.termsStatus, { error: "no relay" });
   if (path.startsWith("/certs/")) {
     const c = certs[path.slice(7).toLowerCase()];
     return c ? reply(200, { certName: c }) : reply(404, { error: "none" });
@@ -88,7 +90,8 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   return reply(404, { error: `no route ${path}` });
 });
 
-import { draftJob, roomSlug, roomTxs } from "../lib/post";
+import { readAgentProfile, type AgentProfile } from "@guildhall/ens";
+import { draftJob, roomSlug, roomTxs, splitRecord, splitText } from "../lib/post";
 import { labelError } from "../lib/register";
 import PostPage from "../app/post/page";
 import TasksPage from "../app/tasks/page";
@@ -103,9 +106,22 @@ beforeEach(() => {
   process.env.NEXT_PUBLIC_CERT_REGISTRAR = "0x00000000000000000000000000000000000000c7";
   process.env.NEXT_PUBLIC_ROOM_REGISTRAR = ROOM_REGISTRAR;
   process.env.NEXT_PUBLIC_ESCROW = ESCROW;
-  Object.assign(server, { pending: null, spender: ESCROW, draftStatus: 202 });
+  Object.assign(server, { pending: null, spender: ESCROW, draftStatus: 202, termsToken: USD, termsStatus: 200 });
+  vi.mocked(readAgentProfile).mockReset();
+  vi.mocked(readAgentProfile).mockResolvedValue(profile([{ chainId: BigInt(TACHI_CHAIN_ID), token: USD }]));
   for (const f of [sendTransaction, waitForTransactionReceipt, signTypedData, fetchMock, readContract]) f.mockClear();
   vi.stubGlobal("fetch", fetchMock);
+});
+
+const profile = (payment: { chainId: bigint; token: Address }[] | null) => ({ payment }) as unknown as AgentProfile;
+
+describe("escrow terms", () => {
+  const token = USD;
+  it("splitRecord and splitText come from escrow bps", () => {
+    expect(splitRecord({ token, platformBps: 1000, steererBps: 3000 })).toBe("owner=60,steerers=30,platform=10");
+    expect(splitRecord({ token, platformBps: 500, steererBps: 2500 })).toBe("owner=70,steerers=25,platform=5");
+    expect(splitText({ token, platformBps: 1000, steererBps: 3000 }, 5)).toBe("Agent owner 60% (the lead's 5% fee comes out of it) · steerers 30% · platform 10%");
+  });
 });
 
 describe("roomSlug", () => {
@@ -298,6 +314,55 @@ describe("/post page", () => {
     const jobSig = signTypedData.mock.calls.find((c) => c[0].primaryType === "CreateJob")![0];
     expect(jobSig.domain).toMatchObject({ verifyingContract: RELAY, chainId: 11155111, salt: TACHI_SALT });
     expect(screen.getByRole("link", { name: room })).toHaveAttribute("href", `/${room}`);
+  });
+
+  it("shows the ENS payment line and the split when the agent lists tUSD on Tachi", async () => {
+    await fillForm("bob.eth");
+    expect(await screen.findByText("Paid in tUSD on Tachi — from audit.agents.guildhall.eth's ENS payment preferences")).toBeInTheDocument();
+    expect(screen.getByText("Agent owner 60% (the lead's 5% fee comes out of it) · steerers 30% · platform 10%")).toBeInTheDocument();
+    expect(readAgentProfile).toHaveBeenCalledWith(expect.anything(), "audit.agents.guildhall.eth");
+  });
+
+  it("blocks posting when the agent's payment preference lacks tUSD", async () => {
+    vi.mocked(readAgentProfile).mockResolvedValue(profile([{ chainId: 1n, token: USD }]));
+    await fillForm("bob.eth");
+    expect(await screen.findByText("audit.agents.guildhall.eth does not list tUSD on Tachi in its ENS payment preferences")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Post task" })).toBeDisabled();
+    vi.mocked(readAgentProfile).mockResolvedValue(profile(null));
+    fireEvent.change(screen.getByLabelText("Service"), { target: { value: "gas-optimisation" } });
+    expect(await screen.findByText("gas.agents.guildhall.eth does not list tUSD on Tachi in its ENS payment preferences")).toBeInTheDocument();
+  });
+
+  it("blocks posting when the payment preference can't be read", async () => {
+    vi.mocked(readAgentProfile).mockRejectedValue(new Error("rpc down"));
+    await fillForm("bob.eth");
+    expect(await screen.findByText("Could not read audit.agents.guildhall.eth's ENS payment preferences")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Post task" })).toBeDisabled();
+  });
+
+  it("blocks posting when the escrow terms can't be loaded or name another token", async () => {
+    server.termsToken = "0x00000000000000000000000000000000000000ee";
+    await fillForm("bob.eth");
+    expect(await screen.findByText("escrow token doesn't match NEXT_PUBLIC_USD")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Post task" })).toBeDisabled();
+  });
+
+  it("blocks posting when GET /escrow/terms fails", async () => {
+    server.termsStatus = 503;
+    await fillForm("bob.eth");
+    expect(await screen.findByText(/Could not load the escrow terms/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Post task" })).toBeDisabled();
+  });
+
+  it("the room's guild.split record is built from the escrow terms", async () => {
+    await fillForm("bob.eth");
+    const btn = screen.getByRole("button", { name: "Post task" });
+    await waitFor(() => expect(btn).toBeEnabled());
+    fireEvent.click(btn);
+    expect(await screen.findByText("Waiting for bob.eth to accept")).toBeInTheDocument();
+    const openTx = sendTransaction.mock.calls[1]![0] as { data: Hex };
+    const [, , keys, values] = decodeFunctionData({ abi: roomRegistrarAbi, data: openTx.data }).args as [string, Address, string[], string[]];
+    expect(values[keys.indexOf("guild.split")]).toBe("owner=60,steerers=30,platform=10");
   });
 
   it("[Get test tUSD] mints through the room server faucet", async () => {

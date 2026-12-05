@@ -27,9 +27,11 @@ import {
 } from "@guildhall/steer";
 import { createStore, type Store } from "../src/store.js";
 import { createRoomServer, type AgentRunner } from "../src/room-server.js";
-import { fakeRelay, type FakeRelay } from "../src/relay.js";
+import { FAKE_ESCROW_TOKEN, fakeRelay, type FakeRelay } from "../src/relay.js";
+import { TACHI_CHAIN_ID, type AgentProfile } from "@guildhall/ens";
 import { fakeScores, type FakeScores } from "../src/scores.js";
 import type { Lesson } from "../src/playbook.js";
+import { fakeAgentRecords, type FakeAgentRecords } from "../src/agent-records.js";
 import type { AgentDirectory, AgentEntry } from "../src/agents.js";
 
 const ROOM = "demo.rooms.guildhall.eth";
@@ -148,10 +150,12 @@ let auditFindings: { title: string; severity: string; fn: string }[];
 /** The fake agent's verdict for every steer: confirmed with this finding. */
 let steerFinding: { title: string; severity: string; fn: string };
 let lessons: number;
+let lessonAgents: (string | undefined)[];
 
 const agent: AgentRunner = {
-  audit: async (jobId, target, emit) => {
+  audit: async (jobId, target, emit, _w, agentName) => {
     audits.push({ jobId, target });
+    agentCalls.push({ jobId, agentName });
     for (const f of auditFindings) emit({ type: "finding.proven", ...f });
     return [];
   },
@@ -159,7 +163,7 @@ const agent: AgentRunner = {
     verdict: "confirmed", claim: text, explanation: "fake",
     finding: { ...steerFinding, hypothesis: text, pocTest: "" },
   }),
-  addLesson: async (l) => ({ ...l, id: ++lessons, status: "probation", hits: 0 }) as Lesson,
+  addLesson: async (l, agentName) => { lessonAgents.push(agentName); return { ...l, id: ++lessons, status: "probation", hits: 0 } as Lesson; },
 };
 
 /** The registry's agents the server reads (GET /agents, feedback's agent check): #1 is the posted job's agent. */
@@ -169,13 +173,42 @@ const agentEntry = (agentId: bigint, owner: Address): AgentEntry => ({
 });
 const directory: AgentDirectory = { list: async () => agentList };
 
-async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean; registry?: boolean; faucet?: { cooldownMs?: number; perHour?: number }; now?: () => number; playbook?: () => Promise<Lesson[]> } = {}) {
+/** ENS profiles by agent name; a name mapped to an Error is an unreadable profile. Default: active, paid in the fake escrow token. */
+let profileMap: Map<string, AgentProfile | Error>;
+const profileFor = (name: string, over: Partial<AgentProfile> = {}): AgentProfile => ({
+  name, resolver: "0x0000000000000000000000000000000000000001", parent: null, generation: 0, status: "active",
+  capability: "security-review", jobs: 0, findings: 0, rating: null,
+  payment: [{ chainId: BigInt(TACHI_CHAIN_ID), token: FAKE_ESCROW_TOKEN }], ...over,
+});
+/** Delay every profile read by this many ms (a cold ENS read). */
+let profileDelayMs = 0;
+const profiles = async (name: string) => {
+  if (profileDelayMs) await new Promise((r) => setTimeout(r, profileDelayMs));
+  const p = profileMap.get(name) ?? profileFor(name);
+  if (p instanceof Error) throw p;
+  return p;
+};
+/**
+ * ENSIP-25 agent-registration records by "<name>|<agentId>". Default: a name carries the record for the agentId the
+ * fixtures give it (a<id>.agents.guildhall.eth), so an impostor registering that name under another id has none.
+ */
+let registrationRecords: Map<string, string | Error>;
+const registrationRecord = async (name: string, agentId: bigint) => {
+  const v = registrationRecords.get(`${name}|${agentId}`) ?? (name === `a${agentId}.agents.guildhall.eth` ? "1" : "");
+  if (v instanceof Error) throw v;
+  return v;
+};
+let agentCalls: { jobId: string; agentName?: string | undefined }[];
+let records: FakeAgentRecords;
+
+async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean; registry?: boolean; faucet?: { cooldownMs?: number; perHour?: number }; now?: () => number; playbook?: () => Promise<Lesson[]>; agentRecords?: FakeAgentRecords | undefined } = {}) {
   srv = createRoomServer({
     ens: ens.c, store, agent, scores, faucet: deps.faucet, now: deps.now, playbook: deps.playbook, steerIntervalMs: 0,
     relay: "relay" in deps ? deps.relay : relay,
     escrow: deps.escrow === false ? undefined : { relay: RELAY, salt: TACHI_SALT, chainId: 11155111 },
     registry: deps.registry === false ? undefined : { address: REGISTRY, salt: TACHI_SALT, chainId: 11155111 },
-    agents: directory,
+    agents: directory, profiles, registrationRecord,
+    agentRecords: "agentRecords" in deps ? deps.agentRecords : records,
   });
   port = await srv.listen(0);
 }
@@ -194,6 +227,12 @@ beforeEach(async () => {
   auditFindings = [];
   steerFinding = { title: "Reentrancy in withdraw()", severity: "critical", fn: "withdraw()" };
   lessons = 0;
+  lessonAgents = [];
+  profileMap = new Map();
+  profileDelayMs = 0;
+  agentCalls = [];
+  records = fakeAgentRecords(undefined, agentOwner);
+  registrationRecords = new Map();
   agentList = [agentEntry(1n, agentOwner), agentEntry(2n, rando.address)];
   await start();
 });
@@ -1208,5 +1247,362 @@ test("GET /agents: a reputation read that started before a feedback is not cache
   await new Promise((r) => setTimeout(r, 20));
   const after = await get();
   assert.equal(after.find((a) => a.agentId === "1n")?.jobs, 1);
+  w.ws.close();
+});
+
+// ---- agent-aware drafts, retired filtering, escrow terms, per-agent playbooks ----
+
+const A1 = "a1.agents.guildhall.eth";
+const get = (p: string) => fetch(`http://127.0.0.1:${port}${p}`);
+
+test("GET /agents hides retired agents and keeps agents whose profile read fails", async () => {
+  agentList = [agentEntry(1n, agentOwner), agentEntry(2n, rando.address), agentEntry(3n, carol.address)];
+  profileMap.set("a1.agents.guildhall.eth", profileFor("a1.agents.guildhall.eth", { status: "retired" }));
+  profileMap.set("a2.agents.guildhall.eth", new Error("sepolia down"));
+  const list = (await (await get("/agents")).json()) as { agentId: string }[];
+  assert.deepEqual(list.map((a) => a.agentId), ["2n", "3n"]);
+  const byCap = (await (await get("/agents?capability=security-review")).json()) as unknown[];
+  assert.equal(byCap.length, 2);
+});
+
+test("GET /fleet joins registry, ENS profile, reputation and teachers", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fleet-"));
+  const prev = process.env.PLAYBOOK_DIR;
+  process.env.PLAYBOOK_DIR = dir;
+  const child = "a2.agents.guildhall.eth";
+  const parent = "a1.agents.guildhall.eth";
+  try {
+    const { addLesson } = await import("../src/playbook.js");
+    await addLesson({ rule: "r1", learnedFrom: CERT, jobId: "1", pocFile: "p" }, parent);
+    await addLesson({ rule: "r2", learnedFrom: CERT, jobId: "2", pocFile: "p" }, child);
+    await addLesson({ rule: "r1", learnedFrom: "bob.certified.guildhall.eth", jobId: "1", pocFile: "p", inheritedFrom: parent }, child);
+    // listed out of order: the child first
+    agentList = [agentEntry(2n, rando.address), agentEntry(1n, agentOwner)];
+    profileMap.set(parent, profileFor(parent, { generation: 1, jobs: 3, findings: 5, rating: 82 }));
+    profileMap.set(child, profileFor(child, { parent, generation: 2, status: "retired", payment: null }));
+    relay.reputations.set(1n, { jobs: 2, scoreSum: 150n });
+    const list = (await (await get("/fleet")).json()) as Record<string, unknown>[];
+    assert.deepEqual(list.map((a) => a.agentId), ["1n", "2n"]);
+    const [p, c] = list as any[];
+    assert.equal(p.ensName, parent);
+    assert.equal(p.generation, 1);
+    assert.equal(p.parent, null);
+    assert.equal(p.status, "active");
+    assert.deepEqual(p.selfReported, { jobs: 3, findings: 5, rating: 82 });
+    assert.deepEqual(p.payment, [{ chainId: `${TACHI_CHAIN_ID}n`, token: FAKE_ESCROW_TOKEN }]);
+    assert.equal(p.resolver, "0x0000000000000000000000000000000000000001");
+    assert.deepEqual(p.teachers, [{ certName: CERT, lessons: 1, inherited: 0 }]);
+    assert.equal(p.jobs, 2);
+    assert.equal(p.scoreSum, 150);
+    assert.equal(c.parent, parent);
+    assert.equal(c.generation, 2);
+    assert.equal(c.status, "retired");
+    assert.equal(c.payment, null);
+    assert.equal(c.owner, rando.address);
+    assert.equal(c.capability, "security-review");
+    assert.deepEqual(c.teachers, [
+      { certName: "bob.certified.guildhall.eth", lessons: 1, inherited: 1 },
+      { certName: CERT, lessons: 1, inherited: 0 },
+    ].sort((x, y) => x.certName.localeCompare(y.certName)));
+  } finally {
+    if (prev === undefined) delete process.env.PLAYBOOK_DIR; else process.env.PLAYBOOK_DIR = prev;
+  }
+});
+
+test("GET /fleet lists an agent whose profile read fails as status unknown", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fleet-"));
+  const prev = process.env.PLAYBOOK_DIR;
+  process.env.PLAYBOOK_DIR = dir;
+  try {
+    profileMap.set("a1.agents.guildhall.eth", new Error("sepolia down"));
+    const list = (await (await get("/fleet")).json()) as any[];
+    assert.equal(list.length, 2);
+    const u = list.find((a) => a.agentId === "1n");
+    assert.equal(u.status, "unknown");
+    assert.deepEqual(u.selfReported, { jobs: null, findings: null, rating: null });
+    assert.equal(u.payment, null);
+    assert.equal(u.resolver, null);
+    assert.equal(u.parent, null);
+    assert.deepEqual(u.teachers, []);
+    assert.equal(u.ensName, "a1.agents.guildhall.eth");
+    // unknown sorts as generation 1: before a generation-2 agent, even with a higher id
+    profileMap.set("a2.agents.guildhall.eth", profileFor("a2.agents.guildhall.eth", { generation: 2 }));
+    const again = (await (await get("/fleet")).json()) as any[];
+    assert.deepEqual(again.map((a) => a.agentId), ["1n", "2n"]);
+  } finally {
+    if (prev === undefined) delete process.env.PLAYBOOK_DIR; else process.env.PLAYBOOK_DIR = prev;
+  }
+});
+
+test("GET /fleet waits for a cold ENS profile read of 1.5 s instead of showing status unknown", async () => {
+  profileDelayMs = 1500;
+  const list = (await (await get("/fleet")).json()) as any[];
+  assert.ok(list.every((a) => a.status === "active"), "profiles read, not timed out");
+});
+
+test("GET /fleet answers 502 when the registry read fails", async () => {
+  directory.list = async () => { throw new Error("tachi down"); };
+  try {
+    assert.equal((await get("/fleet")).status, 502);
+  } finally {
+    directory.list = async () => agentList;
+  }
+});
+
+test("GET /escrow/terms returns the relay's token and bps; 503 without a relay", async () => {
+  const res = await get("/escrow/terms");
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { token: FAKE_ESCROW_TOKEN, platformBps: 1000, steererBps: 3000 });
+  await srv.close();
+  await start({ relay: undefined });
+  assert.equal((await get("/escrow/terms")).status, 503);
+});
+
+test("draft refused when the agent's payment preference lacks the escrow token", async () => {
+  profileMap.set(A1, profileFor(A1, { payment: [{ chainId: BigInt(TACHI_CHAIN_ID), token: "0x00000000000000000000000000000000000000aa" }] }));
+  const res = await post(await draft());
+  assert.equal(res.status, 400);
+  assert.match(String(((await res.json()) as { error: string }).error), /a1\.agents\.guildhall\.eth does not list tUSD on Tachi/);
+  profileMap.set(A1, profileFor(A1, { payment: null }));
+  assert.equal((await post(await draft())).status, 400);
+  assert.equal(store.room(ROOM).pending, undefined);
+});
+
+test("draft refused when the payment preference is unreadable (502) or the agent is retired (400)", async () => {
+  profileMap.set(A1, new Error("sepolia down"));
+  const bad = await post(await draft());
+  assert.equal(bad.status, 502);
+  assert.match(String(((await bad.json()) as { error: string }).error), /could not read the agent's ENS payment preferences/);
+  profileMap.set(A1, profileFor(A1, { status: "retired" }));
+  const gone = await post(await draft());
+  assert.equal(gone.status, 400);
+  assert.match(String(((await gone.json()) as { error: string }).error), /a1\.agents\.guildhall\.eth is retired and takes no new jobs/);
+  const unknown = await post(await draft({ agentOwner: carol.address }));
+  assert.equal(unknown.status, 400);
+  assert.match(String(((await unknown.json()) as { error: string }).error), /not a registered agent/);
+});
+
+test("draft accepted when tUSD on Tachi is listed; room records agentName", async () => {
+  assert.equal((await post(await draft())).status, 202);
+  assert.equal(store.room(ROOM).agentName, A1);
+});
+
+test("a funded job runs with its agent's playbook and its proven steer lands in that playbook", async () => {
+  const w = await connect(port);
+  await fund(w);
+  await w.next("job.started");
+  assert.deepEqual(agentCalls, [{ jobId: "1", agentName: A1 }]);
+  await proveSteer(w);
+  await w.next("playbook.lesson");
+  assert.deepEqual(lessonAgents, [A1]);
+  w.ws.close();
+});
+
+test("GET /playbook?agent= returns that agent's lessons; a path-like name is refused", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pb-"));
+  const prev = process.env.PLAYBOOK_DIR;
+  process.env.PLAYBOOK_DIR = dir;
+  try {
+    const { addLesson } = await import("../src/playbook.js");
+    await addLesson({ rule: "check reentrancy", learnedFrom: CERT, jobId: "1", pocFile: "p" }, A1);
+    const own = (await (await get(`/playbook?agent=${A1}`)).json()) as { rule: string; taughtBy: string }[];
+    assert.deepEqual(own.map((l) => [l.rule, l.taughtBy]), [["check reentrancy", CERT]]);
+    assert.deepEqual(await (await get("/playbook?agent=other.agents.guildhall.eth")).json(), []);
+    assert.equal((await get("/playbook?agent=..%2Fsecret")).status, 400);
+  } finally {
+    if (prev === undefined) delete process.env.PLAYBOOK_DIR; else process.env.PLAYBOOK_DIR = prev;
+  }
+});
+
+test("GET /agents keeps an agent whose profile read never resolves, within about the 1 s wait", async () => {
+  await srv.close();
+  profileMap.set(A1, new Error("unused"));
+  srv = createRoomServer({
+    ens: ens.c, store, agent, scores, steerIntervalMs: 0, relay,
+    escrow: { relay: RELAY, salt: TACHI_SALT, chainId: 11155111 },
+    registry: { address: REGISTRY, salt: TACHI_SALT, chainId: 11155111 },
+    agents: directory, profiles: (name) => (name === A1 ? new Promise<AgentProfile>(() => {}) : profiles(name)),
+  });
+  port = await srv.listen(0);
+  const t0 = Date.now();
+  const list = (await (await get("/agents")).json()) as unknown[];
+  assert.equal(list.length, 2);
+  assert.ok(Date.now() - t0 < 2500, "waited about 1 s, not forever");
+});
+
+test("a draft gets 502 when the agent registry can't be read", async () => {
+  directory.list = async () => { throw new Error("tachi down"); };
+  try {
+    assert.equal((await post(await draft())).status, 502);
+  } finally {
+    directory.list = async () => agentList;
+  }
+});
+
+test("FinishedJob.agentName is recorded at release", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  assert.equal(store.room(ROOM).finished?.agentName, A1);
+  w.ws.close();
+});
+
+// ---- Agents write their own ENS records ----
+test("after release the agent writes guild.jobs +1 and guild.findings + proven (non-duplicate) findings", async () => {
+  records.values.set(`${A1}|guild.jobs`, "2");
+  records.values.set(`${A1}|guild.findings`, "5");
+  auditFindings = [{ title: "Own bug", severity: "high", fn: "a()" }, { title: "Own bug 2", severity: "low", fn: "b()" }];
+  const w = await connect(port);
+  await fund(w);
+  await w.next("job.started");
+  await w.next("finding.proven");
+  await w.next("finding.proven");
+  store.room(ROOM).findings!.push({ id: "J1-9", jobId: "1", title: "dup", severity: "high", fn: "a()", key: "k", at: 0, via: CERT, duplicateOf: "J1-1" });
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  const ev = await w.next("agent.records");
+  assert.equal(ev.agent, A1);
+  assert.deepEqual(ev.records, { "guild.jobs": "3", "guild.findings": "7" });
+  assert.equal((ev.txs as string[]).length, 2);
+  assert.deepEqual(records.writes, [[A1, [["guild.jobs", "3"], ["guild.findings", "7"]]]]);
+  w.ws.close();
+});
+
+test("after feedback the agent writes guild.rating from a fresh reputation read", async () => {
+  relay.reputations.set(1n, { jobs: 1, scoreSum: 51n }); // an earlier rating elsewhere
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  await w.next("agent.records");
+  w.send(await feedback(client, 90));
+  await w.next("agent.feedback");
+  const ev = await w.next("agent.records");
+  assert.deepEqual(ev.records, { "guild.rating": "71" }); // (51 + 90) / 2 = 70.5 -> 71
+  w.ws.close();
+});
+
+test("two ratings in a row: writes ordered, last guild.rating reflects both", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  await w.next("agent.records");
+  w.send(await feedback(client, 100));
+  w.send(await feedback(lead, 50));
+  await w.next("agent.feedback");
+  await w.next("agent.feedback");
+  await w.next("agent.records");
+  await w.next("agent.records");
+  const ratings = records.writes.filter(([, r]) => r[0]![0] === "guild.rating").map(([, r]) => r[0]![1]);
+  assert.equal(ratings.length, 2);
+  assert.equal(ratings[1], "75", "the second write saw both ratings");
+  w.ws.close();
+});
+
+test("no key: agent.records.failed names the agent, release still succeeds", async () => {
+  await srv.close();
+  await start({ agentRecords: fakeAgentRecords([], agentOwner) });
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  const f = await w.next("agent.records.failed");
+  assert.deepEqual([f.agent, f.reason], [A1, `no key for ${A1}`]);
+  w.ws.close();
+});
+
+test("no agentRecords writer: agent.records.failed { unavailable } for a room with an agent; a write error is reported, release unaffected", async () => {
+  await srv.close();
+  await start({ agentRecords: undefined });
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  assert.equal((await w.next("agent.records.failed")).reason, "unavailable");
+  w.ws.close();
+
+  await srv.close();
+  records.fail = "rpc exploded";
+  await start();
+  store.room(ROOM).findings = [];
+  const w2 = await connect(port);
+  assert.equal((await post(await draft())).status, 202);
+  w2.send(await accept(lead));
+  await w2.next("job.funded");
+  const r = { jobId: 2n, approve: true, nonce: ++nonce, expiry: secs(300) };
+  w2.send({ type: "release", release: r, sig: await signRelease(lead, D, r) });
+  await w2.next("job.approved");
+  assert.equal((await w2.next("agent.records.failed")).reason, "rpc exploded");
+  w2.ws.close();
+});
+
+test("a non-numeric guild.jobs is reported, nothing is written, release still succeeds", async () => {
+  records.values.set(`${A1}|guild.jobs`, "lots");
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  assert.equal((await w.next("agent.records.failed")).reason, "guild.jobs is not a number: lots");
+  assert.equal(records.writes.length, 0);
+  w.ws.close();
+});
+
+// ---- a registry name must be backed by its ENS records ----
+test("a draft for an impostor that registered a fleet name under its own address is refused; no playbook is used", async () => {
+  // rando registers a1.agents.guildhall.eth as agent #9: a1's ENS records carry no agent-registration for #9
+  agentList = [agentEntry(1n, agentOwner), { ...agentEntry(9n, rando.address), ensName: A1 }];
+  const res = await post(await draft({ agentOwner: rando.address }));
+  assert.equal(res.status, 400);
+  assert.equal(((await res.json()) as { error: string }).error, `${A1} is not verified by its ENS records`);
+  const r = store.room(ROOM);
+  assert.equal(r.pending, undefined);
+  assert.equal(r.agentName, undefined);
+  assert.equal(audits.length, 0);
+});
+
+test("a draft whose agent's agent-registration record is empty is refused; an unreadable one is 502", async () => {
+  registrationRecords.set(`${A1}|1`, "");
+  const res = await post(await draft());
+  assert.equal(res.status, 400);
+  assert.match(((await res.json()) as { error: string }).error, /is not verified by its ENS records/);
+  registrationRecords.set(`${A1}|1`, new Error("sepolia down"));
+  assert.equal((await post(await draft())).status, 502);
+  registrationRecords.delete(`${A1}|1`);
+  assert.equal((await post(await draft())).status, 202);
+  assert.equal(store.room(ROOM).agentName, A1);
+});
+
+test("a key that does not own the job writes nothing after release or after feedback", async () => {
+  records.owner = rando.address; // the key store's key for a1 is not the job's agentOwner
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  const f = await w.next("agent.records.failed");
+  assert.deepEqual([f.agent, f.reason], [A1, `key for ${A1} does not own this job`]);
+  w.send(await feedback(client, 90));
+  await w.next("agent.feedback");
+  const g = await w.next("agent.records.failed");
+  assert.deepEqual([g.agent, g.reason], [A1, `key for ${A1} does not own this job`]);
+  assert.equal(records.writes.length, 0);
+  w.ws.close();
+});
+
+test("feedback on a job finished before agentName was recorded writes no record (never borrows a newer draft's agent)", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  await w.next("agent.records");
+  const r = store.room(ROOM);
+  delete r.finished!.agentName; // as stored by a server from before FinishedJob.agentName
+  r.agentName = A1; // a newer draft's agent
+  w.send(await feedback(client, 90));
+  await w.next("agent.feedback");
+  const f = await w.next("agent.records.failed");
+  assert.equal(f.reason, "the finished job has no recorded agent name");
+  assert.equal(records.writes.filter(([, recs]) => recs[0]![0] === "guild.rating").length, 0);
   w.ws.close();
 });

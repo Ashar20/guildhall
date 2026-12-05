@@ -106,9 +106,14 @@ export const resolverAbi = parseAbi([
   "function setText(bytes name, string key, string value)",
   "function resolve(bytes name, bytes data) view returns (bytes)",
   "function setAddress(bytes name, uint256 coinType, bytes addressBytes)",
+  "function setData(bytes name, string key, bytes value)",
   "function grantRootRoles(uint256 roleBitmap, address account) returns (bool)",
   "function revokeRootRoles(uint256 roleBitmap, address account) returns (bool)",
   "function hasRootRoles(uint256 roleBitmap, address account) view returns (bool)",
+  "function grantSetterRoles(bytes setter, address account) returns (bool)",
+  "function decodeSetter(bytes setter) pure returns (bytes arg, uint256 resource, uint256 roleBitmap)",
+  "function hasRoles(uint256 resource, uint256 roleBitmap, address account) view returns (bool)",
+  "function multicall(bytes[] data) returns (bytes[])",
   "error EACUnauthorizedAccountRoles(uint256 resource, uint256 roleBitmap, address account)",
 ]);
 export const ethRegistrarAbi = parseAbi([
@@ -319,4 +324,42 @@ export function setTextCalldata(resolver: Address, name: string, key: string, va
 /** ETH address (coin type 60). */
 export function setAddrCalldata(resolver: Address, name: string, addr: Address): Call {
   return { to: resolver, data: encodeFunctionData({ abi: resolverAbi, functionName: "setAddress", args: [dnsEncode(name), 60n, addr] }) };
+}
+
+const dataAbi = parseAbi(["function data(bytes32 node, string key) view returns (bytes)"]);
+
+/** Read a data (bytes) record straight from `resolver`, the same ENSIP-10 path as `readTextFrom`. Throws on failure. */
+export async function readDataFrom(resolver: Address, name: string, key: string, client: PublicClient = ensClient()): Promise<Hex> {
+  const n = normalize(name);
+  const inner = encodeFunctionData({ abi: dataAbi, functionName: "data", args: [namehash(n), key] });
+  const out = await client.readContract({ address: resolver, abi: resolverAbi, functionName: "resolve", args: [dnsEncode(n), inner] });
+  return decodeFunctionResult({ abi: dataAbi, functionName: "data", data: out });
+}
+
+export function setDataCalldata(resolver: Address, name: string, key: string, value: Hex): Call {
+  return { to: resolver, data: encodeFunctionData({ abi: resolverAbi, functionName: "setData", args: [dnsEncode(name), key, value] }) };
+}
+
+/** Setter selector for `setText(<any name>, key, <any value>)`: name and value are left blank, only the key scopes the grant. */
+export function textSetter(key: string): Hex {
+  return encodeFunctionData({ abi: resolverAbi, functionName: "setText", args: ["0x", key, ""] });
+}
+
+/** Let `account` set the text record `key` on any name of this resolver (and nothing else). Caller needs the admin role. */
+export function grantTextSetterCalldata(resolver: Address, key: string, account: Address): Call {
+  return { to: resolver, data: encodeFunctionData({ abi: resolverAbi, functionName: "grantSetterRoles", args: [textSetter(key), account] }) };
+}
+
+/** Whether `account` holds ROLE_SET_TEXT on the per-key resource from `decodeSetter`. Does not check resolver-wide grants. */
+export async function canSetText(resolver: Address, key: string, account: Address, client: PublicClient = ensClient()): Promise<boolean> {
+  const [, resource] = await client.readContract({ address: resolver, abi: resolverAbi, functionName: "decodeSetter", args: [textSetter(key)] });
+  return client.readContract({ address: resolver, abi: resolverAbi, functionName: "hasRoles", args: [resource, ROLE_SET_TEXT, account] });
+}
+
+/** Point `label` (in `registry`) at `resolver`. Needs ROLE_SET_RESOLVER on the entry or the registry root. */
+export function setResolverCalldata(registry: Address, label: string, resolver: Address): Call {
+  return {
+    to: registry,
+    data: encodeFunctionData({ abi: registryAbi, functionName: "setResolver", args: [BigInt(labelhash(normalize(label))), resolver] }),
+  };
 }

@@ -56,7 +56,7 @@ import {
   type Credit,
   type Release,
 } from "@guildhall/steer";
-import { RelayError, type EscrowRelay, type FeedbackCall, type Reputation, type SetEvaluatorCall } from "./relay.js";
+import { RelayError, type EscrowRelay, type EscrowTerms, type FeedbackCall, type Reputation, type SetEvaluatorCall } from "./relay.js";
 import type { PendingJob } from "./store.js";
 
 /** The TachiClient calls the relay uses (tests pass a stub). */
@@ -80,6 +80,9 @@ export const escrowAbi = parseAbi([
   "function pointsOf(uint256 jobId, address steerer) view returns (uint32)",
   "function jobs(uint256 jobId) view returns (address client, address agentOwner, address evaluator, uint96 amount, uint64 deadline, uint8 status, uint32 totalPoints, uint16 leadBps)",
   "function refundExpired(uint256 jobId)",
+  "function token() view returns (address)",
+  "function platformBps() view returns (uint16)",
+  "function steererBps() view returns (uint16)",
   "event JobCreated(uint256 indexed jobId, address indexed client, address indexed agentOwner, address evaluator, uint256 amount, bytes32 roomNode)",
 ]);
 export const registryAbi = parseAbi([
@@ -155,6 +158,7 @@ export function tachiRelay(opts: TachiRelayOptions) {
   const feedbackDomain = () => registryDomain(registry(), opts.salt ?? TACHI_SALT, opts.sigChainId ?? SEPOLIA_CHAIN_ID);
   let escrowAddr: Address | undefined;
   const escrow = async () => (escrowAddr ??= await view<Address>(relay, relayAbi, "escrow"));
+  let termsCache: EscrowTerms | undefined;
   let tokenAddr: Address | undefined;
   const token = async () => (tokenAddr ??= await view<Address>(relay, relayAbi, "token"));
 
@@ -334,6 +338,18 @@ export function tachiRelay(opts: TachiRelayOptions) {
     async permitContext(owner: Address) {
       const [t, spender] = await Promise.all([token(), escrow()]);
       return { token: t, spender, nonce: await view<bigint>(t, tokenAbi, "nonces", [owner]) };
+    },
+    async terms() {
+      if (!termsCache) {
+        const esc = await escrow();
+        const [t, platformBps, steererBps] = await Promise.all([
+          view<Address>(esc, escrowAbi, "token"),
+          view<number>(esc, escrowAbi, "platformBps"),
+          view<number>(esc, escrowAbi, "steererBps"),
+        ]);
+        termsCache = { token: t, platformBps: Number(platformBps), steererBps: Number(steererBps) };
+      }
+      return termsCache;
     },
     async tokenBalance(owner: Address) {
       return view<bigint>(await token(), tokenAbi, "balanceOf", [owner]);

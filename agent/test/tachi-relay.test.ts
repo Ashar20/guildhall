@@ -85,6 +85,8 @@ function stubTachi(o: {
       }
       case "escrow": return ESCROW;
       case "token": return TOKEN;
+      case "platformBps": return 1000;
+      case "steererBps": return 3000;
       case "nonces": return 7n;
       case "balanceOf": return 5n;
       case "jobCount": return BigInt(state.jobs.length);
@@ -414,4 +416,16 @@ test("feedbackGiven: AgentRegistry.feedbackGiven(jobId, party)", async () => {
   const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
   assert.equal(await relay.feedbackGiven(3n, client.address), true);
   assert.equal(await relay.feedbackGiven(3n, lead.address), false);
+});
+
+test("terms: token, platformBps, steererBps read once and cached", async () => {
+  const { t } = stubTachi();
+  let calls = 0;
+  const counting = { ...t, evmCall: (a: Parameters<TachiLike["evmCall"]>[0]) => { calls++; return t.evmCall(a); } } as unknown as TachiLike;
+  const r = tachiRelay({ client: counting, key: KEY, relay: RELAY, ...fast });
+  assert.deepEqual(await r.terms(), { token: getAddress(TOKEN), platformBps: 1000, steererBps: 3000 });
+  const after = calls;
+  assert.ok(after >= 3);
+  await r.terms();
+  assert.equal(calls, after);
 });

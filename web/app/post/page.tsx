@@ -4,6 +4,7 @@ import { formatUnits, parseUnits, type Address } from "viem";
 import { useAccount, useWalletClient } from "wagmi";
 import { ChainGuard } from "../../components/ChainGuard";
 import { Identity } from "../../components/Identity";
+import { TACHI_CHAIN_ID, acceptsToken, readAgentProfile } from "@guildhall/ens";
 import { browserEnsClient } from "../../lib/ens-client";
 import { WrongChain, useSigner } from "../../lib/signer";
 import { SEPOLIA_CHAIN_ID } from "../../lib/wagmi";
@@ -14,12 +15,14 @@ import {
   DEFAULT_DEADLINE_HOURS,
   LEAD_FEE_PCT,
   PENDING_DRAFT_ERROR,
-  SPLIT,
   USD_DECIMALS,
   checkLead,
   draftJob,
   agentLabel,
   fetchAgents,
+  fetchEscrowTerms,
+  splitRecord,
+  splitText,
   fetchPermit,
   fetchTargets,
   postDraft,
@@ -30,6 +33,7 @@ import {
   roomTxs,
   type AgentEntry,
   type Draft,
+  type EscrowTerms,
   type LeadCheck,
 } from "../../lib/post";
 
@@ -67,6 +71,9 @@ export default function PostPage() {
   const [faucet, setFaucet] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [terms, setTerms] = useState<EscrowTerms | null>(null);
+  /** The chosen agent's ENS payment preference: reading, listed (tUSD on Tachi), not listed, or unreadable. */
+  const [payment, setPayment] = useState<"reading" | "ok" | "missing" | "error">("reading");
   const [done, setDone] = useState<{ room: string; lead: string } | null>(null);
   /** The room exists and the job is signed, but POST /jobs/draft failed: Retry re-posts this, no new txs. */
   const [unsent, setUnsent] = useState<{ room: string; lead: string; draft: Draft } | null>(null);
@@ -75,6 +82,12 @@ export default function PostPage() {
     fetchTargets()
       .then((t) => { setTargets(t); setTarget((cur) => cur || t[0] || ""); })
       .catch((e) => setLoadError(`Could not load contracts: ${errText(e)}`));
+    fetchEscrowTerms()
+      .then((t) => {
+        if (t.token.toLowerCase() !== config.usd.toLowerCase()) setLoadError("escrow token doesn't match NEXT_PUBLIC_USD");
+        else setTerms(t);
+      })
+      .catch((e) => setLoadError(`Could not load the escrow terms: ${errText(e)}`));
     fetchAgents()
       .then((a) => {
         const caps = [...new Set(a.map((x) => x.capability))];
@@ -101,6 +114,18 @@ export default function PostPage() {
   const agent = agents.find((a) => String(a.agentId) === agentId);
   // The escrow refuses a job whose client is the agent's owner (client ≠ evaluator ≠ agent owner).
   const ownAgent = !!agent && !!address && agent.owner.toLowerCase() === address.toLowerCase();
+  const agentName = agent?.ensName;
+
+  useEffect(() => {
+    if (!agentName) return;
+    let live = true;
+    setPayment("reading");
+    readAgentProfile(browserEnsClient(), agentName)
+      .then((p) => { if (live) setPayment(acceptsToken(p.payment, TACHI_CHAIN_ID, config.usd) ? "ok" : "missing"); })
+      .catch(() => { if (live) setPayment("error"); });
+    return () => { live = false; };
+  }, [agentName]);
+
   const score = /^\d+$/.test(minScore) ? Number(minScore) : null;
 
   useEffect(() => {
@@ -124,7 +149,7 @@ export default function PostPage() {
   const hrs = Number(hours);
   const hoursOk = Number.isFinite(hrs) && hrs >= 1;
   const leadOk = lead !== null && lead !== "checking" && lead.ok ? lead : null;
-  const canPost = !!address && !!target && !!agent && !ownAgent && amount !== null && score !== null && feeOk && hoursOk && !!leadOk && !busy && !unsent;
+  const canPost = !!address && !!target && !!agent && !ownAgent && !!terms && payment === "ok" && amount !== null && score !== null && feeOk && hoursOk && !!leadOk && !busy && !unsent;
 
   async function getTestUsd() {
     if (!address) return;
@@ -138,7 +163,7 @@ export default function PostPage() {
   }
 
   async function post() {
-    if (!canPost || !address || !agent || !leadOk || amount === null || score === null) return;
+    if (!canPost || !terms || !address || !agent || !leadOk || amount === null || score === null) return;
     setError(null);
     try {
       if (chainId !== SEPOLIA_CHAIN_ID) throw new WrongChain(chainId);
@@ -159,7 +184,7 @@ export default function PostPage() {
         room, client: address, agentOwner: agent.owner, lead: leadOk.address, amount, leadBps: Math.round(fee * 100), deadline, permit,
       });
 
-      const txs = await roomTxs(slug, address, { target, steer: requirement(skill, score), split: SPLIT, escrow: config.escrow }, browserEnsClient());
+      const txs = await roomTxs(slug, address, { target, steer: requirement(skill, score), split: splitRecord(terms), escrow: config.escrow }, browserEnsClient());
       for (const [i, tx] of txs.entries()) {
         setBusy(`Creating ${room} (${i + 1}/${txs.length})…`);
         const hash = await wallet.sendTransaction({ account: wallet.account, chain: wallet.chain, to: tx.to, data: tx.data });
@@ -239,6 +264,10 @@ export default function PostPage() {
                   {agents.map((a) => <option key={String(a.agentId)} value={String(a.agentId)}>{agentLabel(a)}</option>)}
                 </select>
                 {agent && <p className="field-hint">Owned by <Identity address={agent.owner as Address} /></p>}
+                {agent && payment === "ok" && <p className={`field-hint ${styles.ok}`}>Paid in tUSD on Tachi — from {agent.ensName}'s ENS payment preferences</p>}
+                {agent && payment === "reading" && <p className="field-hint">reading {agent.ensName}'s ENS payment preferences…</p>}
+                {agent && payment === "missing" && <p role="alert">{agent.ensName} does not list tUSD on Tachi in its ENS payment preferences</p>}
+                {agent && payment === "error" && <p role="alert">Could not read {agent.ensName}'s ENS payment preferences</p>}
                 {services.length === 0 && !loadError && <p role="alert">No agent is registered yet.</p>}
                 {ownAgent && <p role="alert">You own this agent; post from another wallet.</p>}
               </div>
@@ -283,6 +312,7 @@ export default function PostPage() {
                 <label htmlFor="post-fee">Lead fee (%)</label>
                 <input id="post-fee" type="number" min={0} max={LEAD_FEE_PCT.max} step={0.5} value={feePct} onChange={(e) => setFeePct(e.target.value)} aria-invalid={!feeOk} />
                 <p className="field-hint">paid from the agent owner's share, on approve or reject</p>
+                {terms && feeOk && <p className="field-hint">{splitText(terms, fee)}</p>}
                 {!feeOk && <p role="alert">The lead fee is 0–{LEAD_FEE_PCT.max}%</p>}
               </div>
               <div className="field">

@@ -46,7 +46,8 @@ export default function RoomPage() {
   const signer = useSigner();
   const { state, events, error, send, connected } = useRoom(name);
   const [rules, setRules] = useState<RoomRules | null>(null);
-  const [lessons, setLessons] = useState<LessonView[]>([]);
+  // The playbook of the room's agent (ids are per book), or the legacy one for a room without an agent.
+  const [book, setBook] = useState<{ agent: string | undefined; lessons: LessonView[] }>({ agent: undefined, lessons: [] });
   const [refresh, setRefresh] = useState(0);
   const [applyError, setApplyError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
@@ -55,9 +56,19 @@ export default function RoomPage() {
     let on = true;
     setRules(null);
     readRoom(browserEnsClient(), name).then((r) => { if (on) setRules(r); }, () => {});
-    getJson<LessonView[]>("/playbook").then((l) => { if (on) setLessons(l); }, () => {});
     return () => { on = false; };
   }, [name]);
+
+  const loaded = state !== null;
+  const agentName = typeof state?.agentName === "string" ? state.agentName : undefined;
+  useEffect(() => {
+    if (!loaded) return;
+    let on = true;
+    setBook({ agent: agentName, lessons: [] });
+    getJson<LessonView[]>(agentName ? `/playbook?agent=${encodeURIComponent(agentName)}` : "/playbook")
+      .then((l) => { if (on) setBook({ agent: agentName, lessons: l }); }, () => {});
+    return () => { on = false; };
+  }, [name, loaded, agentName]);
 
   // Presence: say who we are once the socket is open (and again if the wallet changes).
   useEffect(() => {
@@ -69,9 +80,11 @@ export default function RoomPage() {
   const live = useMemo(() => (state ? liveRoom(state as unknown as RoomSnapshot, events) : null), [state, events]);
   const feed = useMemo(() => [...(live?.history ?? []), ...events], [live?.history, events]);
   const allLessons = useMemo(() => {
-    const extra = events.flatMap((e) => (e.type === "playbook.lesson" && !lessons.some((l) => l.id === e.id) ? [{ id: e.id, rule: e.rule, taughtBy: e.from }] : []));
-    return [...lessons, ...extra];
-  }, [lessons, events]);
+    // live lessons merge only into the book they were taught to: an id from another book is another lesson
+    const extra = events.flatMap((e) =>
+      e.type === "playbook.lesson" && e.agent === book.agent && !book.lessons.some((l) => l.id === e.id) ? [{ id: e.id, rule: e.rule, taughtBy: e.from }] : []);
+    return [...book.lessons, ...extra];
+  }, [book, events]);
   const viewer = useViewer(name, address, rules, events, refresh);
   const role = live ? viewerRole(live, viewer, address) : "visitor";
 

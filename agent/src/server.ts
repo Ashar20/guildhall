@@ -26,6 +26,8 @@ import { fakeRelay, type EscrowRelay } from "./relay.js";
 import { tachiRelay } from "./tachi-relay.js";
 import { ensScores, fakeScores, type ScoreWriter } from "./scores.js";
 import { agentDirectory, tachiLogSource, type AgentDirectory } from "./agents.js";
+import { AGENT_KEYS_FILE, loadAgentKeys } from "./agent-keys.js";
+import { ensAgentRecords, type AgentRecordWriter } from "./agent-records.js";
 import { UNUSED_SECRETS, checkConfig } from "./config.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -95,6 +97,17 @@ if (agentsMissing.length === 0) {
 }
 if (config.missing.llm.length) console.warn("agent LLM: ANTHROPIC_API_KEY missing (ALLOW_FAKE=1): audits and steers will fail with agent.error");
 
+// Always built: a key store written after startup (seed, or a fleet spawn) is re-read on a lookup miss.
+let initialKeys = {};
+try {
+  initialKeys = await loadAgentKeys();
+} catch (e) {
+  console.warn(`agent records: ${(e as Error).message}; starting with no keys`);
+}
+const agentRecords: AgentRecordWriter = ensAgentRecords({ client: ens, keys: initialKeys, keysFile: AGENT_KEYS_FILE, rpcUrl: env.SEPOLIA_RPC_URL });
+const keyNames = Object.keys(initialKeys);
+console.log(`agent records: ${keyNames.length} agent key(s) in ${AGENT_KEYS_FILE}${keyNames.length ? ` (${keyNames.join(", ")})` : ""}, re-read on a miss; agents write guild.jobs/findings/rating on Sepolia`);
+
 const adminToken = env.ADMIN_TOKEN?.trim() || undefined;
 console.log(adminToken ? "POST /jobs: enabled (ADMIN_TOKEN)" : "POST /jobs: disabled (no ADMIN_TOKEN)");
 const steerIntervalMs = env.STEER_INTERVAL_MS ? Number(env.STEER_INTERVAL_MS) : undefined;
@@ -102,6 +115,6 @@ if (steerIntervalMs !== undefined && !(Number.isFinite(steerIntervalMs) && steer
 
 const store = createStore(ROOM_STORE_FILE);
 await store.load();
-const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, adminToken, steerIntervalMs });
+const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, adminToken, steerIntervalMs });
 const port = await server.listen(PORT);
 console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

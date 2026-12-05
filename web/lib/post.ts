@@ -15,8 +15,21 @@ import { config } from "./config";
 import { ServerError, getJson, postJson } from "./server";
 import type { WalletSigner } from "./wallet-signer";
 
-/** Platform 1000 bps, steerers 3000 bps; the lead's fee comes out of the owner's share. */
-export const SPLIT = "owner=60,steerers=30,platform=10";
+/** The escrow's payout terms, read on chain through the room server (GET /escrow/terms). */
+export type EscrowTerms = { token: Address; platformBps: number; steererBps: number };
+
+export const fetchEscrowTerms = () => getJson<EscrowTerms>("/escrow/terms");
+
+const pct = (bps: number) => bps / 100;
+const ownerPct = (t: EscrowTerms) => 100 - pct(t.platformBps) - pct(t.steererBps);
+
+/** The room's guild.split record; the owner's share is what the platform and steerers leave. */
+export const splitRecord = (t: EscrowTerms) => `owner=${ownerPct(t)},steerers=${pct(t.steererBps)},platform=${pct(t.platformBps)}`;
+
+/** The split as the post form shows it; the lead's fee comes out of the owner's share. */
+export const splitText = (t: EscrowTerms, leadFeePct: number) =>
+  `Agent owner ${ownerPct(t)}% (the lead's ${leadFeePct}% fee comes out of it) · steerers ${pct(t.steererBps)}% · platform ${pct(t.platformBps)}%`;
+
 export const LEAD_FEE_PCT = { default: 5, max: 10 };
 export const DEFAULT_DEADLINE_HOURS = 24;
 /** TestUSD decimals. */
@@ -144,6 +157,19 @@ export function agentLabel(a: AgentEntry): string {
   const avg = Math.round(a.scoreSum / a.jobs);
   return `${a.ensName} · avg ${avg > 0 ? "+" : avg < 0 ? "\u2212" : ""}${Math.abs(avg)} · ${a.jobs} rating${a.jobs === 1 ? "" : "s"}`;
 }
+/** One agent in GET /fleet: its place in the tree, ratings, what it reports on ENS, and the steerers whose lessons it carries. */
+export type FleetEntry = {
+  agentId: bigint; ensName: string; owner: Address; capability: string; generation: number; parent: string | null;
+  status: "active" | "retired" | "unknown"; jobs?: number; scoreSum?: number;
+  selfReported: { jobs: number | null; findings: number | null; rating: number | null };
+  payment: { chainId: bigint; token: Address }[] | null; resolver: Address | null;
+  teachers: { certName: string; lessons: number; inherited: number }[];
+};
+export const fetchFleet = () => getJson<FleetEntry[]>("/fleet");
+
+/** "+75", "\u221220", "0": signed with the Unicode minus. */
+export const signed = (n: number) => `${n > 0 ? "+" : n < 0 ? "\u2212" : ""}${Math.abs(n)}`;
+
 export type RoomStatus = "awaiting-lead" | "expired" | "in-progress" | "approved" | "rejected" | "refunded" | "open";
 export type RoomCard = { name: string; target?: string; client: Address; lead?: Address; reward?: bigint; status: RoomStatus; jobId?: string };
 

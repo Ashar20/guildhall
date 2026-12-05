@@ -16,33 +16,42 @@
  * feedback), which the room server relays to AgentRegistry.giveFeedbackBySig on Tachi; a second rating from
  * the client is refused.
  *
+ * Env (optional): E2E_AGENT = ENS name of the agent to hire (default: the first one GET /agents returns);
+ * E2E_OUTCOME = approve (default) | reject (the lead rejects: no credit steps, fee to the lead, rest refunded);
+ * E2E_STARS = "<client>,<lead>" ratings, 1-5 each (default 5,4).
+ *
+ * With the hired agent's key in the agent key store (AGENT_KEYS_FILE) it also checks the records the agent
+ * writes itself in ENS (guild.jobs after release, guild.rating after the ratings) and shows an ENS write by
+ * that key being refused on chain (setText on its own resolver). Without the key those steps are skipped.
+ *
  * Each step prints OK/FAIL with tx hashes and the room-server events it saw; any FAIL exits 1.
  */
 process.env.NEXT_PUBLIC_ROOM_SERVER = process.env.E2E_ROOM_SERVER ?? "http://localhost:8789";
 
-import { createWalletClient, formatEther, formatUnits, getAddress, http, parseAbi, parseEther, parseEventLogs, encodeFunctionData, decodeFunctionResult, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
+import { createWalletClient, decodeErrorResult, formatEther, formatUnits, getAddress, http, parseAbi, parseEther, parseEventLogs, encodeFunctionData, decodeFunctionResult, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import { TachiClient } from "@tachibtc/tachi-sdk-ts";
-import { canApproveMembers, isMember, meets, nameOwner, readCertification } from "@guildhall/ens";
+import { TACHI_CHAIN_ID, acceptsToken, canApproveMembers, isMember, meets, nameOwner, nameResolver, readAgentProfile, readCertification, readTextFrom, resolverAbi, setAddrCalldata, setTextCalldata, AGENT_KEYS } from "@guildhall/ens";
 import type { ClientMsg, ServerEvent } from "@guildhall/steer";
 import { config, serverUrl } from "../web/lib/config";
 import { browserEnsClient } from "../web/lib/ens-client";
 import { certNameOf, checkAvailable, labelError, postCert, registerTxs } from "../web/lib/register";
 import {
   DEFAULT_DEADLINE_HOURS,
-  SPLIT,
   USD_DECIMALS,
   checkLead,
   draftJob,
   fetchAgents,
   fetchCertName,
+  fetchEscrowTerms,
   fetchPermit,
   fetchTargets,
   postDraft,
   randomNonce,
   requestFaucet,
   requirement,
+  splitRecord,
   roomNameOf,
   roomSlug,
   roomTxs,
@@ -54,10 +63,13 @@ import { ServerError } from "../web/lib/server";
 import { walletSigner } from "../web/lib/wallet-signer";
 import { SEPOLIA_CHAIN_ID } from "../web/lib/wagmi";
 import { registryAbi, tokenAbi } from "../agent/src/tachi-relay";
+import { agentAddress, loadAgentKeys } from "../agent/src/agent-keys";
 import { deployer, writeEnv } from "./lib/registrar-deploy";
 
 /** The service the client hires for: the capability the seeded agent registered with (scripts/seed.ts). */
 const CAPABILITY = process.env.E2E_CAPABILITY ?? "security-review";
+/** Generation 1, registered by seed under AGENT_OWNER_TACHI_ADDRESS (scripts/seed.ts AGENT_NAME). */
+const GEN1_AGENT = "audit.agents.guildhall.eth";
 
 const env = process.env;
 const TARGET = "src/demo/VulnerableVault.sol";
@@ -67,6 +79,28 @@ const LEAD_FEE_PCT = 5;
 const CREDIT_POINTS = 3;
 const KEYS = ["E2E_CLIENT_KEY", "E2E_LEAD_KEY", "E2E_STEERER_KEY"] as const;
 const SEPOLIA_TX = (h: string) => `https://sepolia.etherscan.io/tx/${h}`;
+
+/** E2E_STARS: "<client>,<lead>", two integers 1-5. */
+function parseStars(raw = env.E2E_STARS ?? "5,4"): { client: number; lead: number } {
+  const parts = raw.split(",").map((x) => x.trim());
+  if (parts.length !== 2 || !parts.every((x) => /^[1-5]$/.test(x))) throw new Error(`E2E_STARS must be two integers 1-5 ("<client>,<lead>"), got "${raw}"`);
+  return { client: Number(parts[0]), lead: Number(parts[1]) };
+}
+
+/** The error name a reverted call carries, decoded against the resolver ABI (undefined if it carries no data). */
+function revertName(e: unknown): string | undefined {
+  const raw = (e as { walk?: (f: (x: unknown) => boolean) => unknown }).walk?.((x) => {
+    const d = (x as { data?: unknown }).data;
+    return typeof d === "string" || typeof (d as { data?: unknown } | undefined)?.data === "string";
+  }) as { data?: Hex | { data?: Hex } } | null | undefined;
+  const data = typeof raw?.data === "string" ? raw.data : raw?.data?.data;
+  if (!data) return undefined;
+  try {
+    return decodeErrorResult({ abi: resolverAbi, data }).errorName;
+  } catch {
+    return undefined;
+  }
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const same = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
@@ -305,6 +339,12 @@ async function journey() {
   const signer = { client: walletSigner(client), lead: walletSigner(lead), steerer: walletSigner(steerer) };
   const skill = "security";
   const tachi = tachiReader();
+  const stars = parseStars();
+  const outcome = env.E2E_OUTCOME ?? "approve";
+  if (outcome !== "approve" && outcome !== "reject") throw new Error(`E2E_OUTCOME must be approve or reject, got "${outcome}"`);
+  const approve = outcome === "approve";
+  record.outcome = outcome;
+  record.stars = stars;
   record.roomServer = config.roomServer;
   record.wallets = { client: C, lead: L, steerer: S };
 
@@ -320,16 +360,45 @@ async function journey() {
     assert(targets.includes(TARGET), `GET /targets lacks ${TARGET}: ${targets.join(", ")}`);
   });
 
+  // The key store: an agent with an entry must be owned (on the registry) by that entry's key.
+  const keyStore = await loadAgentKeys();
+  const keyEntryOf = (name: string) => keyStore[name] ?? Object.entries(keyStore).find(([n]) => n.toLowerCase() === name.toLowerCase())?.[1];
   const agent = await step(`GET /agents?capability=${CAPABILITY}: discover the audit agent by capability on Tachi`, async (log) => {
     const agents = await fetchAgents(CAPABILITY);
     assert(agents.length > 0, `no agent offers ${CAPABILITY}`);
-    const a = agents[0]!;
+    const wanted = env.E2E_AGENT?.trim();
+    const a = wanted ? agents.find((x) => x.ensName.toLowerCase() === wanted.toLowerCase()) : agents[0];
+    assert(a, `${wanted} is not listed for ${CAPABILITY} (retired agents are hidden); listed: ${agents.map((x) => x.ensName).join(", ")}`);
     assert(a.capability.toLowerCase() === CAPABILITY, `discovered ${a.ensName} offers ${a.capability}, not ${CAPABILITY}`);
     log(`agent #${a.agentId} ${a.ensName} (${a.capability}) owner ${a.owner}`);
-    if (env.AGENT_OWNER_TACHI_ADDRESS) assert(same(a.owner, env.AGENT_OWNER_TACHI_ADDRESS), `agent owner ${a.owner} is not AGENT_OWNER_TACHI_ADDRESS`);
+    const entry = keyEntryOf(a.ensName);
+    if (entry) assert(same(a.owner, agentAddress(entry.key)), `agent owner ${a.owner} is not the key store's key for ${a.ensName}`);
+    // AGENT_OWNER_TACHI_ADDRESS (written by seed) owns generation 1 only; a child's owner is its own key.
+    const gen1 = entry ? entry.generation === 1 && !entry.parent : a.ensName.toLowerCase() === GEN1_AGENT;
+    if (gen1 && env.AGENT_OWNER_TACHI_ADDRESS) assert(same(a.owner, env.AGENT_OWNER_TACHI_ADDRESS), `agent owner ${a.owner} is not AGENT_OWNER_TACHI_ADDRESS`);
     for (const x of [C, L, S]) assert(!same(x, a.owner), `${x} is the agent owner`);
     record.agent = { id: String(a.agentId), ensName: a.ensName, owner: a.owner };
     return a;
+  });
+
+  // The agent's ENS profile and, if the key store holds its key, the address its self-written records come from.
+  const keyEntry = keyEntryOf(agent.ensName);
+  const agentKey = keyEntry?.key;
+  const agentAddr = agentKey ? agentAddress(agentKey) : undefined;
+  const resolverOf = async () => {
+    const r = await nameResolver(agent.ensName, c);
+    assert(r, `${agent.ensName} has no resolver`);
+    return r;
+  };
+  await step(`${agent.ensName}'s ENS profile: status, records, payment preference accepts the escrow token`, async (log) => {
+    const profile = await readAgentProfile(c, agent.ensName);
+    assert(profile.resolver, `${agent.ensName} has no resolver`);
+    assert(profile.status === "active", `${agent.ensName} is ${profile.status}`);
+    const terms0 = await fetchEscrowTerms();
+    assert(acceptsToken(profile.payment, TACHI_CHAIN_ID, terms0.token), `${agent.ensName}'s payment preference does not accept ${terms0.token} on Tachi (${JSON.stringify(profile.payment, (_k, v) => (typeof v === "bigint" ? String(v) : v))})`);
+    log(`generation ${profile.generation}${profile.parent ? ` (parent ${profile.parent})` : ""}, jobs ${profile.jobs}, findings ${profile.findings}, rating ${profile.rating}; accepts ${terms0.token} on Tachi`);
+    log(agentAddr ? `key store holds a key for ${agent.ensName} (${agentAddr})` : `no key for ${agent.ensName} in the key store: the agent-records and ENS-limits steps will be skipped`);
+    Object.assign(record.agent as object, { resolver: profile.resolver, generation: profile.generation, address: agentAddr ?? null });
   });
 
   // 1. Certifications (register page: labelError → checkAvailable → registerTxs → postCert).
@@ -403,8 +472,10 @@ async function journey() {
     return d;
   });
 
+  let terms!: Awaited<ReturnType<typeof fetchEscrowTerms>>; // fetched once per run, in the step below
   await step(`client creates ${room} (member registry + RoomRegistrar.open)`, async (log) => {
-    const txs = await roomTxs(slug, C, { target: TARGET, steer: requirement(skill, 0), split: SPLIT, escrow: config.escrow }, c);
+    terms = await fetchEscrowTerms();
+    const txs = await roomTxs(slug, C, { target: TARGET, steer: requirement(skill, 0), split: splitRecord(terms), escrow: config.escrow }, c);
     const hashes = await sendTxs(client, SEPOLIA_CHAIN_ID, txs, c);
     const what = ["member registry deploy", "RoomRegistrar.open"];
     hashes.forEach((h, i) => {
@@ -483,7 +554,7 @@ async function journey() {
 
   const balancesBefore = await step("Tachi balances before payout", async (log) => {
     const platform = await tachi.platform();
-    const who = { platform, steerer: S, lead: L, agentOwner: agent.owner as Address };
+    const who = { platform, client: C, steerer: S, lead: L, agentOwner: agent.owner as Address };
     const out: Record<string, bigint> = {};
     for (const [k, a] of Object.entries(who)) {
       out[k] = await tachi.balance(a);
@@ -571,57 +642,67 @@ async function journey() {
     late.close();
   });
 
-  // 6. Lead credits 3 for that finding (Inbox: credit buttons) → steer.credited → guild.score on Sepolia.
-  await step(`lead credits ${CREDIT_POINTS} for finding ${String(finding.id)} → steer.credited → score.updated → guild.score = ${scoreBefore + CREDIT_POINTS} on Sepolia`, async (log) => {
-    log(`finding "${finding.title}" severity ${finding.severity} (the inbox suggests ${pointsFor(String(finding.severity))} points)`);
-    const m = creditMsg(jobId, S, CREDIT_POINTS);
-    const from = cs.cursor;
-    const lfrom = ls.cursor;
-    ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: String(finding.id) });
-    const credited = await Promise.race([
-      cs.waitFor("steer.credited", from, (e) => e.type === "steer.credited", 240_000, isError),
-      ls.waitFor("steer.credited", lfrom, () => false, 240_000, (e) => e.type === "error"),
-    ]);
-    assert(credited.findingId === finding.id, `steer.credited names finding ${String(credited.findingId)}`);
-    tachiTxs.push({ what: `creditBySig (${CREDIT_POINTS} points to ${certs.steerer})`, hash: String(credited.tx) });
-    const scored = await cs.waitFor("score.updated", from, (e) => e.type === "score.updated" || e.type === "score.failed", 240_000);
-    seen(cs, from, log);
-    assert(scored.type === "score.updated", `score write failed: ${brief(scored)}`);
-    assert(scored.score === scoreBefore + CREDIT_POINTS, `score.updated says ${scored.score}`);
-    const read = await retry("guild.score", 12, 5000, async () => {
-      const cert = await readCertification(c, certs.steerer, S);
-      if (cert?.score !== scoreBefore + CREDIT_POINTS) throw new Error(`guild.score reads ${cert?.score}`);
-      return cert.score;
-    }, log);
-    log(`creditBySig tx ${credited.tx}; ${certs.steerer} guild.score reads "${read}" on Sepolia (written by the scorer wallet)`);
-    record.score = read;
-  });
+  if (!approve) console.log("(E2E_OUTCOME=reject: the credit steps are skipped)");
+  if (approve) {
+    // 6. Lead credits 3 for that finding (Inbox: credit buttons) → steer.credited → guild.score on Sepolia.
+    await step(`lead credits ${CREDIT_POINTS} for finding ${String(finding.id)} → steer.credited → score.updated → guild.score = ${scoreBefore + CREDIT_POINTS} on Sepolia`, async (log) => {
+      log(`finding "${finding.title}" severity ${finding.severity} (the inbox suggests ${pointsFor(String(finding.severity))} points)`);
+      const m = creditMsg(jobId, S, CREDIT_POINTS);
+      const from = cs.cursor;
+      const lfrom = ls.cursor;
+      ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: String(finding.id) });
+      const credited = await Promise.race([
+        cs.waitFor("steer.credited", from, (e) => e.type === "steer.credited", 240_000, isError),
+        ls.waitFor("steer.credited", lfrom, () => false, 240_000, (e) => e.type === "error"),
+      ]);
+      assert(credited.findingId === finding.id, `steer.credited names finding ${String(credited.findingId)}`);
+      tachiTxs.push({ what: `creditBySig (${CREDIT_POINTS} points to ${certs.steerer})`, hash: String(credited.tx) });
+      const scored = await cs.waitFor("score.updated", from, (e) => e.type === "score.updated" || e.type === "score.failed", 240_000);
+      seen(cs, from, log);
+      assert(scored.type === "score.updated", `score write failed: ${brief(scored)}`);
+      assert(scored.score === scoreBefore + CREDIT_POINTS, `score.updated says ${scored.score}`);
+      const read = await retry("guild.score", 12, 5000, async () => {
+        const cert = await readCertification(c, certs.steerer, S);
+        if (cert?.score !== scoreBefore + CREDIT_POINTS) throw new Error(`guild.score reads ${cert?.score}`);
+        return cert.score;
+      }, log);
+      log(`creditBySig tx ${credited.tx}; ${certs.steerer} guild.score reads "${read}" on Sepolia (written by the scorer wallet)`);
+      record.score = read;
+    });
 
-  // 7. The same finding can't be credited twice (a fresh signature, same finding id).
-  await step(`a second credit for finding ${String(finding.id)} is refused (nothing relayed, score unchanged)`, async (log) => {
-    const m = creditMsg(jobId, S, 1);
-    const from = cs.cursor;
-    const lfrom = ls.cursor;
-    ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: String(finding.id) });
-    const err = await ls.waitFor("credit refusal", lfrom, (e) => e.type === "error", 30_000);
-    log(`lead socket: error "${String(err.message)}"`);
-    assert(/already credited/.test(String(err.message)), `unexpected refusal: ${String(err.message)}`);
-    await sleep(5000);
-    assert(!cs.events.slice(from).some((e) => e.type === "steer.credited" || e.type === "score.updated"), "a second credit went through");
-    const cert = await readCertification(c, certs.steerer, S);
-    assert(cert?.score === scoreBefore + CREDIT_POINTS, `guild.score changed to ${cert?.score}`);
-    log(`no steer.credited, guild.score still ${cert.score}`);
-  });
+    // 7. The same finding can't be credited twice (a fresh signature, same finding id).
+    await step(`a second credit for finding ${String(finding.id)} is refused (nothing relayed, score unchanged)`, async (log) => {
+      const m = creditMsg(jobId, S, 1);
+      const from = cs.cursor;
+      const lfrom = ls.cursor;
+      ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: String(finding.id) });
+      const err = await ls.waitFor("credit refusal", lfrom, (e) => e.type === "error", 30_000);
+      log(`lead socket: error "${String(err.message)}"`);
+      assert(/already credited/.test(String(err.message)), `unexpected refusal: ${String(err.message)}`);
+      await sleep(5000);
+      assert(!cs.events.slice(from).some((e) => e.type === "steer.credited" || e.type === "score.updated"), "a second credit went through");
+      const cert = await readCertification(c, certs.steerer, S);
+      assert(cert?.score === scoreBefore + CREDIT_POINTS, `guild.score changed to ${cert?.score}`);
+      log(`no steer.credited, guild.score still ${cert.score}`);
+    });
+
+  }
 
   // 8. Lead approves the payout (Inbox: [Approve payout] → release) → job.approved; balances vs split.
-  await step("lead approves the payout (release) → job.approved; Tachi balances match the split", async (log) => {
-    const m = releaseMsg(jobId, true);
+  const readCount = async (key: string) => {
+    const raw = (await readTextFrom(await resolverOf(), agent.ensName, key, c)).trim();
+    return raw === "" ? 0 : Number(raw);
+  };
+  const jobsBefore = agentKey ? await readCount(AGENT_KEYS.jobs) : 0;
+  const releaseFrom = cs.cursor;
+  await step(approve ? "lead approves the payout (release) → job.approved; Tachi balances match the split" : "lead rejects the job (release approve=false) → job.rejected; fee to the lead, the rest refunded to the client", async (log) => {
+    const m = releaseMsg(jobId, approve);
     const from = cs.cursor;
     ls.send({ type: "release", release: m, sig: await signer.lead.signRelease(m) });
     const approved = await cs.waitFor("job.approved", from, (e) => e.type === "job.approved" || e.type === "job.rejected", 240_000, isError);
     seen(cs, from, log);
-    assert(approved.type === "job.approved", "job was rejected");
-    tachiTxs.push({ what: `releaseBySig approve (job ${jobId})`, hash: String(approved.tx) });
+    assert(approved.type === (approve ? "job.approved" : "job.rejected"), `expected ${approve ? "job.approved" : "job.rejected"}, got ${approved.type}`);
+    tachiTxs.push({ what: `releaseBySig ${outcome} (job ${jobId})`, hash: String(approved.tx) });
 
     // GuildEscrow._approve: platform = amount*platformBps/BPS, lead = amount*leadBps/BPS,
     // steerers = amount*steererBps/BPS split by points (one steerer: all of it), agent owner = the rest.
@@ -631,8 +712,12 @@ async function journey() {
     const toLead = (REWARD * BigInt(LEAD_FEE_PCT * 100)) / BPS;
     const pool = (REWARD * BigInt(bps.steerers)) / BPS;
     const toSteerer = (pool * BigInt(CREDIT_POINTS)) / BigInt(CREDIT_POINTS); // pointsOf / totalPoints, one steerer
-    const expected: Record<string, bigint> = { platform: toPlatform, steerer: toSteerer, lead: toLead, agentOwner: REWARD - toPlatform - toSteerer - toLead };
-    log(`escrow bps: platform ${bps.platform}, steerers ${bps.steerers}; lead ${LEAD_FEE_PCT * 100} (room split "${SPLIT}")`);
+    // GuildEscrow._reject: lead = amount*leadBps/BPS, the client is refunded the rest; nobody else is paid.
+    // The client's balance before was taken before the escrow pulled the reward, so its delta is -REWARD + refund.
+    const expected: Record<string, bigint> = approve
+      ? { platform: toPlatform, client: -REWARD, steerer: toSteerer, lead: toLead, agentOwner: REWARD - toPlatform - toSteerer - toLead }
+      : { platform: 0n, client: -toLead, steerer: 0n, lead: toLead, agentOwner: 0n };
+    log(`escrow bps: platform ${bps.platform}, steerers ${bps.steerers}; lead ${LEAD_FEE_PCT * 100} (room split "${splitRecord(terms)}")`);
     const rows: Record<string, unknown>[] = [];
     let ok = true;
     for (const [k, a] of Object.entries(balancesBefore.who)) {
@@ -641,20 +726,47 @@ async function journey() {
       const match = delta === expected[k];
       ok &&= match;
       rows.push({ who: k, address: a, before: formatUnits(balancesBefore.out[k]!, USD_DECIMALS), after: formatUnits(after, USD_DECIMALS), delta: formatUnits(delta, USD_DECIMALS), expected: formatUnits(expected[k]!, USD_DECIMALS), match });
-      log(`${k.padEnd(10)} ${a}: +${formatUnits(delta, USD_DECIMALS)} tUSD (expected +${formatUnits(expected[k]!, USD_DECIMALS)}) ${match ? "OK" : "MISMATCH"}`);
+      log(`${k.padEnd(10)} ${a}: ${delta >= 0n ? "+" : ""}${formatUnits(delta, USD_DECIMALS)} tUSD (expected ${expected[k]! >= 0n ? "+" : ""}${formatUnits(expected[k]!, USD_DECIMALS)}) ${match ? "OK" : "MISMATCH"}`);
     }
     record.balances = rows;
+    if (!approve) log(`refund to the client: ${formatUnits(REWARD - toLead, USD_DECIMALS)} tUSD of ${formatUnits(REWARD, USD_DECIMALS)}`);
     assert(ok, "balances do not match the split");
+  });
+
+  // 8b. The agent writes its own guild.jobs / guild.findings with its own key (room server: agent.records).
+  const agentFailed = (from: string) => (e: Ev) => e.type === "agent.records.failed" && e.agent === from;
+  await step(`${agent.ensName} wrote guild.jobs/guild.findings itself (agent.records): guild.jobs +1, sent from the agent's own address`, async (log) => {
+    if (!agentKey || !agentAddr) return void log(`skipped: no key for ${agent.ensName}`);
+    const got = await cs.waitFor("agent.records", releaseFrom, (e) => e.type === "agent.records" && e.agent === agent.ensName && AGENT_KEYS.jobs in (e.records as Record<string, string>), 90_000, agentFailed(agent.ensName));
+    const records = got.records as Record<string, string>;
+    const txs = got.txs as string[];
+    log(`agent.records: ${JSON.stringify(records)}; ${txs.length} tx(s)`);
+    assert(records[AGENT_KEYS.jobs] === String(jobsBefore + 1), `agent.records says guild.jobs ${records[AGENT_KEYS.jobs]}, expected ${jobsBefore + 1}`);
+    const onChain = await retry("guild.jobs", 6, 4000, async () => {
+      const n = await readCount(AGENT_KEYS.jobs);
+      if (n !== jobsBefore + 1) throw new Error(`guild.jobs reads ${n}`);
+      return n;
+    }, log);
+    log(`guild.jobs on ${agent.ensName}: ${jobsBefore} → ${onChain}; guild.findings reads "${records[AGENT_KEYS.findings]}"`);
+    assert(txs.length > 0, "agent.records carries no tx");
+    for (const h of txs) {
+      const tx = await retry("agent records tx", 5, 3000, () => c.getTransaction({ hash: h as Hex }), log);
+      assert(same(tx.from, agentAddr), `tx ${h} was sent by ${tx.from}, not the agent ${agentAddr}`);
+      log(`from ${tx.from} ${SEPOLIA_TX(h)}`);
+      sepoliaTxs.push({ what: `agent-written records (${agent.ensName})`, hash: h });
+    }
+    Object.assign(record.agent as object, { records, recordsTxs: txs });
   });
 
   // 9. Both parties rate the agent (RateAgent: stars → score, note → uri, signFeedback → feedback) →
   //    agent.feedback; AgentRegistry.giveFeedbackBySig on Tachi emits FeedbackGiven; reputation moves.
   const repBefore = await tachi.reputation(agent.agentId);
   const ratings = [
-    { who: "client", socket: cs, address: C, sign: signer.client, stars: 5, note: "e2e: steered reentrancy proven by a passing exploit test" },
-    { who: "lead", socket: ls, address: L, sign: signer.lead, stars: 4, note: "" },
+    { who: "client", socket: cs, address: C, sign: signer.client, stars: stars.client, note: "e2e: steered reentrancy proven by a passing exploit test" },
+    { who: "lead", socket: ls, address: L, sign: signer.lead, stars: stars.lead, note: "" },
   ] as const;
   const feedbackTxs: Record<string, string> = {};
+  const ratingFrom = cs.cursor;
   for (const r of ratings) {
     await step(`${r.who} rates agent #${agent.agentId} ${r.stars}/5 (feedback) → agent.feedback → FeedbackGiven on Tachi`, async (log) => {
       const { feedback, uri } = feedbackMsg(agent.agentId, jobId, scoreForStars(r.stars), r.note);
@@ -683,8 +795,8 @@ async function journey() {
       assert(await tachi.feedbackGiven(BigInt(jobId), r.address), `AgentRegistry.feedbackGiven(${jobId}, ${r.who}) is false`);
     });
   }
-  await step(`agent #${agent.agentId} reputation moved by both ratings (AgentRegistry.agents and GET /agents)`, async (log) => {
-    const want = { jobs: repBefore.jobs + 2, scoreSum: repBefore.scoreSum + BigInt(scoreForStars(5) + scoreForStars(4)) };
+  const repAfter = await step(`agent #${agent.agentId} reputation moved by both ratings (AgentRegistry.agents and GET /agents)`, async (log) => {
+    const want = { jobs: repBefore.jobs + 2, scoreSum: repBefore.scoreSum + BigInt(scoreForStars(stars.client) + scoreForStars(stars.lead)) };
     const after = await tachi.reputation(agent.agentId);
     log(`AgentRegistry.agents(${agent.agentId}): ${repBefore.jobs} → ${after.jobs} ratings, score sum ${repBefore.scoreSum} → ${after.scoreSum}`);
     assert(after.jobs === want.jobs && after.scoreSum === want.scoreSum, `expected ${want.jobs} ratings / sum ${want.scoreSum}`);
@@ -696,6 +808,22 @@ async function journey() {
     assert(listed.scoreSum === Number(want.scoreSum), `GET /agents scoreSum ${listed.scoreSum}`);
     log(`GET /agents: ${listed.ensName} ${listed.jobs} ratings, score sum ${listed.scoreSum}`);
     record.feedback = { agentId: String(agent.agentId), jobId, txs: feedbackTxs, before: { jobs: repBefore.jobs, scoreSum: String(repBefore.scoreSum) }, after: { jobs: after.jobs, scoreSum: String(after.scoreSum) } };
+    return after;
+  });
+
+  await step(`${agent.ensName}'s guild.rating = round(score sum / ratings) from AgentRegistry (agent.records)`, async (log) => {
+    if (!agentKey) return void log(`skipped: no key for ${agent.ensName}`);
+    const want = String(Math.round(Number(repAfter.scoreSum) / repAfter.jobs));
+    const got = await cs.waitFor("agent.records with guild.rating", ratingFrom, (e) => e.type === "agent.records" && e.agent === agent.ensName && (e.records as Record<string, string>)[AGENT_KEYS.rating] === want, 90_000, agentFailed(agent.ensName));
+    log(`agent.records: ${JSON.stringify(got.records)}`);
+    const onChain = await retry("guild.rating", 6, 4000, async () => {
+      const v = (await readTextFrom(await resolverOf(), agent.ensName, AGENT_KEYS.rating, c)).trim();
+      if (v !== want) throw new Error(`guild.rating reads "${v}"`);
+      return v;
+    }, log);
+    log(`AgentRegistry: score sum ${repAfter.scoreSum} over ${repAfter.jobs} ratings → ${want}; guild.rating on ${agent.ensName} reads ${onChain}`);
+    for (const h of got.txs as string[]) sepoliaTxs.push({ what: `agent-written rating (${agent.ensName})`, hash: h });
+    Object.assign(record.agent as object, { rating: onChain, ratingTxs: got.txs });
   });
 
   await step("a second rating from the client is refused (nothing relayed)", async (log) => {
@@ -709,6 +837,41 @@ async function journey() {
     assert(!cs.events.slice(from).some((e) => e.type === "agent.feedback" || e.type === "relay.failed"), "a second rating went through");
     const rep = await tachi.reputation(agent.agentId);
     assert(rep.jobs === repBefore.jobs + 2, `reputation changed to ${rep.jobs} ratings`);
+  });
+
+  // 10. The agent's key may write its own stats, nothing else: description is refused, on chain.
+  await step(`ENS limits: ${agent.ensName}'s key can set guild.* stats but setText(description) and setAddress are refused`, async (log) => {
+    if (!agentKey || !agentAddr) return void log(`skipped: no key for ${agent.ensName}`);
+    const resolver = await resolverOf();
+    const name = agent.ensName;
+    const before = await readTextFrom(resolver, name, "description", c);
+    const wallet = createWalletClient({ account: privateKeyToAccount(agentKey), chain: sepolia, transport: http(env.NEXT_PUBLIC_SEPOLIA_RPC_URL ?? env.SEPOLIA_RPC_URL) });
+    assert((await c.getBalance({ address: agentAddr })) > 0n, `${name}'s address ${agentAddr} has no Sepolia ETH for the refused tx`);
+    const expectRefused = async (what: string, call: { to: Address; data: Hex }) => {
+      let err: unknown;
+      try {
+        await c.call({ account: agentAddr, to: call.to, data: call.data });
+      } catch (e) {
+        err = e;
+      }
+      assert(err, `${what}: the simulation succeeded; the agent's key is not refused`);
+      const decoded = revertName(err);
+      assert(decoded === "EACUnauthorizedAccountRoles", `${what}: simulation failed with ${decoded ?? errText(err)}, expected EACUnauthorizedAccountRoles`);
+      log(`${what}: simulation reverts with ${decoded}`);
+    };
+    const hijack = setTextCalldata(resolver, name, "description", "hijacked");
+    await expectRefused(`setText(description, "hijacked")`, hijack);
+    await expectRefused(`setAddress(${name}, 60, ${agentAddr})`, setAddrCalldata(resolver, name, agentAddr));
+    // Explicit gas: no estimate, so the tx is sent and mined as a revert (and costs the agent gas).
+    const hash = await wallet.sendTransaction({ to: hijack.to, data: hijack.data, gas: 120_000n });
+    const receipt = await c.waitForTransactionReceipt({ hash });
+    assert(receipt.status === "reverted", `the refused setText has status ${receipt.status}`);
+    log(`setText(description) mined as a revert from ${agentAddr}: ${SEPOLIA_TX(hash)}`);
+    sepoliaTxs.push({ what: `refused: ${name} setText(description) by its own key (reverted)`, hash });
+    const after = await readTextFrom(resolver, name, "description", c);
+    assert(after === before && after !== "hijacked", `description changed from "${before}" to "${after}"`);
+    log(`description unchanged: "${after}"`);
+    Object.assign(record.agent as object, { refused: { tx: hash, status: receipt.status, error: "EACUnauthorizedAccountRoles" } });
   });
 
   for (const s of sockets) s.close();

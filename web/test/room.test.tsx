@@ -96,6 +96,9 @@ const fetchMock = vi.fn(async (url: string) => {
     { agentId: "1n", owner: AGENT_OWNER, node: "0x", ensName: "audit.agents.guildhall.eth", capability: "security-review", endpoint: "", jobs: 0, scoreSum: 0 },
     { agentId: "2n", owner: OTHER_OWNER, node: "0x", ensName: "gas.agents.guildhall.eth", capability: "gas", endpoint: "" },
   ]);
+  if (path === `/playbook?agent=${encodeURIComponent("audit.agents.guildhall.eth")}`) {
+    return reply(200, [{ id: 1, rule: "audit's own lesson", taughtBy: "bob.certified.guildhall.eth", jobId: "3", status: "active", hits: 2 }]);
+  }
   if (path === "/playbook") return reply(200, [{ id: 1, rule: "check reentrancy before transfers", taughtBy: "alice.certified.guildhall.eth", jobId: "1", status: "probation", hits: 0 }]);
   return reply(404, { error: `no route ${path}` });
 });
@@ -235,6 +238,37 @@ describe("/[room] page", () => {
     expect(within(feed).getByText(/Reentrancy in withdraw/).closest("li")).toHaveAttribute("data-proven", "true");
     expect(await screen.findByText(/check reentrancy before transfers/)).toBeInTheDocument();
     expect(screen.getByText(/taught by alice.certified.guildhall.eth/)).toBeInTheDocument();
+  });
+
+  it("a room with an agent shows that agent's playbook; live lessons merge only from the same agent's book", async () => {
+    viewer.address = DAVE;
+    room.state = baseState({ agentName: "audit.agents.guildhall.eth" });
+    room.events = [
+      ev({ type: "playbook.lesson", id: 2, rule: "audit's new lesson", from: "alice.certified.guildhall.eth", agent: "audit.agents.guildhall.eth" }),
+      // another book's lesson whose id collides with nothing here: never shown in this room's book
+      ev({ type: "playbook.lesson", id: 5, rule: "gas agent's lesson", from: "alice.certified.guildhall.eth", agent: "gas.agents.guildhall.eth" }),
+      // an id the agent's fetched book already has: the same lesson, shown once
+      ev({ type: "playbook.lesson", id: 1, rule: "audit's own lesson", from: "bob.certified.guildhall.eth", agent: "audit.agents.guildhall.eth" }),
+    ];
+    render(<RoomPage />);
+    const book = await screen.findByRole("region", { name: "Playbook" });
+    await waitFor(() => expect(within(book).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "audit's own lesson (taught by bob.certified.guildhall.eth)",
+      "audit's new lesson (taught by alice.certified.guildhall.eth)",
+    ]));
+    expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/playbook?agent=audit.agents.guildhall.eth"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/playbook"))).toBe(false);
+  });
+
+  it("a legacy lesson event (no agent) never merges into an agent's book even when its id is new", async () => {
+    viewer.address = DAVE;
+    room.state = baseState({ agentName: "audit.agents.guildhall.eth" });
+    room.events = [ev({ type: "playbook.lesson", id: 9, rule: "legacy lesson", from: "alice.certified.guildhall.eth" })];
+    render(<RoomPage />);
+    const book = await screen.findByRole("region", { name: "Playbook" });
+    await waitFor(() => expect(within(book).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "audit's own lesson (taught by bob.certified.guildhall.eth)",
+    ]));
   });
 
   it("a certified viewer signs Apply with [Request to steer]", async () => {

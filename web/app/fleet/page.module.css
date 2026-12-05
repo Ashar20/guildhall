@@ -1,0 +1,46 @@
+.empty { color: var(--lichen); }
+
+/* Nested lists: each level of descent is indented under its parent behind a gilt-tinted rule. */
+.tree { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-4); }
+.tree .tree { margin-top: var(--s-4); margin-left: var(--s-3); padding-left: var(--s-5); border-left: 1px solid var(--gilt-deep); }
+.item { margin: 0; position: relative; }
+.tree .tree > .item::before {
+  content: ""; position: absolute; left: calc(-1 * var(--s-5)); top: 1.6rem; width: var(--s-4); border-top: 1px solid var(--gilt-deep);
+}
+
+.agent { padding: var(--s-4) var(--s-5); }
+/* Greyed without container opacity (which would drag text below AA): dashed, transparent, and every text colour is lichen or lighter on baize. */
+.agent[data-status="retired"] { background: transparent; border-style: dashed; }
+.agent[data-status="retired"] .name a,
+.agent[data-status="retired"] .gen,
+.agent[data-status="retired"] .rating,
+.agent[data-status="retired"] .pay,
+.agent[data-status="retired"] .teachers h3 { color: var(--lichen); }
+
+.top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s-1) var(--s-4); }
+.name { margin: 0; font: 500 var(--step-0) / 1.35 var(--font-mono); letter-spacing: 0; min-width: 0; overflow-wrap: anywhere; }
+.name a { text-decoration: none; }
+.name a:hover { text-decoration: underline; }
+
+.badges { margin: 0; display: flex; gap: var(--s-3); align-items: baseline; font-size: var(--step--1); }
+.gen { font-family: var(--font-display); font-style: italic; color: var(--gilt); font-size: var(--step-0); font-variant-numeric: lining-nums; }
+.state { color: var(--lichen); font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.75rem; }
+
+.cap { margin: var(--s-1) 0 var(--s-3); color: var(--lichen); font-size: var(--step--1); }
+.rating { margin: 0; font-weight: 600; font-variant-numeric: lining-nums; }
+.reported, .pay { margin: var(--s-1) 0 0; font-size: var(--step--1); color: var(--lichen); }
+.pay { color: var(--parchment); }
+.owner { margin: var(--s-3) 0 0; font-size: var(--step--1); color: var(--lichen); display: flex; flex-wrap: wrap; gap: var(--s-2); min-width: 0; }
+.owner a { font-family: var(--font-mono); font-size: 0.75rem; overflow-wrap: anywhere; }
+
+.teachers { margin-top: var(--s-4); padding-top: var(--s-3); border-top: 1px solid var(--rule); }
+.teachers h3 { margin: 0 0 var(--s-2); font: 600 0.75rem / 1.2 var(--font-body); letter-spacing: 0.1em; text-transform: uppercase; color: var(--gilt); }
+.teachers ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-1); font-size: var(--step--1); }
+.teachers li { font-family: var(--font-mono); overflow-wrap: anywhere; font-variant-numeric: lining-nums; }
+.inherited { color: var(--lichen); }
+.none { margin: 0; font-size: var(--step--1); color: var(--lichen); }
+
+@media (max-width: 40rem) {
+  .tree .tree { margin-left: var(--s-1); padding-left: var(--s-4); }
+  .tree .tree > .item::before { left: calc(-1 * var(--s-4)); width: var(--s-3); }
+}

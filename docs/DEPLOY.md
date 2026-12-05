@@ -49,6 +49,54 @@ registry is remembered in `.env` as `AGENT_REGISTRATION_PREVIOUS` and its ENSIP-
 set to `""`. TestUSD is kept (balances survive). Update the web app's `NEXT_PUBLIC_*` addresses and
 restart the room server after a redeploy.
 
+### Generation 1 on its own resolver
+
+After the Tachi steps, the seed treats `audit.agents.guildhall.eth` as generation 1 of the agent fleet:
+
+- Its key is the even-Y form of `AGENT_OWNER_KEY`, saved in the key store (`AGENT_KEYS_FILE`, default
+  `agent/agent-keys.json`, mode 0600, git-ignored: back it up). Its address must equal
+  `AGENT_OWNER_TACHI_ADDRESS`, otherwise the seed stops. A different key already stored under the name is
+  refused.
+- `agent/playbook.json` is copied to `PLAYBOOK_DIR/audit.agents.guildhall.eth.json` (default
+  `agent/playbooks/`) when that file is missing.
+- The agent gets its own PermissionedResolver (deployed by the deployer, who keeps all roles on it). The seed
+  writes its text records (including `guild.capability`, `guild.generation`, `guild.status`), the ENSIP-28
+  owned-account records (consent signed by the agent's own key), and the ENSIP-31 `payment-preference`
+  record (TestUSD on Tachi). It also grants the agent's key the per-key text roles for `guild.jobs`,
+  `guild.findings` and `guild.rating`. Only after that does it point the name at the new resolver, so the name
+  never resolves empty. The old records on the deployer's shared resolver stay in place, unused.
+- The agent's address gets 0.002 Sepolia ETH from the deployer when it holds less than 0.001.
+
+Everything is idempotent. The shared helpers are in `scripts/lib/tachi-tx.ts` and `scripts/lib/agent-name.ts`.
+
+### The fleet: `npm run fleet`
+
+The fleet job is run by the operator (it needs `DEPLOYER_KEY`, `TACHI_RELAY_KEY`), never by the room server. Run
+`npm run fleet -- --dry-run` first: it prints the plan and sends nothing.
+
+- Spawn: an agent with at least 2 ratings and an average of +50 or more gets one child, ever. The job writes the
+  child's key to the key store before anything else, copies the parent's playbook to
+  `PLAYBOOK_DIR/<child name>.json`, funds the child with a few sats from the relay key, registers it on AgentRegistry,
+  and creates `<label>-g<gen>.agents.guildhall.eth` on its own resolver with the ENSIP-25 record. It needs the
+  deployer to hold at least 0.01 ETH and the relay at least 10,000 sats, and stops before sending otherwise.
+- Retire: an agent with at least 2 ratings and an average below 0 gets `guild.status = retired` from the deployer.
+- Re-running is safe: finished steps print `exists`, and a child a crash left half-made is finished.
+
+The room server reads the same two paths, so it must see the files the fleet job writes:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENT_KEYS_FILE` | `agent/agent-keys.json` | key store (mode 0600, git-ignored). Back it up; losing a child's key loses its ability to write its own records |
+| `PLAYBOOK_DIR` | `agent/playbooks/` | one playbook per agent name |
+
+In the container only `/data` is a volume (`VOLUME /data`), so set `AGENT_KEYS_FILE=/data/agent-keys.json` and
+`PLAYBOOK_DIR=/data/playbooks`, both writable by the container user (`node`, uid 1000). Without them the key store and
+playbooks land under `/app/agent/` and are lost on restart. `npm run fleet` runs outside the container but must write the
+same files: run it against the same volume, or copy the new key and playbook in. The room server re-reads the key store when it
+meets a name it holds no key for (at most once every 5 s), so a child spawned after startup writes its records without
+a restart.
+The key store holds testnet keys only.
+
 > **Agent owner address on Tachi.** Tachi's `msg.sender` for a key is the Ethereum address of the
 > key's **even-Y** (BIP-340) form. `AGENT_OWNER_KEY`'s public point has odd Y, so on Tachi it acts
 > as `0x7554Bf3Be785553C8F1472DB24E7a772161C8921`, the Ethereum address of `n − key`. It does not

@@ -25,7 +25,7 @@ export type AgentFeedback = { agentId: string; jobId: string; from: Address; sco
  * and its agent owner (whose agent is rated; a later draft overwrites RoomState.agentOwner). agentOwner is
  * absent for jobs finished before it was recorded.
  */
-export type FinishedJob = { jobId: string; lead: Address; outcome: "approved" | "rejected"; agentOwner?: Address };
+export type FinishedJob = { jobId: string; lead: Address; outcome: "approved" | "rejected"; agentOwner?: Address; agentName?: string };
 
 /** A candidate lead's signed AcceptLead, waiting for the client's SetEvaluator (lead.change). */
 export type LeadOffer = { lead: Address; accept: AcceptLead; leadSig: Hex; at: number };
@@ -38,6 +38,8 @@ export type RoomState = {
   leadBps?: number;
   /** The posted job's agent owner: never a lead (the escrow would revert with RoleConflict). */
   agentOwner?: Address;
+  /** ENS name of the registry agent that owns `agentOwner`, set at draft when the server reads the registry. */
+  agentName?: string;
   /** Signed offers from candidate leads (latest per lead); cleared when the lead changes. */
   leadOffers?: LeadOffer[];
   /** The posted job's escrow deadline (unix s): after it anyone may trigger refundExpired. */

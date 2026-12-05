@@ -56,6 +56,7 @@ npm run seed                        # checks the ENS tree + Tachi contracts (pri
 npm run setup:scorer                # the room server's score wallet: SCORER_KEY, funded, ROLE_SET_TEXT on the cert resolver
 npm run agent                       # room server on :8787; refuses to start on a partial config (ALLOW_FAKE=1 for local fakes)
 npm run dev -w web                  # web app on :3000
+npm run fleet -- --dry-run          # the fleet plan (spawn / retire from on-chain ratings); drop --dry-run to send
 ```
 
 `forge test` covers the escrow, relay, registrars and both exploit tests: the reentrancy drain on
@@ -137,10 +138,45 @@ The Sepolia mirror (local testing only) still deploys with
 
 Room server container, Vercel and the post-hosting ENS step: [docs/DEPLOY.md](docs/DEPLOY.md).
 
+### Payment preferences, agent-written records and the fleet
+
+**Payment preference (ENSIP-31).** Each agent publishes `payment-preference`, an ENSIP-24 data record: concatenated
+ERC-7930 addresses of the tokens it accepts, here TestUSD on Tachi (`eip155:0x54434849`; see `packages/ens/src/payment.ts`).
+The room server reads it before it drafts an escrow. `GET /escrow/terms` returns the token and chain to use. A draft is
+refused when the agent's preference does not list tUSD on Tachi, or when the agent is retired.
+
+**The agent writes its own track record.** `guild.jobs`, `guild.findings` and `guild.rating` (average of its Tachi ratings,
+`-100..100`) are written by the agent's own key after each job closes. That key holds `grantSetterRoles` for those three text
+keys on its own PermissionedResolver and nothing else (`scripts/lib/agent-name.ts`), so it cannot change `description`, its
+address or its payment preference. The e2e shows both sides: an allowed `guild.jobs` write by the agent key, and the same key's
+`setText(description)`, which mines as a revert (`EACUnauthorizedAccountRoles`). The room server emits `agent.records` when the
+write lands and `agent.records.failed` when it does not.
+
+**Fleet records** (set by the operator): `guild.parent`, `guild.generation`, `guild.status` (`active` or `retired`),
+`guild.capability`. Children are named `<label>-g<gen>.agents.guildhall.eth`, each with its own resolver and key. Generation 1,
+`audit.agents.guildhall.eth`, moves to its own resolver and keeps its existing AgentRegistry registration and ratings (#1 in the current deployment).
+
+**The fleet job.** `npm run fleet` (`scripts/fleet.ts`, run by the operator) reads every agent's ratings from AgentRegistry and
+its fleet records from ENS, then plans:
+- **Spawn** a child of an agent with at least 2 ratings and an average of +50 or more. One child per parent, ever. The child gets
+  a new key in the key store, a copy of the parent's playbook, a few sats from the relay key, registers itself on AgentRegistry
+  and gets its own ENS name with the ENSIP-25 record.
+- **Retire** an agent with at least 2 ratings and an average below 0: the deployer writes `guild.status = retired`. The room
+  server then hides it from `GET /agents` and refuses drafts for it.
+- A budget guard stops any spawn when the deployer holds under 0.01 ETH or the relay under 10,000 sats.
+
+`npm run fleet -- --dry-run` prints the plan and sends nothing. The job is idempotent and resumes a half-made child.
+
+**`/fleet` page.** The web app's `/fleet` shows the tree from `GET /fleet`: each agent's generation, parent, status,
+capability, Tachi ratings, its own `guild.*` records, payment preference, the agent name linked to the ENS app and the owner address linked to the Tachi explorer. Retired agents are greyed.
+Each agent also lists its teachers: the steerers whose proven lessons are in its playbook, with each teacher line showing "(N inherited)" for
+lessons that came from the parent (`GET /playbook?agent=<name>` serves the playbook).
+
 ## Prize tracks: requirements checklist
 
 ### ENS: Best Integration of AI Agents with ENSv2 ($5,000)
 - [x] ENS clearly improves identity/discoverability (rooms, certs, member names and the agent are all names; roles are read live from ENS)
+- [x] Agents act through ENS: ENSIP-31 payment preferences decide how an agent is paid, each agent writes its own track record under EAC limits (allowed and refused write in the e2e), and an operator-run fleet spawns and retires agents from on-chain ratings ([above](#payment-preferences-agent-written-records-and-the-fleet))
 - [ ] Join-by-link (not exercised in the live run)
 - [x] Names registered on **Sepolia or Mainnet** and resolving (bonus: Mainnet)
 - [ ] Functional demo, **no hard-coded values**. The live run (below) worked. Contract addresses come from `.env` (written by the deploy scripts), room rules from ENS text records, the agent from AgentRegistry logs and the split bps from the escrow on chain. Still hard-coded: the post form's split string (`owner=60,steerers=30,platform=10`, which mirrors the escrow's immutable bps) and the fixed set of demo targets.
@@ -242,6 +278,19 @@ steerers 30, lead 5, agent owner 55 tUSD).
 | Room opened (member registry, `RoomRegistrar.open`) | Sepolia | [`0xd6162a00…`](https://sepolia.etherscan.io/tx/0xd6162a0048115a775a0df5753448cfbf159702fef47be14a374450639e461dd9), [`0x73f2073e…`](https://sepolia.etherscan.io/tx/0x73f2073e653309c0d76f4a63387bae18e46e01e528fc4f79c08cf8299a767f4a) |
 | Hand-off to the lead; lead approves alice (name + `setAddr`) | Sepolia | [`0x546ef373…`](https://sepolia.etherscan.io/tx/0x546ef373d9f284fa1c6e9fb0b3b9414facc6185fc0d1cf83a6f872246e7d1ab6), [`0xf58a7f8d…`](https://sepolia.etherscan.io/tx/0xf58a7f8da2eb3fcc2af337441a1a8f247530cd0d70ce9ebf7e1deed2b69e1b93), [`0xf6705a79…`](https://sepolia.etherscan.io/tx/0xf6705a79257c8f4def0835f4db7f7a92d4a07e441cb8c90e5c7902ede28d0d8c) |
 
+### Live run 5 (fleet demo)
+Flow: seed moves generation 1 to its own resolver; `E2E_AGENT=audit.agents.guildhall.eth E2E_STARS=5,5 npm run e2e` rates it
+highly; `npm run fleet` spawns a child; `E2E_AGENT=<child> E2E_OUTCOME=reject E2E_STARS=1,1 npm run e2e` hires the child
+and rates it low; `npm run fleet` retires it. The mechanism is shown here, not that children are better.
+
+| Step | Chain | Result / tx |
+|---|---|---|
+| Seed (generation 1 on its own resolver) | Sepolia | TBD (filled after the live run) |
+| Run A (rate generation 1 highly; agent-written records, allowed and refused write) | Sepolia / Tachi | TBD (filled after the live run) |
+| Fleet spawn (child name, key store, registration, ENS records) | Sepolia / Tachi | TBD (filled after the live run) |
+| Run B (hire the child, reject, rate low) | Sepolia / Tachi | TBD (filled after the live run) |
+| Fleet retire (`guild.status = retired`) | Sepolia | TBD (filled after the live run) |
+
 ### Agentic Markets Finalist (top 10)
 Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.
 
@@ -341,6 +390,13 @@ the network through proxy settings rather than OS-level isolation.
 - **Credits are bound off-chain.** The finding-id rule and the score write are enforced by the room server. A lead can still sign
   Credits and submit them to `GuildEscrowRelay` directly (1-3 points per call on chain), shifting the steerers' share among members;
   `guild.score` only moves through the server.
+- **The retire threshold counts ratings, not distinct raters.** Two ratings below 0 retire an agent, and two ratings above +50
+  let it spawn, so colluding parties (or one party with two wallets) can push an agent either way.
+- **Agent keys control what they receive on Tachi; the EAC limits cover ENS records only.** A leaked agent key cannot rewrite its
+  description or payment preference on ENS, but it can move whatever the agent has been paid on Tachi.
+- **The fleet demo shows the mechanism, not that children are better.** A child starts from its parent's playbook and the
+  rating thresholds are small; the live run does not measure improvement.
+- **Agent keys are in a plain file** (`AGENT_KEYS_FILE`, testnet keys, mode 0600, git-ignored); there is no key custody beyond that.
 - **Presence can be spoofed:** `hello` is unsigned, so the viewer list is a hint, not an identity.
 - **`guildhall.eth` expires around 2027-01-02** (28-day registration); renew it before then (docs/DEPLOY.md).
 - **At most 15 holders per role** in each ENSv2 registry/resolver (EAC limit): rooms can hand ROLE_REGISTRAR to a limited number of
