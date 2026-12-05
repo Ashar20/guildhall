@@ -4,7 +4,7 @@ import { decodeFunctionData, getAddress, type Address, type Hex } from "viem";
 import { namehash } from "viem/ens";
 import { privateKeyToAccount } from "viem/accounts";
 import { ENS_V2, ROLE_REGISTRAR, dnsEncode, factoryAbi, registryAbi, resolverAbi } from "@guildhall/ens";
-import { TACHI_SALT, escrowDomain, recoverCredit, recoverRelease, type ServerEvent } from "@guildhall/steer";
+import { TACHI_SALT, escrowDomain, hashFeedbackUri, recoverCredit, recoverFeedback, recoverRelease, registryDomain, type ServerEvent } from "@guildhall/steer";
 import type { RoomSnapshot } from "../lib/room-client";
 
 const clientKey = privateKeyToAccount(`0x${"0c".repeat(32)}`);
@@ -16,6 +16,9 @@ const BOB = bobKey.address; // the lead
 const ALICE = aliceKey.address; // approved steerer
 const CAROL = carolKey.address; // certified, applies
 const DAVE: Address = "0x00000000000000000000000000000000000000da"; // no certification
+const AGENT_OWNER: Address = "0x00000000000000000000000000000000000000ad";
+const REGISTRY: Address = "0x00000000000000000000000000000000000000a2";
+const OTHER_OWNER: Address = "0x00000000000000000000000000000000000000ae";
 const ROOM = "vulnerablevault-k3f9.rooms.guildhall.eth";
 const ROOMS_REGISTRY: Address = "0x00000000000000000000000000000000000000a1";
 const MEMBERS: Address = "0x00000000000000000000000000000000000000f1";
@@ -89,6 +92,10 @@ const fetchMock = vi.fn(async (url: string) => {
     const c = certs[path.slice(7).toLowerCase()];
     return c ? reply(200, { certName: c }) : reply(404, { error: "none" });
   }
+  if (path === "/agents") return reply(200, [
+    { agentId: "1n", owner: AGENT_OWNER, node: "0x", ensName: "audit.agents.guildhall.eth", capability: "security-review", endpoint: "", jobs: 0, scoreSum: 0 },
+    { agentId: "2n", owner: OTHER_OWNER, node: "0x", ensName: "gas.agents.guildhall.eth", capability: "gas", endpoint: "" },
+  ]);
   if (path === "/playbook") return reply(200, [{ id: 1, rule: "check reentrancy before transfers", taughtBy: "alice.certified.guildhall.eth", jobId: "1", status: "probation", hits: 0 }]);
   return reply(404, { error: `no route ${path}` });
 });
@@ -135,7 +142,7 @@ beforeEach(() => {
   process.env.NEXT_PUBLIC_ROOM_SERVER = "http://srv.test";
   process.env.NEXT_PUBLIC_ESCROW_RELAY = RELAY;
   process.env.NEXT_PUBLIC_USD = "0x00000000000000000000000000000000000000d1";
-  process.env.NEXT_PUBLIC_AGENT_REGISTRY = "0x00000000000000000000000000000000000000a2";
+  process.env.NEXT_PUBLIC_AGENT_REGISTRY = REGISTRY;
   process.env.NEXT_PUBLIC_CERT_PARENT = "certified.guildhall.eth";
   process.env.NEXT_PUBLIC_ROOMS_PARENT = "rooms.guildhall.eth";
   process.env.NEXT_PUBLIC_CERT_REGISTRAR = "0x00000000000000000000000000000000000000c7";
@@ -470,5 +477,128 @@ describe("/[room] page", () => {
     expect(sendTransaction.mock.calls[0]![0].to).toBe(MEMBERS);
     expect(revoke).toMatchObject({ functionName: "revokeRootRoles", args: [ROLE_REGISTRAR, BOB] });
     await waitFor(() => expect(chain.registrars.has(BOB.toLowerCase())).toBe(false));
+  });
+});
+
+describe("rate the agent (AgentRegistry feedback)", () => {
+  const finished = (over: Partial<RoomSnapshot> = {}) => baseState({
+    jobId: undefined, agentOwner: AGENT_OWNER,
+    history: [ev({ type: "job.started", jobId: "7", target: VAULT }), ev({ type: "job.approved", jobId: "7", tx: "0x01" })],
+    finished: { jobId: "7", lead: BOB, outcome: "approved", agentOwner: AGENT_OWNER },
+    ...over,
+  });
+
+  it("a new draft for another agent: the form still rates the finished job's agent", async () => {
+    room.state = finished({ agentOwner: OTHER_OWNER });
+    viewer.address = CLIENT;
+    render(<RoomPage />);
+    const form = await screen.findByRole("region", { name: "Rate the agent" });
+    expect(await within(form).findByText("audit.agents.guildhall.eth")).toBeInTheDocument();
+    fireEvent.click(within(form).getByRole("radio", { name: "3 stars" }));
+    fireEvent.click(within(form).getByRole("button", { name: "Sign and send rating" }));
+    await waitFor(() => expect(sent("feedback")).toHaveLength(1));
+    expect(sent("feedback")[0].feedback.agentId).toBe(1n);
+  });
+
+  it("after sending, the form shows the server's error for this message, or our own relay failure, not another party's", async () => {
+    room.state = finished();
+    viewer.address = CLIENT;
+    const view = render(<RoomPage />);
+    const form = await screen.findByRole("region", { name: "Rate the agent" });
+    fireEvent.click(within(form).getByRole("radio", { name: "5 stars" }));
+    fireEvent.click(within(form).getByRole("button", { name: "Sign and send rating" }));
+    await waitFor(() => expect(sent("feedback")).toHaveLength(1));
+    expect(await within(form).findByText(/Waiting for Tachi/)).toBeInTheDocument();
+
+    // the lead's relay failure is not ours: still waiting
+    room.events = [ev({ type: "relay.failed", action: "feedback", reason: "timeout", from: BOB })];
+    view.rerender(<RoomPage />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(within(form).getByText(/Waiting for Tachi/)).toBeInTheDocument();
+
+    // a sender-only error for our feedback: shown, and the button is usable again
+    room.events = [...room.events, ev({ type: "error", action: "feedback", message: "feedback: expired" })];
+    view.rerender(<RoomPage />);
+    expect(await within(form).findByText(/feedback: expired/)).toBeInTheDocument();
+    expect(within(form).queryByText(/Waiting for Tachi/)).toBeNull();
+    expect(within(form).getByRole("button", { name: "Sign and send rating" })).toBeEnabled();
+
+    // send again; then our own relay failure
+    fireEvent.click(within(form).getByRole("button", { name: "Sign and send rating" }));
+    await waitFor(() => expect(sent("feedback")).toHaveLength(2));
+    room.events = [...room.events, ev({ type: "relay.failed", action: "feedback", reason: "reverted", from: CLIENT })];
+    view.rerender(<RoomPage />);
+    expect(await within(form).findByText(/relay failed/i)).toBeInTheDocument();
+    expect(within(form).getByRole("button", { name: "Sign and send rating" })).toBeEnabled();
+  });
+
+  it("after the payout the client picks stars and a note, signs Feedback over the registry's domain and sends it", async () => {
+    room.state = finished();
+    viewer.address = CLIENT;
+    render(<RoomPage />);
+    const form = await screen.findByRole("region", { name: "Rate the agent" });
+    expect(within(form).getByText(/audit.agents.guildhall.eth/)).toBeInTheDocument();
+    const send = within(form).getByRole("button", { name: "Sign and send rating" });
+    expect(send).toBeDisabled();
+    fireEvent.click(within(form).getByRole("radio", { name: "4 stars" }));
+    fireEvent.change(within(form).getByLabelText(/Note/), { target: { value: "clean, well-proven report" } });
+    fireEvent.click(send);
+    await waitFor(() => expect(sent("feedback")).toHaveLength(1));
+    const m = sent("feedback")[0];
+    expect(m.feedback).toMatchObject({ agentId: 1n, jobId: 7n, score: 50, uriHash: hashFeedbackUri("clean, well-proven report") });
+    expect(m.uri).toBe("clean, well-proven report");
+    expect(await recoverFeedback(registryDomain(REGISTRY, TACHI_SALT), m.feedback, m.sig)).toBe(CLIENT);
+  });
+
+  it("the lead rates too; nobody rates while the job runs; visitors and steerers never see the form", async () => {
+    room.state = finished();
+    viewer.address = BOB;
+    const asLead = render(<RoomPage />);
+    expect(await screen.findByRole("region", { name: "Rate the agent" })).toBeInTheDocument();
+    asLead.unmount();
+
+    for (const who of [DAVE, ALICE]) {
+      viewer.address = who;
+      const v = render(<RoomPage />);
+      await screen.findByRole("list", { name: "Feed" });
+      expect(screen.queryByRole("region", { name: "Rate the agent" })).toBeNull();
+      v.unmount();
+    }
+
+    room.state = baseState({ agentOwner: AGENT_OWNER }); // job 7 still running
+    viewer.address = CLIENT;
+    render(<RoomPage />);
+    await screen.findByRole("button", { name: "Pause" });
+    expect(screen.queryByRole("region", { name: "Rate the agent" })).toBeNull();
+  });
+
+  it("the form hides for a party once their rating is in; the feed shows it with the Tachi registry link", async () => {
+    room.state = finished();
+    room.events = [ev({ type: "agent.feedback", agentId: "1", jobId: "7", from: CLIENT, score: 50, uri: "solid work", tx: "abcdef0123456789" })];
+    viewer.address = CLIENT;
+    const c = render(<RoomPage />);
+    const feed = await screen.findByRole("list", { name: "Feed" });
+    const line = within(feed).getByText(/rated the agent/).closest("li")!;
+    expect(line.textContent).toMatch(/4\/5/);
+    expect(line.textContent).toMatch(/solid work/);
+    const link = within(line).getByRole("link");
+    expect(link).toHaveAttribute("href", `https://signet.tachibtcscan.com/evm/address/${REGISTRY}`);
+    expect(link.textContent).toMatch(/0xabcdef01/);
+    expect(screen.queryByRole("region", { name: "Rate the agent" })).toBeNull();
+    c.unmount();
+
+    viewer.address = BOB; // the lead has not rated yet
+    render(<RoomPage />);
+    expect(await screen.findByRole("region", { name: "Rate the agent" })).toBeInTheDocument();
+  });
+
+  it("a failed feedback relay is shown so the party can retry", async () => {
+    room.state = finished();
+    room.events = [ev({ type: "relay.failed", action: "feedback", reason: "timeout" })];
+    viewer.address = CLIENT;
+    render(<RoomPage />);
+    const form = await screen.findByRole("region", { name: "Rate the agent" });
+    expect(screen.getByRole("list", { name: "Feed" }).textContent).toMatch(/Relay failed \(feedback: timeout\)/);
+    expect(within(form).getByRole("button", { name: "Sign and send rating" })).toBeInTheDocument();
   });
 });

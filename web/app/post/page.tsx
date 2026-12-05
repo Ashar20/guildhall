@@ -18,6 +18,7 @@ import {
   USD_DECIMALS,
   checkLead,
   draftJob,
+  agentLabel,
   fetchAgents,
   fetchPermit,
   fetchTargets,
@@ -48,6 +49,10 @@ export default function PostPage() {
   const signer = useSigner();
 
   const [targets, setTargets] = useState<string[]>([]);
+  /** Capabilities on offer, in registry order (from every registered agent). */
+  const [services, setServices] = useState<string[]>([]);
+  const [service, setService] = useState("");
+  /** Agents the server discovered for the chosen capability. */
   const [agents, setAgents] = useState<AgentEntry[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [target, setTarget] = useState("");
@@ -71,9 +76,27 @@ export default function PostPage() {
       .then((t) => { setTargets(t); setTarget((cur) => cur || t[0] || ""); })
       .catch((e) => setLoadError(`Could not load contracts: ${errText(e)}`));
     fetchAgents()
-      .then((a) => { setAgents(a); setAgentId((cur) => cur || (a[0] ? String(a[0].agentId) : "")); })
+      .then((a) => {
+        const caps = [...new Set(a.map((x) => x.capability))];
+        setServices(caps);
+        setService((cur) => cur || caps[0] || "");
+      })
       .catch((e) => setLoadError(`Could not load agents: ${errText(e)}`));
   }, []);
+
+  // Discover by capability: ask the room server for the agents offering the chosen service.
+  useEffect(() => {
+    if (!service) return;
+    let live = true;
+    fetchAgents(service)
+      .then((a) => {
+        if (!live) return;
+        setAgents(a);
+        setAgentId((cur) => (a.some((x) => String(x.agentId) === cur) ? cur : a[0] ? String(a[0].agentId) : ""));
+      })
+      .catch((e) => live && setLoadError(`Could not load agents: ${errText(e)}`));
+    return () => { live = false; };
+  }, [service]);
 
   const agent = agents.find((a) => String(a.agentId) === agentId);
   // The escrow refuses a job whose client is the agent's owner (client ≠ evaluator ≠ agent owner).
@@ -205,12 +228,18 @@ export default function PostPage() {
                 </select>
               </div>
               <div className="field">
+                <label htmlFor="post-service">Service</label>
+                <select id="post-service" value={service} onChange={(e) => setService(e.target.value)}>
+                  {services.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </div>
+              <div className="field">
                 <label htmlFor="post-agent">Agent</label>
                 <select id="post-agent" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-                  {agents.map((a) => <option key={String(a.agentId)} value={String(a.agentId)}>{a.ensName}</option>)}
+                  {agents.map((a) => <option key={String(a.agentId)} value={String(a.agentId)}>{agentLabel(a)}</option>)}
                 </select>
                 {agent && <p className="field-hint">Owned by <Identity address={agent.owner as Address} /></p>}
-                {agents.length === 0 && !loadError && <p role="alert">No agent is registered yet.</p>}
+                {services.length === 0 && !loadError && <p role="alert">No agent is registered yet.</p>}
                 {ownAgent && <p role="alert">You own this agent; post from another wallet.</p>}
               </div>
             </div>

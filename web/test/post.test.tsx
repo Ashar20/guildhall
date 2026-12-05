@@ -63,7 +63,14 @@ const reply = (status: number, body: unknown) => ({ ok: status < 300, status, js
 const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   const path = url.replace("http://srv.test", "");
   if (path === "/targets") return reply(200, ["src/demo/SafeVault.sol", VAULT]);
-  if (path === "/agents") return reply(200, [{ agentId: "1n", owner: AGENT_OWNER, node: "0x", ensName: "audit.agents.guildhall.eth", capability: "security-review", endpoint: "" }]);
+  if (path === "/agents" || path.startsWith("/agents?")) {
+    const all = [
+      { agentId: "1n", owner: AGENT_OWNER, node: "0x", ensName: "audit.agents.guildhall.eth", capability: "security-review", endpoint: "" },
+      { agentId: "2n", owner: AGENT_OWNER, node: "0x", ensName: "gas.agents.guildhall.eth", capability: "gas-optimisation", endpoint: "" },
+    ];
+    const cap = new URL(url).searchParams.get("capability");
+    return reply(200, cap ? all.filter((a) => a.capability === cap) : all);
+  }
   if (path.startsWith("/certs/")) {
     const c = certs[path.slice(7).toLowerCase()];
     return c ? reply(200, { certName: c }) : reply(404, { error: "none" });
@@ -182,6 +189,17 @@ async function fillForm(lead: string) {
 }
 
 describe("/post page", () => {
+  it("discovers agents by capability: the Service list comes from the registry and narrows the Agent list", async () => {
+    render(<PostPage />);
+    const service = (await screen.findByLabelText("Service")) as HTMLSelectElement;
+    await waitFor(() => expect(within(service).getAllByRole("option").map((o) => o.textContent)).toEqual(["security-review", "gas-optimisation"]));
+    const agentSel = screen.getByLabelText("Agent") as HTMLSelectElement;
+    await waitFor(() => expect(within(agentSel).getAllByRole("option").map((o) => o.textContent)).toEqual(["audit.agents.guildhall.eth"]));
+    fireEvent.change(service, { target: { value: "gas-optimisation" } });
+    await waitFor(() => expect(within(agentSel).getAllByRole("option").map((o) => o.textContent)).toEqual(["gas.agents.guildhall.eth"]));
+    expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/agents?capability=gas-optimisation"))).toBe(true);
+  });
+
   it("a lead without a matching certification shows an inline error and disables Post", async () => {
     await fillForm("carol.eth");
     expect(await screen.findByText("carol.eth needs an active security certification")).toBeInTheDocument();

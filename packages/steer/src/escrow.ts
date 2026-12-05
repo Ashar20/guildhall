@@ -9,6 +9,10 @@
  * escrow signatures), not GuildEscrow. `chainId` is Sepolia (11155111, where the wallet is) even
  * for the Tachi deployment; the `salt` pins the deployment (TACHI_SALT on Tachi, SEPOLIA_SALT on
  * the Sepolia mirror). TestUSD permits use `tokenDomain` with the TestUSD address and same salt.
+ *
+ * Agent feedback (AgentRegistry.giveFeedbackBySig) uses `registryDomain`: verifyingContract is the
+ * **AgentRegistry**, same chainId and salt convention. The signer must be the finished job's client or
+ * evaluator; the room server relays it.
  */
 import {
   keccak256,
@@ -45,6 +49,15 @@ export const escrowDomain = (verifyingContract: Address, salt: Hex, chainId = SE
 /** @param verifyingContract the TestUSD address. */
 export const tokenDomain = (verifyingContract: Address, salt: Hex, chainId = SEPOLIA_CHAIN_ID): EscrowDomain => ({
   name: "Guildhall Test USD",
+  version: "1",
+  chainId,
+  verifyingContract,
+  salt,
+});
+
+/** @param verifyingContract the AgentRegistry address (feedback signatures). */
+export const registryDomain = (verifyingContract: Address, salt: Hex, chainId = SEPOLIA_CHAIN_ID): EscrowDomain => ({
+  name: "AgentRegistry",
   version: "1",
   chainId,
   verifyingContract,
@@ -91,6 +104,18 @@ export const ESCROW_TYPES = {
   ],
 } as const;
 
+/** contracts/src/AgentRegistry.sol FEEDBACK_TYPEHASH. uriHash = keccak256(bytes(uri)); the uri itself travels beside the signature. */
+export const FEEDBACK_TYPES = {
+  Feedback: [
+    { name: "agentId", type: "uint256" },
+    { name: "jobId", type: "uint256" },
+    { name: "score", type: "int8" },
+    { name: "uriHash", type: "bytes32" },
+    { name: "nonce", type: "uint256" },
+    { name: "expiry", type: "uint64" },
+  ],
+} as const;
+
 export const PERMIT_TYPES = {
   Permit: [
     { name: "owner", type: "address" },
@@ -121,14 +146,28 @@ export type Credit = { jobId: bigint; steerer: Address; points: number; nonce: b
 /** Signed by the evaluator; approve = false rejects. */
 export type Release = { jobId: bigint; approve: boolean; nonce: bigint; expiry: bigint };
 
+/** Signed by the client or evaluator of a finished job; score -100..100 (the registry's rule). */
+export type Feedback = { agentId: bigint; jobId: bigint; score: number; uriHash: Hex; nonce: bigint; expiry: bigint };
+
+/** Longest feedback note (uri) the app sends: it is calldata and an event string on Tachi. */
+export const MAX_FEEDBACK_URI = 280;
+export const hashFeedbackUri = (uri: string): Hex => keccak256(toHex(uri));
+
+/** The Feedback message for (agent, job, score, uri). Throws on a score outside -100..100 or a too-long uri. */
+export function buildFeedback(o: { agentId: bigint; jobId: bigint; score: number; uri: string; nonce: bigint; expiry: bigint }): Feedback {
+  if (!Number.isInteger(o.score) || o.score < -100 || o.score > 100) throw new Error(`feedback score must be an integer in -100..100 (got ${o.score})`);
+  if (o.uri.length > MAX_FEEDBACK_URI) throw new Error(`feedback uri is longer than ${MAX_FEEDBACK_URI} characters`);
+  return { agentId: o.agentId, jobId: o.jobId, score: o.score, uriHash: hashFeedbackUri(o.uri), nonce: o.nonce, expiry: o.expiry };
+}
+
 /** EIP-2612 permit split for `createJobBySig` (same fields as the Solidity struct). */
 export type PermitSig = { value: bigint; deadline: bigint; v: number; r: Hex; s: Hex };
 export type Permit = { owner: Address; spender: Address; value: bigint; nonce: bigint; deadline: bigint };
 
 type Signer = WalletClient | LocalAccount;
-type Types = typeof ESCROW_TYPES & typeof PERMIT_TYPES;
+type Types = typeof ESCROW_TYPES & typeof PERMIT_TYPES & typeof FEEDBACK_TYPES;
 type Primary = keyof Types;
-const ALL_TYPES: Types = { ...ESCROW_TYPES, ...PERMIT_TYPES };
+const ALL_TYPES: Types = { ...ESCROW_TYPES, ...PERMIT_TYPES, ...FEEDBACK_TYPES };
 
 function sign(signer: Signer, domain: EscrowDomain, primaryType: Primary, message: Record<string, unknown>): Promise<Hex> {
   const args = { domain, types: { [primaryType]: ALL_TYPES[primaryType] }, primaryType, message } as never;
@@ -153,6 +192,8 @@ export const signAcceptLead = (s: Signer, d: EscrowDomain, m: AcceptLead) => sig
 export const signSetEvaluator = (s: Signer, d: EscrowDomain, m: SetEvaluator) => sign(s, d, "SetEvaluator", m);
 export const signCredit = (s: Signer, d: EscrowDomain, m: Credit) => sign(s, d, "Credit", m);
 export const signRelease = (s: Signer, d: EscrowDomain, m: Release) => sign(s, d, "Release", m);
+/** Domain from `registryDomain`. */
+export const signFeedback = (s: Signer, d: EscrowDomain, m: Feedback) => sign(s, d, "Feedback", m);
 
 /** Signs a TestUSD permit (domain from `tokenDomain`) and splits it for `createJobBySig`. */
 export async function signPermit(s: Signer, d: EscrowDomain, m: Permit): Promise<PermitSig> {
@@ -165,3 +206,4 @@ export const recoverAcceptLead = (d: EscrowDomain, m: AcceptLead, sig: Hex) => r
 export const recoverSetEvaluator = (d: EscrowDomain, m: SetEvaluator, sig: Hex) => recover(d, "SetEvaluator", m, sig);
 export const recoverCredit = (d: EscrowDomain, m: Credit, sig: Hex) => recover(d, "Credit", m, sig);
 export const recoverRelease = (d: EscrowDomain, m: Release, sig: Hex) => recover(d, "Release", m, sig);
+export const recoverFeedback = (d: EscrowDomain, m: Feedback, sig: Hex) => recover(d, "Feedback", m, sig);

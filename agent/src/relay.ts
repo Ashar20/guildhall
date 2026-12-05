@@ -7,7 +7,7 @@
  * receipt); `fakeRelay` stands in for tests and local runs.
  */
 import { keccak256, toHex, type Address, type Hex } from "viem";
-import type { Credit, Release } from "@guildhall/steer";
+import type { Credit, Feedback, Release } from "@guildhall/steer";
 import type { PendingJob } from "./store.js";
 
 export type RelayReason = "rpc" | "reverted" | "timeout";
@@ -35,6 +35,15 @@ export type SetEvaluatorCall = {
   leadExpiry: bigint;
   leadSig: Hex;
 };
+
+/**
+ * Arguments of AgentRegistry.giveFeedbackBySig: the signed Feedback (it carries keccak256(uri)), the
+ * uri itself and the party's signature (domain: registryDomain(AgentRegistry, salt)).
+ */
+export type FeedbackCall = { feedback: Feedback; uri: string; sig: Hex };
+
+/** AgentRegistry.agents(agentId): how many feedbacks the agent has and their score sum (-100..100 each). */
+export type Reputation = { jobs: number; scoreSum: bigint };
 
 /**
  * Nonces: GuildEscrowRelay keeps ONE nonce space per signer, shared by every message type
@@ -67,6 +76,16 @@ export interface EscrowRelay {
   permitContext(owner: Address): Promise<PermitContext>;
   /** TestUSD.balanceOf(owner) (a view; the faucet skips wallets that already hold FAUCET_CAP). */
   tokenBalance(owner: Address): Promise<bigint>;
+  /**
+   * AgentRegistry.giveFeedbackBySig. The registry keeps its own per-signer nonce space (feedback only);
+   * a timed-out or reverted call counts as given when the nonce is burned there AND
+   * feedbackGiven(jobId, signer) is set (one feedback per party per job).
+   */
+  feedback(c: FeedbackCall): Promise<{ tx: string }>;
+  /** AgentRegistry.agents(agentId) (a view). */
+  reputation(agentId: bigint): Promise<Reputation>;
+  /** AgentRegistry.feedbackGiven(jobId, party) (a view): has this party rated this job on chain? */
+  feedbackGiven(jobId: bigint, party: Address): Promise<boolean>;
 }
 
 export type PermitContext = { token: Address; spender: Address; nonce: bigint };
@@ -80,7 +99,8 @@ export type FakeRelayCall =
   | { action: "credit"; c: Credit; sig: Hex }
   | { action: "release"; r: Release; sig: Hex }
   | { action: "refund"; jobId: bigint }
-  | { action: "mint"; to: Address; amount: bigint };
+  | { action: "mint"; to: Address; amount: bigint }
+  | { action: "feedback"; c: FeedbackCall };
 
 /**
  * In-memory relay. Set `fail` (at creation or later) to make every call throw that RelayError;
@@ -103,6 +123,10 @@ export function fakeRelay(opts: { fail?: RelayReason } = {}) {
     permitNonces: new Map<string, bigint>(),
     /** owner (lowercase) -> TestUSD balance; mint adds to it */
     balances: new Map<string, bigint>(),
+    /** agentId -> reputation; feedback adds to it */
+    reputations: new Map<bigint, Reputation>(),
+    /** "<jobId>|<party lowercase>" rated on chain (set by tests; feedback does not recover signers) */
+    given: new Set<string>(),
     calls,
     jobs,
     /** Creates the job as if someone else had submitted p's signed call (or any other request) first. */
@@ -153,6 +177,21 @@ export function fakeRelay(opts: { fail?: RelayReason } = {}) {
     async tokenBalance(owner: Address) {
       if (relay.fail === "rpc") throw new RelayError("rpc");
       return relay.balances.get(owner.toLowerCase()) ?? 0n;
+    },
+    async feedback(c: FeedbackCall) {
+      calls.push({ action: "feedback", c });
+      check();
+      const r = relay.reputations.get(c.feedback.agentId) ?? { jobs: 0, scoreSum: 0n };
+      relay.reputations.set(c.feedback.agentId, { jobs: r.jobs + 1, scoreSum: r.scoreSum + BigInt(c.feedback.score) });
+      return { tx: tx() };
+    },
+    async reputation(agentId: bigint) {
+      if (relay.fail === "rpc") throw new RelayError("rpc");
+      return relay.reputations.get(agentId) ?? { jobs: 0, scoreSum: 0n };
+    },
+    async feedbackGiven(jobId: bigint, party: Address) {
+      if (relay.fail === "rpc") throw new RelayError("rpc");
+      return relay.given.has(`${jobId}|${party.toLowerCase()}`);
     },
   };
   function check() {

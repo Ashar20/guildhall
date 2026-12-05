@@ -16,7 +16,9 @@
  *                                 certName is <label>.CERT_PARENT and resolves to address (readCertification)
  *   GET  /certs/<address>         the certification recorded for a wallet, or 404
  *   GET  /rooms                   posted rooms for the home list: { name, target, client, lead, reward, status, jobId? }
- *   GET  /agents                  AgentRegistry entries on Tachi ([] when no registry is configured)
+ *   GET  /agents[?capability=]    AgentRegistry entries on Tachi, optionally only one capability ([] when no registry is configured).
+ *                                 Each entry gains { jobs, scoreSum } (feedback count and score sum, AgentRegistry.agents)
+ *                                 read through the relay, cached 30 s per agent; a read slower than 1 s or failing omits them.
  *   GET  /stats                   read-only landing numbers over posted rooms: { rooms, open, paidOut, steerers,
  *                                 proven, credited, agents, lastRun? }; lastRun = the latest paid-out job with
  *                                 the tx hashes its history/findings recorded (fundTx, creditTx, releaseTx; each
@@ -33,7 +35,8 @@
  *   WS   /rooms/<ens-name>        live feed; ClientMsg in, ServerEvent out (see @guildhall/steer room.ts)
  *
  * Escrow decisions (lead.accept, credit, release, lead.change) are signed by users and relayed to
- * GuildEscrowRelay. The server checks each signer's role first (so junk never reaches the chain),
+ * GuildEscrowRelay; agent feedback (feedback) is signed by the finished job's client or lead and relayed
+ * to AgentRegistry.giveFeedbackBySig. The server checks each signer's role first (so junk never reaches the chain),
  * but the contract re-checks everything: the server delivers, it never decides. A relay failure is
  * broadcast as relay.failed and changes no state, so the same signed message can be retried.
  *
@@ -61,16 +64,21 @@ import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient
 import { namehash, normalize } from "viem/ens";
 import { CERT_PARENT, cached, isMember, meets, memberName, nameOwner, readCertification, readRoom, roleIn, type RoomRules } from "@guildhall/ens";
 import {
+  MAX_FEEDBACK_URI,
   escrowDomain,
+  hashFeedbackUri,
   memoryNonceStore,
   recoverAcceptLead,
   recoverCreateJob,
   recoverCredit,
+  recoverFeedback,
   recoverRelease,
   recoverSetEvaluator,
+  registryDomain,
   type AcceptLead,
   type CreateJobReq,
   type Credit,
+  type Feedback,
   type PermitSig,
   type Release,
   type SetEvaluator,
@@ -84,9 +92,9 @@ import {
 import { audit, checkSteer, type Emit, type Finding, type SteerVerdict, type WaitIfPaused } from "./audit.js";
 import { addLesson, loadPlaybook, type Lesson } from "./playbook.js";
 import { isTarget, listTargets } from "./targets.js";
-import type { LeadOffer, PendingJob, ProvenFinding, RoomEvent, RoomState, Store } from "./store.js";
+import type { FinishedJob, LeadOffer, PendingJob, ProvenFinding, RoomEvent, RoomState, Store } from "./store.js";
 import { findingKey } from "./findings.js";
-import { FAUCET_CAP, RelayError, type EscrowRelay } from "./relay.js";
+import { FAUCET_CAP, RelayError, type EscrowRelay, type Reputation } from "./relay.js";
 import type { AgentDirectory } from "./agents.js";
 import { isPoints, type ScoreWriter } from "./scores.js";
 
@@ -106,6 +114,8 @@ export type RoomServerDeps = {
   scores?: ScoreWriter;
   /** GuildEscrowRelay deployment, for the EIP-712 domain the escrow signatures use. Absent: drafts get 503. */
   escrow?: { relay: Address; salt: Hex; chainId: number };
+  /** AgentRegistry deployment, for the EIP-712 domain of feedback. Absent: feedback replies relay.failed { unavailable }. */
+  registry?: { address: Address; salt: Hex; chainId: number };
   /** Milliseconds, like Date.now. */
   now?: () => number;
   chainId?: number;
@@ -208,6 +218,13 @@ function asSetEvaluator(v: unknown): SetEvaluator | null {
   if (!isBig(jobId) || !isAddr(evaluator) || BigInt(evaluator) === 0n || !isBig(nonce) || !isBig(expiry)) return null;
   return { jobId, evaluator, nonce, expiry };
 }
+function asFeedback(v: unknown): Feedback | null {
+  if (!isObj(v)) return null;
+  const { agentId, jobId, score, uriHash, nonce, expiry } = v;
+  if (!isBig(agentId) || !isBig(jobId) || !isBytes32(uriHash) || !isBig(nonce) || !isBig(expiry)) return null;
+  if (typeof score !== "number" || !Number.isInteger(score) || score < -100 || score > 100) return null;
+  return { agentId, jobId, score, uriHash, nonce, expiry };
+}
 function asAcceptLead(v: unknown): AcceptLead | null {
   if (!isObj(v)) return null;
   const { roomNode, client, leadBps, nonce, expiry } = v;
@@ -307,6 +324,7 @@ export function createRoomServer(deps: RoomServerDeps) {
   const reply = (ws: WebSocket, event: { type: string; [k: string]: unknown }) => {
     if (ws.readyState === WebSocket.OPEN) ws.send(toWire({ ...event, at: now() }));
   };
+  const replyTo = reply;
 
   const emitTo = (room: string): Emit => (e) => void broadcast(room, e);
 
@@ -492,10 +510,13 @@ export function createRoomServer(deps: RoomServerDeps) {
   }
 
   /** Runs a relay call under the busy lock; on failure broadcasts relay.failed and returns undefined. */
-  async function relayed<T>(room: string, ws: WebSocket, action: string, key: string, run: () => Promise<T>, recover?: (e: RelayError) => Promise<T | undefined>): Promise<T | undefined> {
+  async function relayed<T>(
+    room: string, ws: WebSocket, action: string, key: string, run: () => Promise<T>,
+    recover?: (e: RelayError) => Promise<T | undefined>, extra: Record<string, unknown> = {},
+  ): Promise<T | undefined> {
     const lock = `${room}|${key}`;
     if (busy.has(lock)) {
-      reply(ws, { type: "error", message: `${action} is already being relayed` });
+      reply(ws, { type: "error", action, message: `${action} is already being relayed` });
       return undefined;
     }
     busy.add(lock);
@@ -506,7 +527,7 @@ export function createRoomServer(deps: RoomServerDeps) {
         const err = e instanceof RelayError ? e : new RelayError("rpc", undefined, String(e));
         const found = recover ? await recover(err).catch(() => undefined) : undefined;
         if (found !== undefined) return found;
-        broadcast(room, { type: "relay.failed", action, reason: err.reason, ...(err.tx ? { tx: err.tx } : {}) });
+        broadcast(room, { type: "relay.failed", action, reason: err.reason, ...(err.tx ? { tx: err.tx } : {}), ...extra });
         return undefined;
       }
     } finally {
@@ -657,7 +678,76 @@ export function createRoomServer(deps: RoomServerDeps) {
     const jobId = r.jobId;
     delete r.jobId; // the escrow has paid out or refunded: the job is closed
     r.leadOffers = [];
+    r.finished = { jobId, lead: getAddress(signer), outcome: release.approve ? "approved" : "rejected", ...(r.agentOwner ? { agentOwner: r.agentOwner } : {}) };
     broadcast(room, { type: release.approve ? "job.approved" : "job.rejected", jobId, tx: out.tx });
+  }
+
+  /**
+   * The room's latest approved/rejected job and its lead at release. Rooms released before `finished`
+   * was recorded fall back to the last job.approved/job.rejected in history and the current lead.
+   */
+  function finishedJob(r: RoomState): FinishedJob | null {
+    if (r.finished) return r.finished;
+    const e = [...r.history].reverse().find((x) => x.type === "job.approved" || x.type === "job.rejected" || x.type === "job.refunded");
+    if (!e || e.type === "job.refunded" || !r.evaluator) return null;
+    return { jobId: String(e.jobId), lead: r.evaluator, outcome: e.type === "job.approved" ? "approved" : "rejected" };
+  }
+
+  /**
+   * Agent feedback: the finished job's client or lead (at release) rates the agent that did it, once
+   * each. Checked here (signature over the registry's domain, uri hash, expiry, job finished, signer is a
+   * party, agentId is the job's agent in the registry, not rated yet), then relayed; AgentRegistry
+   * re-checks everything on chain.
+   */
+  async function onFeedback(room: string, ws: WebSocket, m: Obj) {
+    // every error reply names the action, so the sender's rating form can show it
+    const reply = (ws_: WebSocket, e: { type: string; [k: string]: unknown }) => replyTo(ws_, e.type === "error" ? { ...e, action: "feedback" } : e);
+    if (!deps.relay || !deps.registry) return reply(ws, { type: "relay.failed", action: "feedback", reason: "unavailable" });
+    const f = asFeedback(m.feedback);
+    const { uri, sig } = m;
+    if (!f || typeof uri !== "string" || !isSig(sig)) {
+      return reply(ws, { type: "error", message: "feedback needs { feedback: { agentId, jobId, score (-100..100), uriHash, nonce, expiry }, uri, sig }" });
+    }
+    if (uri.length > MAX_FEEDBACK_URI) return reply(ws, { type: "error", message: `feedback: the note is longer than ${MAX_FEEDBACK_URI} characters` });
+    if (hashFeedbackUri(uri) !== f.uriHash.toLowerCase()) return reply(ws, { type: "error", message: "feedback: uri does not match the signed uriHash" });
+    const r = store.room(room);
+    const done = finishedJob(r);
+    if (!done) return reply(ws, { type: "error", message: "feedback: this room has no finished (approved or rejected) job to rate" });
+    if (String(f.jobId) !== done.jobId) return reply(ws, { type: "error", message: `feedback: wrong job (the finished job is ${done.jobId})` });
+    if (expired(f.expiry)) return reply(ws, { type: "error", message: "feedback: expired" });
+    const { address, salt, chainId: sigChain } = deps.registry;
+    const signer = await recovered(() => recoverFeedback(registryDomain(address, salt, sigChain), f, sig));
+    if (!signer || (!same(signer, r.client) && !same(signer, done.lead))) {
+      return reply(ws, { type: "error", message: "feedback rejected: only the client or the lead of the job can rate the agent" });
+    }
+    if (deps.agents) {
+      let owner: Address | undefined;
+      try {
+        owner = (await deps.agents.list()).find((a) => a.agentId === f.agentId)?.owner;
+      } catch (e) {
+        console.error("agent registry read failed:", e);
+        return reply(ws, { type: "error", message: "feedback: could not read the agent registry from Tachi" });
+      }
+      // the finished job's agent owner; jobs finished before it was recorded: the room's (old behaviour)
+      if (!same(owner, done.agentOwner ?? r.agentOwner)) return reply(ws, { type: "error", message: `feedback: agent #${f.agentId} is not the agent that did this job` });
+    }
+    const already = () => (r.feedback ?? []).some((x) => x.jobId === done.jobId && same(x.from, signer));
+    if (already()) return reply(ws, { type: "error", message: "feedback: you already rated the agent for this job" });
+
+    // A revert or a reconciliation miss while the registry already records this party's rating (another
+    // copy or tab got there first): catch up with the chain instead of reporting a failure.
+    const out = await relayed<{ tx: string; alreadyRated?: true }>(
+      room, ws, "feedback", `feedback|${signer.toLowerCase()}`,
+      () => deps.relay!.feedback({ feedback: f, uri, sig }),
+      async (e) => (e.reason !== "rpc" && (await deps.relay!.feedbackGiven(f.jobId, signer)) ? { tx: "", alreadyRated: true as const } : undefined),
+      { from: getAddress(signer) },
+    );
+    if (!out || already()) return;
+    const agentId = String(f.agentId);
+    const entry = { agentId, jobId: done.jobId, from: getAddress(signer), score: f.score, uri, tx: out.tx, ...(out.alreadyRated ? { alreadyRated: true as const } : {}) };
+    (r.feedback ??= []).push({ ...entry, at: now() });
+    invalidateReputation(agentId); // the next GET /agents reads the new totals
+    broadcast(room, { type: "agent.feedback", ...entry });
   }
 
   async function onLeadChange(room: string, ws: WebSocket, m: Obj) {
@@ -996,10 +1086,59 @@ export function createRoomServer(deps: RoomServerDeps) {
     }
   }
 
-  async function getAgents(res: ServerResponse) {
+  /**
+   * Reputation (AgentRegistry.agents) per agent for GET /agents: a read is reused for REP_TTL_MS; reads race
+   * REP_WAIT_MS so the list never waits long. A failed read drops the agent's entry (its fields are omitted).
+   */
+  const REP_TTL_MS = 30_000;
+  const REP_WAIT_MS = 1000;
+  const reputations = new Map<string, { rep: Reputation; at: number }>();
+  const repReads = new Map<string, Promise<void>>();
+  /** Bumped on invalidate: a read that started before it never stores its (older) result. */
+  const repGen = new Map<string, number>();
+  function invalidateReputation(k: string) {
+    repGen.set(k, (repGen.get(k) ?? 0) + 1);
+    reputations.delete(k);
+    repReads.delete(k);
+  }
+  function readReputation(agentId: bigint): Promise<void> {
+    const k = String(agentId);
+    const hit = reputations.get(k);
+    if (hit && now() - hit.at < REP_TTL_MS) return Promise.resolve();
+    let p = repReads.get(k);
+    if (!p) {
+      const gen = repGen.get(k) ?? 0;
+      const current = () => (repGen.get(k) ?? 0) === gen;
+      const read: Promise<void> = deps.relay!.reputation(agentId).then(
+        (rep) => { if (current()) reputations.set(k, { rep, at: now() }); },
+        (e) => { if (current()) reputations.delete(k); console.error(`reputation read for agent #${k} failed:`, e); },
+      ).finally(() => { if (repReads.get(k) === read) repReads.delete(k); });
+      p = read;
+      repReads.set(k, p);
+    }
+    return p;
+  }
+  async function withReputation<T extends { agentId: bigint }>(list: T[]): Promise<(T & { jobs?: number; scoreSum?: number })[]> {
+    if (!deps.relay || !deps.registry || list.length === 0) return list;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(list.map((a) => readReputation(a.agentId))),
+      new Promise<void>((r) => { timer = setTimeout(r, REP_WAIT_MS); }),
+    ]);
+    clearTimeout(timer);
+    return list.map((a) => {
+      const hit = reputations.get(String(a.agentId));
+      return hit ? { ...a, jobs: hit.rep.jobs, scoreSum: Number(hit.rep.scoreSum) } : a;
+    });
+  }
+
+  /** All registry entries, or with ?capability= only those whose capability matches (exact, case-insensitive). */
+  async function getAgents(res: ServerResponse, capability: string | null) {
     if (!deps.agents) return json(res, 200, []);
     try {
-      return json(res, 200, await deps.agents.list());
+      const all = await deps.agents.list();
+      const want = capability?.trim().toLowerCase();
+      return json(res, 200, await withReputation(want ? all.filter((a) => a.capability.trim().toLowerCase() === want) : all));
     } catch (e) {
       console.error("agent registry read failed:", e);
       return json(res, 502, { error: "could not read the agent registry from Tachi" });
@@ -1096,7 +1235,7 @@ export function createRoomServer(deps: RoomServerDeps) {
       if (req.method === "GET" && url.pathname === "/rooms") {
         return json(res, 200, store.list().filter((r) => r.client).sort((a, b) => lastAt(b) - lastAt(a)).map((r) => roomCard(r, now())));
       }
-      if (req.method === "GET" && url.pathname === "/agents") return await getAgents(res);
+      if (req.method === "GET" && url.pathname === "/agents") return await getAgents(res, url.searchParams.get("capability"));
       if (req.method === "GET" && url.pathname === "/stats") return await getStats(res);
       if (req.method === "GET" && url.pathname === "/playbook") return await getPlaybook(res);
       if (req.method === "POST" && url.pathname === "/faucet") return await postFaucet(req, res);
@@ -1176,6 +1315,8 @@ export function createRoomServer(deps: RoomServerDeps) {
         case "lead.offer":
           if (unavailable(ws, "setEvaluator")) return;
           return void onLeadOffer(room, ws, msg).catch(toSender);
+        case "feedback":
+          return void onFeedback(room, ws, msg).catch((e) => reply(ws, { type: "error", action: "feedback", message: String(e) }));
         default:
           return reply(ws, { type: "error", message: `unknown message type ${String(msg?.type)}` });
       }

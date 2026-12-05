@@ -18,6 +18,15 @@ export type ProvenFinding = {
   id: string; jobId: string; title: string; severity: string; fn: string; key: string; at: number;
   via?: string; steerer?: Address; duplicateOf?: string; credited?: { points: number; tx: string };
 };
+/** An agent feedback the server relayed to AgentRegistry (giveFeedbackBySig); one per (job, party). */
+export type AgentFeedback = { agentId: string; jobId: string; from: Address; score: number; uri: string; tx: string; at: number };
+/**
+ * The room's latest finished job (approved or rejected), its lead at release (who may rate, with the client)
+ * and its agent owner (whose agent is rated; a later draft overwrites RoomState.agentOwner). agentOwner is
+ * absent for jobs finished before it was recorded.
+ */
+export type FinishedJob = { jobId: string; lead: Address; outcome: "approved" | "rejected"; agentOwner?: Address };
+
 /** A candidate lead's signed AcceptLead, waiting for the client's SetEvaluator (lead.change). */
 export type LeadOffer = { lead: Address; accept: AcceptLead; leadSig: Hex; at: number };
 export type RoomState = {
@@ -35,6 +44,10 @@ export type RoomState = {
   deadline?: bigint;
   /** Proven findings of every job run in this room. */
   findings?: ProvenFinding[];
+  /** Set by the release: the job its client and lead may now rate. */
+  finished?: FinishedJob;
+  /** Agent feedback relayed for this room's jobs. */
+  feedback?: AgentFeedback[];
   history: RoomEvent[]; applications: Application[]; pending?: PendingJob; presence: Address[];
 };
 

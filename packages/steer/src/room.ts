@@ -9,7 +9,7 @@
  */
 import { recoverTypedDataAddress, type Address, type Hex, type LocalAccount, type WalletClient } from "viem";
 import { MAX_EXPIRY_SECONDS, STEER_DOMAIN, type SignedSteer } from "./index.js";
-import type { AcceptLead, Credit, Release, SetEvaluator } from "./escrow.js";
+import type { AcceptLead, Credit, Feedback, Release, SetEvaluator } from "./escrow.js";
 
 export const ROOM_TYPES = {
   Apply: [
@@ -94,6 +94,9 @@ export function verifyControl(s: SignedControl, o: VerifyOpts): Promise<RoomMsgC
  *   lead.change  the client's SetEvaluator plus the new lead's AcceptLead
  *   lead.offer   a candidate lead's AcceptLead for the funded job (the room's leadBps), kept in state
  *                as `leadOffers` until the client sends lead.change with it
+ *   feedback     the client's or the lead's Feedback for the agent of the room's finished (approved or
+ *                rejected) job, signed with `registryDomain` (AgentRegistry address); `uri` is the note whose
+ *                keccak256 is feedback.uriHash. Once per party per job; relayed to giveFeedbackBySig.
  */
 export type ClientMsg =
   | { type: "hello"; address: Address }
@@ -105,14 +108,16 @@ export type ClientMsg =
   | { type: "credit"; credit: Credit; sig: Hex; findingId: string }
   | { type: "release"; release: Release; sig: Hex }
   | { type: "lead.change"; setEvaluator: SetEvaluator; sig: Hex; accept: AcceptLead; leadSig: Hex }
-  | { type: "lead.offer"; accept: AcceptLead; leadSig: Hex };
+  | { type: "lead.offer"; accept: AcceptLead; leadSig: Hex }
+  | { type: "feedback"; feedback: Feedback; uri: string; sig: Hex };
 
 type E<T extends string, P = {}> = { type: T; at: number } & P;
 
 /** Every event the room server sends (and stores in history). */
 export type ServerEvent =
   | E<"presence", { viewers: number; addresses: Address[] }>
-  | E<"error", { message: string }>
+  /** action: the message it answers, when the server knows (e.g. "feedback"). */
+  | E<"error", { message: string; action?: string }>
   | E<"job.started", { jobId: string; target: string }>
   | E<"agent.thinking", { text: string }>
   | E<"agent.testing", { title: string; fn: string }>
@@ -148,5 +153,9 @@ export type ServerEvent =
   | E<"lead.changed", { lead: Address; tx: string }>
   /** Sent live only (the offer itself is in state.leadOffers for catch-up). */
   | E<"lead.offered", { lead: Address; accept: AcceptLead; leadSig: Hex }>
+  /** AgentRegistry.giveFeedbackBySig landed: `from` (the job's client or lead) rated agent `agentId` for `jobId`. */
+  /** alreadyRated: the relay failed but the registry already records this party's rating (tx ""; score/uri are this message's). */
+  | E<"agent.feedback", { agentId: string; jobId: string; from: Address; score: number; uri: string; tx: string; alreadyRated?: true }>
   /** reason "unavailable" (no relay configured) goes to the sender only. */
-  | E<"relay.failed", { action: "createJob" | "credit" | "release" | "setEvaluator"; reason: "rpc" | "reverted" | "timeout" | "unavailable"; tx?: string }>;
+  /** from: the signer, on feedback failures (so each party's form knows its own). */
+  | E<"relay.failed", { action: "createJob" | "credit" | "release" | "setEvaluator" | "feedback"; reason: "rpc" | "reverted" | "timeout" | "unavailable"; tx?: string; from?: Address }>;

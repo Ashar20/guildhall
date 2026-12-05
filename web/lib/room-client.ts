@@ -24,6 +24,13 @@ export type RoomState = Record<string, unknown>;
 
 export type Application = { certName: string; wallet: Address; at: number; status: "pending" | "approved" | "declined" };
 export type LeadOffer = { lead: Address; accept: AcceptLead; leadSig: Hex; at: number };
+/** agent/src/store.ts AgentFeedback: a rating relayed to AgentRegistry (agent.feedback). */
+export type AgentFeedback = { agentId: string; jobId: string; from: Address; score: number; uri: string; tx: string; at: number };
+/**
+ * agent/src/store.ts FinishedJob: the latest approved/rejected job, its lead at release (who may rate the agent)
+ * and its agent owner (whose agent is rated; absent for jobs finished before the server recorded it).
+ */
+export type FinishedJob = { jobId: string; lead: Address; outcome: "approved" | "rejected"; agentOwner?: Address };
 /** GET /rooms/<name>/state (agent/src/store.ts RoomState), the fields the room page reads. */
 export type RoomSnapshot = {
   name: string;
@@ -39,6 +46,10 @@ export type RoomSnapshot = {
   pending?: { roomNode: Hex; req: CreateJobReq; permit: { deadline: bigint }; leadAddress: Address };
   presence: Address[];
   leadOffers?: LeadOffer[];
+  /** The posted job's agent owner (the registry agent it hired is the one this address owns). */
+  agentOwner?: Address;
+  finished?: FinishedJob;
+  feedback?: AgentFeedback[];
 };
 
 const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
@@ -48,7 +59,9 @@ const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toL
  * membership, pause, job and lead changes. Presence comes from the latest presence event.
  */
 export function liveRoom(s: RoomSnapshot, events: ServerEvent[]): RoomSnapshot {
-  const r: RoomSnapshot = { ...s, applications: [...(s.applications ?? [])], leadOffers: [...(s.leadOffers ?? [])], presence: [...(s.presence ?? [])] };
+  const r: RoomSnapshot = {
+    ...s, applications: [...(s.applications ?? [])], leadOffers: [...(s.leadOffers ?? [])], presence: [...(s.presence ?? [])], feedback: [...(s.feedback ?? [])],
+  };
   for (const e of events) {
     switch (e.type) {
       case "presence": r.presence = e.addresses; break;
@@ -66,7 +79,16 @@ export function liveRoom(s: RoomSnapshot, events: ServerEvent[]): RoomSnapshot {
       case "lead.invited": r.client = e.client; r.evaluator = e.lead; break;
       case "job.funded": r.pending = undefined; break;
       case "job.started": r.jobId = e.jobId; r.target = e.target; break;
-      case "job.approved": case "job.rejected": case "job.refunded": r.jobId = undefined; r.leadOffers = []; break;
+      case "job.approved": case "job.rejected":
+        r.jobId = undefined; r.leadOffers = [];
+        if (r.evaluator) {
+          r.finished = { jobId: e.jobId, lead: r.evaluator, outcome: e.type === "job.approved" ? "approved" : "rejected", ...(r.agentOwner ? { agentOwner: r.agentOwner } : {}) };
+        }
+        break;
+      case "job.refunded": r.jobId = undefined; r.leadOffers = []; break;
+      case "agent.feedback":
+        r.feedback = [...(r.feedback ?? []), { agentId: e.agentId, jobId: e.jobId, from: e.from, score: e.score, uri: e.uri, tx: e.tx, at: e.at }];
+        break;
       case "lead.changed": r.evaluator = e.lead; r.leadOffers = []; break;
       case "lead.offered":
         r.leadOffers = [...(r.leadOffers ?? []).filter((o) => !same(o.lead, e.lead)), { lead: e.lead, accept: e.accept, leadSig: e.leadSig, at: e.at }];

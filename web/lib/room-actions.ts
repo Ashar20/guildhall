@@ -17,11 +17,11 @@ import {
   setAddrCalldata,
   type Call,
 } from "@guildhall/ens";
-import type { AcceptLead, Credit, Release, SetEvaluator } from "@guildhall/steer";
-import { randomNonce } from "./post";
+import { buildFeedback, type AcceptLead, type Credit, type Feedback, type Release, type ServerEvent, type SetEvaluator } from "@guildhall/steer";
+import { randomNonce, type AgentEntry } from "./post";
 import { WrongChain } from "./wallet-signer";
 import { SEPOLIA_CHAIN_ID } from "./wagmi";
-import type { RoomSnapshot } from "./room-client";
+import type { FinishedJob, RoomSnapshot } from "./room-client";
 
 /** How long a signed room or escrow message stays valid (the server caps room messages at 600 s). */
 export const MESSAGE_TTL_S = 300;
@@ -106,3 +106,52 @@ export const leadOffer = (room: RoomSnapshot): AcceptLead => ({
 export const setEvaluatorMsg = (jobId: string, evaluator: Address): SetEvaluator => ({ jobId: BigInt(jobId), evaluator, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) });
 export const creditMsg = (jobId: string, steerer: Address, points: number): Credit => ({ jobId: BigInt(jobId), steerer, points, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) });
 export const releaseMsg = (jobId: string, approve: boolean): Release => ({ jobId: BigInt(jobId), approve, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) });
+
+// ---- agent feedback (AgentRegistry.giveFeedbackBySig, relayed by the room server) ----
+
+/** The rating form's 1–5 stars on AgentRegistry's -100..100 scale: 3 stars is neutral (0). */
+export const STAR_SCORES = [-100, -50, 0, 50, 100] as const;
+export function scoreForStars(stars: number): number {
+  const s = STAR_SCORES[stars - 1];
+  if (s === undefined || !Number.isInteger(stars)) throw new Error(`stars must be 1..5 (got ${stars})`);
+  return s;
+}
+/** The nearest star count for a registry score (any -100..100 value, e.g. one given outside this app). */
+export const starsForScore = (score: number) => Math.min(5, Math.max(1, Math.round(score / 50) + 3));
+
+/** A Feedback for the agent of a finished job; the trimmed note is the uri (its keccak256 is signed). */
+export function feedbackMsg(agentId: bigint, jobId: string, score: number, note: string): { feedback: Feedback; uri: string } {
+  const uri = note.trim();
+  return { feedback: buildFeedback({ agentId, jobId: BigInt(jobId), score, uri, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) }), uri };
+}
+
+/**
+ * The room's latest approved/rejected job and its lead at release: the server's `finished`, or for rooms
+ * released before it recorded one, the last job.approved/job.rejected in the feed and the current lead
+ * (the server applies the same fallback). A refund after it means there is nothing to rate.
+ */
+export function finishedJob(live: RoomSnapshot, feed: ServerEvent[]): FinishedJob | null {
+  if (live.finished) return live.finished;
+  type Closed = Extract<ServerEvent, { type: "job.approved" | "job.rejected" | "job.refunded" }>;
+  const e = [...feed].reverse().find((x): x is Closed => x.type === "job.approved" || x.type === "job.rejected" || x.type === "job.refunded");
+  if (!e || e.type === "job.refunded" || !live.evaluator) return null;
+  return { jobId: e.jobId, lead: live.evaluator, outcome: e.type === "job.approved" ? "approved" : "rejected", ...(live.agentOwner ? { agentOwner: live.agentOwner } : {}) };
+}
+
+const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+
+/**
+ * The job `me` may still rate: the room's finished job, when no job runs, me is its client or lead and hasn't
+ * rated it; with the agent owner whose agent it rates (the finished job's, else the room's, as the server does).
+ */
+export function rateable(live: RoomSnapshot, feed: ServerEvent[], me: Address | undefined): { jobId: string; agentOwner?: Address } | null {
+  if (!me || live.jobId) return null;
+  const done = finishedJob(live, feed);
+  if (!done || (!same(me, live.client) && !same(me, done.lead))) return null;
+  if ((live.feedback ?? []).some((f) => f.jobId === done.jobId && same(f.from, me))) return null;
+  const agentOwner = done.agentOwner ?? live.agentOwner;
+  return { jobId: done.jobId, ...(agentOwner ? { agentOwner } : {}) };
+}
+
+/** The registry entry the job hired: owned by the job's agent owner. */
+export const agentFor = (agents: AgentEntry[], owner: string | undefined) => (owner ? agents.find((a) => same(a.owner, owner)) : undefined);

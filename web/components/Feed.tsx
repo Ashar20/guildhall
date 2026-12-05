@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 import type { ServerEvent } from "@guildhall/steer";
 import { Identity } from "./Identity";
+import { starsForScore } from "../lib/room-actions";
+import { tachiRegistryUrl } from "../lib/stats";
 import styles from "./Feed.module.css";
 
 /** One line per event; null for events that aren't feed items (presence, lead offers). */
@@ -35,15 +37,33 @@ function line(e: ServerEvent): ReactNode | null {
     case "job.refunded": return <>Deadline passed: the fee was refunded to the client</>;
     case "lead.changed": return <>Lead changed to <Identity address={e.lead} /></>;
     case "relay.failed": return <>Relay failed ({e.action}: {e.reason}); you can retry</>;
+    case "agent.feedback": return <Rating e={e} />;
     case "error": return <>Error: {e.message}</>;
     default: return null;
   }
+}
+
+const hex = (h: string) => (h.startsWith("0x") ? h : `0x${h}`);
+
+/** <who> rated the agent n/5 (score), the note, and the giveFeedbackBySig tx on the registry's Tachi page. */
+function Rating({ e }: { e: Extract<ServerEvent, { type: "agent.feedback" }> }) {
+  const url = tachiRegistryUrl();
+  const tx = hex(e.tx);
+  const short = `${tx.slice(0, 10)}…`;
+  const score = e.score > 0 ? `+${e.score}` : e.score < 0 ? `\u2212${-e.score}` : "0";
+  return (
+    <>
+      <Identity address={e.from} /> rated the agent {starsForScore(e.score)}/5 (score {score}){e.uri && <>: “{e.uri}”</>}
+      {e.tx && <> · {url ? <a href={url} title={`AgentRegistry on Tachi; find tx ${tx}`}>tx {short}</a> : <>tx {short}</>}</>}
+    </>
+  );
 }
 
 /** Who speaks in a feed line, as in the landing's proof sheet: the margin of the log. Decorative: every line reads on its own. */
 function who(type: ServerEvent["type"]): string {
   if (type.startsWith("steer.") && type !== "steer.credited") return "steer";
   if (type.startsWith("finding.")) return "forge";
+  if (type === "agent.feedback") return "rating";
   if (type.startsWith("agent.") || type === "playbook.lesson") return "agent";
   if (type.startsWith("score.")) return "ens";
   if (type === "job.funded" || type === "job.refunded" || type === "relay.failed") return "escrow";
@@ -59,7 +79,7 @@ function tone(type: ServerEvent["type"]): string | undefined {
     case "agent.thinking": case "finding.unproven": case "steer.unverified": case "apply.received": return "quiet";
     case "agent.testing": return "test";
     case "steer.received": return "steer";
-    case "job.started": case "job.funded": case "job.approved": case "steer.credited": case "score.updated": case "agent.verdict": case "steer.confirmed": return "mark";
+    case "job.started": case "job.funded": case "job.approved": case "agent.feedback": case "steer.credited": case "score.updated": case "agent.verdict": case "steer.confirmed": return "mark";
     default: return undefined;
   }
 }

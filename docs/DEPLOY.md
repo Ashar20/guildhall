@@ -32,18 +32,19 @@ users' wallets sign) and salt `TACHI_SALT = keccak256("tachi-signet")`. The `"se
 3. `GuildEscrow(TestUSD, PLATFORM_ADDRESS, 1000, 3000, relay)`. That is 10% to the platform and 30%
    to steerers. The relay is immutable in the escrow.
 4. `relay.init(escrow)`. This binds once and also sets `relay.token()`.
-5. `AgentRegistry(escrow)`. `AGENT_REGISTRY_FROM_HEIGHT` is set to the Tachi tip just before this
-   deploy.
+5. `AgentRegistry(escrow, 11155111, TACHI_SALT)` (the chain id and salt make the EIP-712 domain of
+   `giveFeedbackBySig`). `AGENT_REGISTRY_FROM_HEIGHT` is set to the Tachi tip just before this deploy.
 6. The seed funds the agent owner's Tachi key with 2,000 sats. This is a plain VTXO output added to a
    no-op relay TxCall. The agent owner then calls
    `register(namehash, "audit.agents.guildhall.eth", "security-review", PUBLIC_ROOM_SERVER_URL or "")`.
 
 Each step checks the receipt status. On a re-run, a contract counts as existing only if its
-`DOMAIN_SEPARATOR` matches the salted domain (TestUSD and the relay) or its wiring matches
-(`token`, `relay`, `platform`, `escrow`). GuildEscrow and GuildEscrowRelay must also run the current
-build: the seed compares their runtime code with `contracts/out-tachi` (immutable slots masked). After a
+`DOMAIN_SEPARATOR` matches the salted domain (TestUSD, the relay and AgentRegistry) or its wiring matches
+(`token`, `relay`, `platform`, `escrow`). GuildEscrow, GuildEscrowRelay and AgentRegistry must also run the
+current build: the seed compares their runtime code with `contracts/out-tachi` (immutable slots masked). After a
 contract change the seed therefore redeploys cleanly: `relay.init` binds once, so a new escrow gets a new
-relay; AgentRegistry is bound to the escrow, so it is redeployed too and the agent re-registers. The old
+relay; AgentRegistry is bound to the escrow, so it is redeployed too (or alone, when only its code changed)
+and the agent re-registers. The old
 registry is remembered in `.env` as `AGENT_REGISTRATION_PREVIOUS` and its ENSIP-25 record on Sepolia is
 set to `""`. TestUSD is kept (balances survive). Update the web app's `NEXT_PUBLIC_*` addresses and
 restart the room server after a redeploy.
@@ -88,7 +89,7 @@ Live: scorer `0xf96dE244713BE772Ec4e29b751b7dc39FF3cf2d8`, funded with 0.001 ETH
 | `avatar` | `data:image/svg+xml;base64,…`. A small inline SVG. ENSIP-12 allows `data:` URIs, so the record has no external host that could go down. |
 | `class` | `Agent` |
 | `agent-context` (ENSIP-26) | Markdown describing the agent, how to hire it, and which records link the rest |
-| `agent-registration[0x00010000045443484914ab63876fbeeb1f855498ff15659f3912e3856552][1]` (ENSIP-25) | `1` |
+| `agent-registration[0x0001000004544348491441183cce7d26a32fdc15d83f4a9fbb0ddfa688a9][1]` (ENSIP-25) | `1` |
 | `agent-endpoint[a2a]` (ENSIP-26) | **Not set yet.** It is written only when `PUBLIC_ROOM_SERVER_URL` is set (see step 4 below). |
 | data `accounts[1413695561]` (ENSIP-28) | `abi.encode(0x7554Bf3Be785553C8F1472DB24E7a772161C8921)`, the agent owner's Tachi account |
 | data `accounts-chains` | `abi.encode(uint256 1413695561)` |
@@ -100,7 +101,7 @@ value)` and read with `resolve(dnsName, data(node, key))`. Their chain id is dec
 
 ### ERC-7930 address of the AgentRegistry (ENSIP-25)
 
-`0x00010000045443484914ab63876fbeeb1f855498ff15659f3912e3856552`
+`0x0001000004544348491441183cce7d26a32fdc15d83f4a9fbb0ddfa688a9`
 
 | Bytes | Field | Meaning |
 |---|---|---|
@@ -109,10 +110,10 @@ value)` and read with `resolve(dnsName, data(node, key))`. Their chain id is dec
 | `04` | ChainReferenceLength | 4 bytes |
 | `54434849` | ChainReference | chain id 0x54434849 = 1413695561, big-endian, leading zeros dropped (CAIP-350 eip155) |
 | `14` | AddressLength | 20 bytes |
-| `ab63876fbeeb1f855498ff15659f3912e3856552` | Address | AgentRegistry on Tachi, lowercase |
+| `41183cce7d26a32fdc15d83f4a9fbb0ddfa688a9` | Address | AgentRegistry on Tachi, lowercase |
 
 The agent id is `1`, so the full key is
-`agent-registration[0x00010000045443484914ab63876fbeeb1f855498ff15659f3912e3856552][1]`.
+`agent-registration[0x0001000004544348491441183cce7d26a32fdc15d83f4a9fbb0ddfa688a9][1]`.
 
 ## What is deployed
 
@@ -124,7 +125,7 @@ The agent id is `1`, so the full key is
 | GuildEscrowRelay (EIP-712 verifyingContract) | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` | `6d07649bc0ccf747b6a2c50a11375089dea02951e4f6f953761f362829c4b773` |
 | GuildEscrow | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` | `734940568c6ffc7a61b4645f64a994d2bbc23f75d55b9403321572df1ddf03c7` |
 | `relay.init(escrow)` | | `0e29048fd4de683056d22284f852870a7a6628409324e8aa0576746a4ccff93b` |
-| AgentRegistry (logs from height 2087541) | `0xAb63876FbeEb1f855498Ff15659F3912E3856552` | `234b8ef3aede828837b778f381af2e60b53142b2546c5aadb2e914a064359e66` |
+| AgentRegistry (logs from height 2090197) | `0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9` | `a4c85fdc081a1f7b94a01f383120b11db7905c1f5968725314178b0cec66d289` |
 | register agent #1 | | `8423a8793416c77215a7fd7d441bc5ca9fed2be612c70734ac46eb3335bc4ed9` |
 
 The escrow, relay and registry above were redeployed on 2026-12-05 (permissionless `refundExpired`,
@@ -241,7 +242,7 @@ browser-visible variables. Next inlines them at build time, so redeploy after ch
 | `NEXT_PUBLIC_ESCROW_RELAY` | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` |
 | `NEXT_PUBLIC_ESCROW` | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` |
 | `NEXT_PUBLIC_USD` | `0xEb0B2ab920f8f63759EAcF65b2018C3163404E12` |
-| `NEXT_PUBLIC_AGENT_REGISTRY` | `0xAb63876FbeEb1f855498Ff15659F3912E3856552` |
+| `NEXT_PUBLIC_AGENT_REGISTRY` | `0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9` |
 | `NEXT_PUBLIC_CERT_PARENT` | `certified.guildhall.eth` |
 | `NEXT_PUBLIC_ROOMS_PARENT` | `rooms.guildhall.eth` |
 | `NEXT_PUBLIC_CERT_REGISTRAR` | `0x5845F4CCC7e72bC204822538CEfD0aC65521508f` |
@@ -272,6 +273,6 @@ registered before hosting. The ENS record is the canonical endpoint.
   address. The RPC also answers directly:
   - `curl "https://rpc-signet.tachibtc.com/tachi_evmReceipt?hash=<tx hash>"` returns the status,
     height and sender.
-  - `curl "https://rpc-signet.tachibtc.com/tachi_evmLogs?address=<registry>&topic0=<AgentRegistered topic>&from_height=2087541&to_height=<h>"`
-    returns registry events (the current registry's deploy height is 2087541).
+  - `curl "https://rpc-signet.tachibtc.com/tachi_evmLogs?address=<registry>&topic0=<AgentRegistered topic>&from_height=2090197&to_height=<h>"`
+    returns registry events (the current registry's deploy height is 2090197).
   - The running room server's `GET /agents` returns the decoded registry.

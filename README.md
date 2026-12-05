@@ -88,8 +88,8 @@ Hosting (container + Vercel) is in [docs/DEPLOY.md](docs/DEPLOY.md).
 | `guild.target` | `src/demo/VulnerableVault.sol` |
 
 **Agent** `audit.agents.guildhall.eth`: `alias`, `description`, `avatar` (inline SVG), `class=Agent`,
-`agent-context` (ENSIP-26), `agent-registration[0x00010000045443484914ab63876fbeeb1f855498ff15659f3912e3856552][1]=1`
-(ENSIP-25: the ERC-7930 address of AgentRegistry on Tachi, chain id `0x54434849`, agent #1), and
+`agent-context` (ENSIP-26), `agent-registration[0x0001000004544348491441183cce7d26a32fdc15d83f4a9fbb0ddfa688a9][1]=1`
+(ENSIP-25: the ERC-7930 address of AgentRegistry on Tachi, chain id `0x54434849`, agent #1; the previous registry's key was cleared when it was redeployed), and
 ENSIP-28 data records `accounts[1413695561]` / `accounts-chains` / signed consent listing the agent
 owner's Tachi account `0x7554Bf3Be785553C8F1472DB24E7a772161C8921`. `agent-endpoint[a2a]` is set
 once the room server is publicly hosted (`PUBLIC_ROOM_SERVER_URL`, see docs/DEPLOY.md).
@@ -103,7 +103,7 @@ once the room server is publicly hosted (`PUBLIC_ROOM_SERVER_URL`, see docs/DEPL
 | TestUSD | `0xEb0B2ab920f8f63759EAcF65b2018C3163404E12` |
 | GuildEscrowRelay (EIP-712 verifyingContract) | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` |
 | GuildEscrow | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` |
-| AgentRegistry | `0xAb63876FbeEb1f855498Ff15659F3912E3856552` (agent #1 = `audit.agents.guildhall.eth`, `security-review`) |
+| AgentRegistry | `0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9` (logs from height 2090197; agent #1 = `audit.agents.guildhall.eth`, `security-review`; adds `giveFeedbackBySig`). Deploy `a4c85fdc…`, agent registration `a34f41e4…` ([registry page](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9)). Previous: `0xAb63876FbeEb1f855498Ff15659F3912E3856552`, retired |
 
 Redeployed on 2026-12-05 after the final review (permissionless `refundExpired`, credit points 1-3). The first
 escrow `0x3F2614F7…E56E`, its relay `0xeBA980Ab…74e5` and AgentRegistry `0xC04A16AA…48F1` are retired; see
@@ -164,10 +164,20 @@ Room server container, Vercel and the post-hosting ENS step: [docs/DEPLOY.md](do
 - [x] Contract deployed on **Bitcoin Signet** via Tachi + working **end-to-end** flow
 - Our angle: "Discover & hire agents"
   - [x] Register the agent on Tachi (AgentRegistry #1, `audit.agents.guildhall.eth`)
-  - [x] Discover it via `GET /agents` (AgentRegistered logs). The live run takes the first entry and does no capability filtering
+  - [x] Discover it via `GET /agents` (AgentRegistered logs)
   - [x] Hire it: an escrowed job with a designated evaluator (`GuildEscrow`, funded and paid out in the live run)
-  - [ ] Discover by capability
-  - [ ] Record feedback for the agent in AgentRegistry (steer credits are recorded, agent feedback is not)
+  - [x] Discover by capability: `GET /agents?capability=security-review`; the post form's **Service** list comes from the
+    registry and narrows the agents offered; `npm run e2e` hires the agent it discovers for `security-review`
+  - [x] Record feedback: after the job is approved or rejected, its client and its lead each rate the agent in the room
+    (1-5 stars mapped onto -100..100, optional note). Their wallet signs EIP-712 `Feedback` on Sepolia; the room server checks it
+    and relays it to `AgentRegistry.giveFeedbackBySig` on Tachi, which re-checks the signer is a party of a finished job done by
+    this agent, once per party. The feed links the tx; `GET /agents` and the post form show each agent's rating count and
+    average. `npm run e2e` rates the agent from both wallets and checks `FeedbackGiven` and the new totals
+    (live: [run 4](#live-run-4-2026-12-05-agent-feedback-on-the-redeployed-registry), client `77ea7f46…` and lead `caeeb17d…` on the
+    [registry page](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9))
+- [x] README: [what runs where](#tachi-what-the-agent-does-on-its-own-where-tachi-is-used-what-is-mocked) and a
+  [security note](#security-note) (key custody, spending controls, trusted services, known limits)
+- [ ] Public repo + short demo video
 - Docs: [Tachi EVM](https://docs.tachibtc.com/evm) · [Tutorial](https://docs.tachibtc.com/tutorial) ·
   [Remix on Tachi](https://remix.tachibtc.com/) · [Tachi MCP](https://mcp-signet.tachibtc.com/) ·
   [Signet faucet](https://faucet.tachibtc.com/signet) · [npm](https://www.npmjs.com/org/tachibtc) ·
@@ -197,11 +207,11 @@ was proven 8 s after the job started; the agent's own audit proved the same reen
 | Client hands decisions to the lead (ROLE_REGISTRAR) | Sepolia | [`0xd8bd649c…`](https://sepolia.etherscan.io/tx/0xd8bd649c39b3d7f06cebbbeef08ac329f147b6e48d6477c31b3cff4db5ff979a) |
 | Lead approves alice: register member name | Sepolia | [`0xf21d3882…`](https://sepolia.etherscan.io/tx/0xf21d3882d1b0a3ddbd74111ca7adb2043acf6fbbe6b7df6161cce9ac3d92b402) |
 | Lead approves alice: `setAddr` | Sepolia | [`0xd59ff355…`](https://sepolia.etherscan.io/tx/0xd59ff3555e76f0f5f624c199ec539a22ad5183af9a8890ab48287f3d7c221fa0) |
-| Lead accepts → `createJobBySig` (escrow funded, `job.funded`) | Tachi | [`5eef26dfe7…`](https://signet.tachibtcscan.com/tx/0x5eef26dfe7fbfe7c6a5cdc8086b7eeb8e6dc290b024ae3ebc8e0237e771c519a) |
+| Lead accepts → `createJobBySig` (escrow funded, `job.funded`) | Tachi | [`5eef26dfe7…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
 | Steer "check withdraw() for reentrancy" → `steer.confirmed` + `finding.proven` `J1-1` (critical, PoC passed in the forge sandbox) | off-chain | (signed EIP-712) |
-| Lead credits 3 for `J1-1` → `creditBySig`; alice's `guild.score` reads **6** on Sepolia (written by the scorer) | Tachi | [`de96c40870…`](https://signet.tachibtcscan.com/tx/0xde96c40870d089fcdd7f09bf7fe557813d298920cbea087bd4e9c964613637b6) |
+| Lead credits 3 for `J1-1` → `creditBySig`; alice's `guild.score` reads **6** on Sepolia (written by the scorer) | Tachi | [`de96c40870…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
 | A second credit for `J1-1` → refused ("this finding was already credited"), nothing relayed, score unchanged | off-chain | (none) |
-| Lead approves the payout → `releaseBySig` (`job.approved`) | Tachi | [`9ab0c015b7…`](https://signet.tachibtcscan.com/tx/0x9ab0c015b72db4e105ce2dd1f675cdc2151c2b598fd73cc103a5460dae8d1ea1) |
+| Lead approves the payout → `releaseBySig` (`job.approved`) | Tachi | [`9ab0c015b7…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
 
 Payout of 100 tUSD (GuildEscrow: platform 1000 bps, steerers 3000 bps, lead 500 bps, the agent owner gets the rest):
 platform +10, alice +30, bob +5, agent owner (`0x7554…8921`) +55, all as expected. Catch-up was checked mid-job, before the payout:
@@ -215,10 +225,88 @@ txs registered bob ([`0x49871852…`](https://sepolia.etherscan.io/tx/0x49871852
 and alice ([`0x7304c343…`](https://sepolia.etherscan.io/tx/0x7304c343c504d4c08cc77bdc425f1dd3a3f1c1f89424a965ebef4b9b6def4255)), and the
 lead's resolver ([`0x68b7d8f5…`](https://sepolia.etherscan.io/tx/0x68b7d8f5ed0334d3ffe1a40aff9076bc419a000fb4246f6e6dc0198813800ee2)).
 
+### Live run 4 (2026-12-05): agent feedback on the redeployed registry
+`npm run e2e`: **23/23 steps passed in 3.8 min** against live Sepolia and Tachi Signet. Room
+`vulnerablevault-kslu.rooms.guildhall.eth`, job #2; the agent was discovered with `GET /agents?capability=security-review`;
+alice's steer was proven (`J2-1`, critical) and credited 3 points (`guild.score` 9); the payout split matched (platform 10,
+steerers 30, lead 5, agent owner 55 tUSD).
+
+| Step | Chain | Tx (Tachi txs are listed on the [relay](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) / [registry](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9) pages) |
+|---|---|---|
+| Lead accepts → `createJobBySig` (job 2 funded) | Tachi | `1251bf20d1c698692785564ed2a74b486ea60d9f9751d35b0a8797f86f9246c3` |
+| Lead credits 3 for `J2-1` → `creditBySig` | Tachi | `adb01cc6d886244fbca5e31e8d5588b593e638cff44473151281275e8bb8e3e4` |
+| Lead approves → `releaseBySig` | Tachi | `2652400fcf06ba91909f9ad18dca87f2f9654ba1e5e88c2108dbe06b03e60e40` |
+| Client rates the agent 5/5 → `giveFeedbackBySig` (`FeedbackGiven`, score 100) | Tachi | `77ea7f463251e8064b68397b3e38d3fadc1967c0b5e733bdd69e0f570d16a0db` |
+| Lead rates the agent 4/5 → `giveFeedbackBySig` (score 50) | Tachi | `caeeb17d03cb432e4cecbfb0adc8eb60d2a50e19fcfe494ba1e57e8c701c9ce9` |
+| Agent #1 reputation 0 → 2 ratings, score sum 150 (on chain and in `GET /agents`); a second client rating refused, nothing relayed | Tachi / off-chain | (read) |
+| Room opened (member registry, `RoomRegistrar.open`) | Sepolia | [`0xd6162a00…`](https://sepolia.etherscan.io/tx/0xd6162a0048115a775a0df5753448cfbf159702fef47be14a374450639e461dd9), [`0x73f2073e…`](https://sepolia.etherscan.io/tx/0x73f2073e653309c0d76f4a63387bae18e46e01e528fc4f79c08cf8299a767f4a) |
+| Hand-off to the lead; lead approves alice (name + `setAddr`) | Sepolia | [`0x546ef373…`](https://sepolia.etherscan.io/tx/0x546ef373d9f284fa1c6e9fb0b3b9414facc6185fc0d1cf83a6f872246e7d1ab6), [`0xf58a7f8d…`](https://sepolia.etherscan.io/tx/0xf58a7f8da2eb3fcc2af337441a1a8f247530cd0d70ce9ebf7e1deed2b69e1b93), [`0xf6705a79…`](https://sepolia.etherscan.io/tx/0xf6705a79257c8f4def0835f4db7f7a92d4a07e441cb8c90e5c7902ede28d0d8c) |
+
 ### Agentic Markets Finalist (top 10)
 Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.
 
-## Security model (summary)
+## Tachi: what the agent does on its own, where Tachi is used, what is mocked
+
+**On its own (no human clicks):**
+- When the escrow is funded on Tachi (`job.funded`), the room server starts the audit agent. The agent reads the target
+  contract, asks Claude (`AGENT_MODEL`, default `claude-sonnet-5-5`) for hypotheses, writes Foundry exploit tests and runs them in
+  the forge sandbox. A finding exists only if its exploit test passes (`finding.proven`).
+- Each steer is a hypothesis, not a command: the agent tests it and confirms or rejects it. A proven steer becomes a playbook
+  lesson that later jobs start from.
+- The room server relays every signed escrow decision (create, accept, credit, release) and every signed agent rating to
+  Tachi and pays the gas from its relay account. After a credit it writes the steerer's `guild.score` on ENS (Sepolia) with the scorer key.
+
+**People decide:** the client posts and funds (signs the CreateJob and a TestUSD permit), the lead accepts, approves members,
+credits proven steers and approves or rejects the job; afterwards both rate the agent. All of these are EIP-712 signatures from the user's own wallet.
+
+**Where Tachi is used (Bitcoin Signet, chain `0x54434849`):**
+| Contract | What it does |
+|---|---|
+| `AgentRegistry` | agents register (ENS name, capability, endpoint); the app discovers them by capability from its logs; the client and the lead of a finished job each leave feedback once (`giveFeedbackBySig`: their EIP-712 signature, relayed), summed per agent (`agents(id)`: ratings, score sum) |
+| `GuildEscrow` | holds the reward; client, lead (designated evaluator) and agent owner must be different wallets; fixed split (platform 1000 bps, steerers 3000 bps, lead fee from the owner's share); `refundExpired` after the deadline, callable by anyone |
+| `GuildEscrowRelay` | EIP-712 entry points: it only executes messages signed by the right party (client, lead or evaluator), with single-use random nonces and expiries |
+| `TestUSD` | the test token the reward is paid in, with EIP-2612 permit |
+
+Successful transactions are listed in [Live run](#live-run-2026-12-05-after-the-final-review-fixes-local-room-server--web-app-against-live-sepolia-and-tachi-signet)
+and on the relay's page: [signet.tachibtcscan.com/evm/address/0x9CD173c8…](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1)
+(the explorer has no page for a single EVM transaction; the relay's page lists them).
+
+**Mocked or off-chain:**
+- `TestUSD` is a test token with a rate-limited faucet; nothing has real value.
+- The contracts to audit are a fixed set of demo vaults in `contracts/src/demo` (`GET /targets`).
+- Off-chain: the room server (rooms, steer checks, the finding-to-credit binding, presence), the LLM calls and the forge runs.
+  ENS lives on Sepolia, not on Tachi.
+
+## Security note
+
+**Key custody**
+- Users keep their own keys: clients, leads and steerers only sign EIP-712 messages in their wallet. The server never sees them.
+- Server-side keys (testnet only, from `.env`, which is git-ignored): the **Tachi relay** key pays gas and can only submit
+  messages users signed; the **scorer** key holds only ROLE_SET_TEXT on the cert resolver (it writes `guild.score`); the
+  **agent owner** key registered the agent and receives the owner's share; the **deployer** key never runs in a service
+  (docs/DEPLOY.md gives each service only its own keys).
+
+**Spending controls (enforced by the contracts on Tachi)**
+- The relay can't move funds by itself: every escrow action needs the right party's signature, a fresh single-use nonce and an
+  unexpired expiry.
+- A job's reward is pulled only with the client's permit, for the signed amount. Payout happens only when the lead (the
+  designated evaluator) approves; the split is fixed in the contract. Rejected or expired jobs refund the client.
+- One wallet can't hold two roles on one job; a credit is 1-3 points per call.
+- Agent feedback needs the party's own signature: `AgentRegistry.giveFeedbackBySig` accepts only a `Feedback` signed by the
+  client or evaluator of an approved/rejected job done by that agent's owner, unexpired, with a fresh nonce, once per party per
+  job. The relay can delay a rating but can't write, change or repeat one.
+
+**Trusted services**
+- The room server: it checks signatures and live ENS roles, binds credits to proven findings and writes scores. It can refuse
+  or delay messages, but it can't sign for users.
+- Anthropic's API for the agent's reasoning, the Sepolia and Tachi RPCs, and Foundry. Exploit tests the model writes are
+  untrusted code and run sandboxed (below).
+
+**Known limits** are listed under [Known limits](#known-limits) below; the ones that matter most for safety: credits are bound
+to proven findings by the room server (a lead could still submit credits to the relay directly), and the forge sandbox blocks
+the network through proxy settings rather than OS-level isolation.
+
+**Details**
 - (Planned) Agent keys as limited Bloxchain roles (per-job cap, whitelisted payees), so a leaked key can't drain anything.
 - Users' keys are never touched; steers are EIP-712 signed with nonce + expiry; roles re-checked per message.
 - Steers are **hints, not commands**: the agent tests every claim; contradicted steers are rejected and flagged.
@@ -240,6 +328,9 @@ Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 25
 - `.env` is git-ignored. **Testnet keys only.**
 
 ## Known limits
+- **The forge sandbox's network block is proxy-based.** Fork and `vm.rpc` requests go through HTTP(S) proxies pointed at a closed
+  port, so they fail; there is no OS-level network isolation (`--network none` / `unshare -n`). Add it before hosting the agent for
+  untrusted users.
 - **Decline is browser-local.** [Decline] hides an application in that browser only; the server keeps it pending.
 - **Member records live in the approver's resolver.** A lead who approved members (records on the lead's resolver) and is then
   replaced, or whose registrar role the client takes back, can wipe those members' address records. The client can re-approve.

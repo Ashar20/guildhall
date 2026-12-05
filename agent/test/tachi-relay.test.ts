@@ -13,14 +13,26 @@ import {
 import { namehash } from "viem/ens";
 import { privateKeyToAccount } from "viem/accounts";
 import type { EVMReceipt, EVMTx } from "@tachibtc/tachi-sdk-ts";
-import { TACHI_SALT, escrowDomain, signCreateJob, signCredit, signRelease, signSetEvaluator, type CreateJobReq } from "@guildhall/steer";
+import {
+  TACHI_SALT,
+  buildFeedback,
+  escrowDomain,
+  registryDomain,
+  signCreateJob,
+  signCredit,
+  signFeedback,
+  signRelease,
+  signSetEvaluator,
+  type CreateJobReq,
+} from "@guildhall/steer";
 import { RelayError } from "../src/relay.js";
-import { escrowAbi, gasLimitFor, relayAbi, tachiRelay, tokenAbi, type TachiLike } from "../src/tachi-relay.js";
+import { escrowAbi, gasLimitFor, registryAbi, relayAbi, tachiRelay, tokenAbi, type TachiLike } from "../src/tachi-relay.js";
 import type { PendingJob } from "../src/store.js";
 
 const RELAY: Address = "0x00000000000000000000000000000000000beef1";
 const ESCROW: Address = "0x00000000000000000000000000000000000beef3";
 const TOKEN: Address = "0x00000000000000000000000000000000000beef2";
+const REGISTRY: Address = "0x00000000000000000000000000000000000beef4";
 const KEY = `0x${"11".repeat(32)}` as Hex;
 const D = escrowDomain(RELAY, TACHI_SALT);
 const ROOM = "demo.rooms.guildhall.eth";
@@ -31,8 +43,8 @@ const alice = privateKeyToAccount(`0x${"0a".repeat(32)}`);
 const ZERO: Address = "0x0000000000000000000000000000000000000000";
 const SIG = `0x${"ab".repeat(65)}` as Hex;
 
-const abi = [...relayAbi, ...escrowAbi, ...tokenAbi];
-const WRITES = new Set(["createJobBySig", "setEvaluatorBySig", "creditBySig", "releaseBySig", "mint", "refundExpired"]);
+const abi = [...relayAbi, ...escrowAbi, ...tokenAbi, ...registryAbi];
+const WRITES = new Set(["createJobBySig", "setEvaluatorBySig", "creditBySig", "releaseBySig", "mint", "refundExpired", "giveFeedbackBySig"]);
 const PENDING = () => { throw new Error("tachi_evmReceipt: no evm receipt for tx"); };
 
 type Job = { id: bigint; client: Address; room: Hex; evaluator?: Address; status?: number; points?: Record<string, number> };
@@ -48,7 +60,11 @@ function stubTachi(o: {
   receipt?: (hash: string, tx: EVMTx) => EVMReceipt;
   receiptDelayMs?: number;
 } = {}) {
-  const state = { used: new Set<string>(), jobs: [] as Job[] };
+  /** used: the escrow relay's nonces; regUsed / given / agents: the AgentRegistry's. */
+  const state = {
+    used: new Set<string>(), jobs: [] as Job[],
+    regUsed: new Set<string>(), given: new Set<string>(), agents: new Map<bigint, { jobs: number; scoreSum: bigint }>(),
+  };
   const sent: EVMTx[] = [];
   const log: string[] = [];
   let inflight = 0;
@@ -59,9 +75,14 @@ function stubTachi(o: {
     { id: "cc".repeat(32), amount: 100, spent: false, locked: false },
     { id: "dd".repeat(32), amount: 9000, spent: false, locked: true },
   ];
-  const view = (fn: string, args: readonly unknown[]): unknown => {
+  const view = (fn: string, args: readonly unknown[], to: string): unknown => {
     switch (fn) {
-      case "usedNonce": return state.used.has(`${String(args[0]).toLowerCase()}|${args[1]}`);
+      case "usedNonce": return (to.toLowerCase() === REGISTRY.toLowerCase() ? state.regUsed : state.used).has(`${String(args[0]).toLowerCase()}|${args[1]}`);
+      case "feedbackGiven": return state.given.has(`${args[0]}|${String(args[1]).toLowerCase()}`);
+      case "agents": {
+        const a = state.agents.get(args[0] as bigint);
+        return [ZERO, a?.jobs ?? 0, a?.scoreSum ?? 0n];
+      }
       case "escrow": return ESCROW;
       case "token": return TOKEN;
       case "nonces": return 7n;
@@ -77,13 +98,13 @@ function stubTachi(o: {
     throw new Error(`stub: unexpected view ${fn}`);
   };
   const t = {
-    async evmCall({ data }: { data: string }) {
+    async evmCall({ data, to }: { data: string; to?: string }) {
       const { functionName, args } = decodeFunctionData({ abi, data: data as Hex });
       if (WRITES.has(functionName)) {
         const status = o.simStatus ?? 1;
         return { status, gas_used: o.simGas ?? 100_000, logs: [], return_data: "0x", ...(status ? {} : { error: "execution reverted" }) };
       }
-      const result = view(functionName, args ?? []);
+      const result = view(functionName, args ?? [], to ?? "");
       return { status: 1 as const, gas_used: 30_000, logs: [], return_data: encodeFunctionResult({ abi, functionName, result } as never) };
     },
     async getEvmNonce() { return BigInt(sent.length); },
@@ -317,4 +338,80 @@ test("refundExpired: calls GuildEscrow.refundExpired(jobId) directly; a reverted
   const s3 = stubTachi({ simStatus: 0 });
   s3.state.jobs.push({ id: 5n, client: client.address, room: NODE, status: 1 }); // still open: a real revert
   await assert.rejects(tachiRelay({ client: s3.t, key: KEY, relay: RELAY, ...fast }).refundExpired(5n), (e: unknown) => e instanceof RelayError && e.reason === "reverted");
+});
+
+// ---- agent feedback (AgentRegistry.giveFeedbackBySig) ----
+
+const RD = registryDomain(REGISTRY, TACHI_SALT);
+async function signedFeedback(nonce: bigint, by = client) {
+  const feedback = buildFeedback({ agentId: 1n, jobId: 3n, score: 80, uri: "guildhall:good", nonce, expiry: 2n ** 40n });
+  return { feedback, uri: "guildhall:good", sig: await signFeedback(by, RD, feedback) };
+}
+
+test("feedback: sends giveFeedbackBySig(agentId, jobId, score, uri, nonce, expiry, sig) to the AgentRegistry", async () => {
+  const s = stubTachi();
+  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  const c = await signedFeedback(60n);
+  const out = await relay.feedback(c);
+  assert.match(out.tx, /^[0-9a-f]{64}$/i);
+  assert.equal(getAddress(bytesToHex(s.sent[0]!.to)), getAddress(REGISTRY));
+  const call = decodeFunctionData({ abi, data: bytesToHex(s.sent[0]!.data) });
+  assert.equal(call.functionName, "giveFeedbackBySig");
+  assert.deepEqual(call.args, [1n, 3n, 80, "guildhall:good", 60n, 2n ** 40n, c.sig]);
+});
+
+test("feedback without a configured registry → RelayError('rpc'), nothing sent", async () => {
+  const s = stubTachi();
+  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  await assert.rejects(relay.feedback(await signedFeedback(61n)), (e: unknown) => e instanceof RelayError && e.reason === "rpc" && /registry/i.test(e.message));
+  await assert.rejects(relay.reputation(1n), (e: unknown) => e instanceof RelayError && e.reason === "rpc");
+  assert.equal(s.sent.length, 0);
+});
+
+test("feedback reconciliation: timeout counts only when the registry burned the signer's nonce AND records the feedback", async () => {
+  const s = stubTachi({ receipt: PENDING });
+  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  const c = await signedFeedback(62n);
+  const isTimeout = (e: unknown) => e instanceof RelayError && e.reason === "timeout";
+  await assert.rejects(relay.feedback(c), isTimeout);
+
+  // the same nonce burned on the ESCROW relay (another contract's nonce space) proves nothing here
+  s.state.used.add(`${client.address.toLowerCase()}|62`);
+  s.state.given.add(`3|${client.address.toLowerCase()}`);
+  await assert.rejects(relay.feedback(c), isTimeout);
+
+  // burned on the registry but no feedback recorded for (job, client): not this message
+  s.state.given.clear();
+  s.state.regUsed.add(`${client.address.toLowerCase()}|62`);
+  await assert.rejects(relay.feedback(c), isTimeout);
+
+  // both: it landed after our poll gave up
+  s.state.given.add(`3|${client.address.toLowerCase()}`);
+  assert.match((await relay.feedback(c)).tx, /^[0-9a-f]{64}$/i);
+});
+
+test("feedback: a retry that reverts because the first copy landed counts as given", async () => {
+  const s = stubTachi({ simStatus: 0 });
+  s.state.regUsed.add(`${lead.address.toLowerCase()}|63`);
+  s.state.given.add(`3|${lead.address.toLowerCase()}`);
+  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  const out = await relay.feedback(await signedFeedback(63n, lead));
+  assert.equal(out.tx, "");
+  assert.equal(s.sent.length, 0);
+});
+
+test("reputation: AgentRegistry.agents(agentId) → { jobs, scoreSum }", async () => {
+  const s = stubTachi();
+  s.state.agents.set(1n, { jobs: 2, scoreSum: -15n });
+  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  assert.deepEqual(await relay.reputation(1n), { jobs: 2, scoreSum: -15n });
+  assert.deepEqual(await relay.reputation(9n), { jobs: 0, scoreSum: 0n });
+});
+
+test("feedbackGiven: AgentRegistry.feedbackGiven(jobId, party)", async () => {
+  const s = stubTachi();
+  s.state.given.add(`3|${client.address.toLowerCase()}`);
+  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  assert.equal(await relay.feedbackGiven(3n, client.address), true);
+  assert.equal(await relay.feedbackGiven(3n, lead.address), false);
 });

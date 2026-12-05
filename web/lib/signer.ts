@@ -24,6 +24,7 @@ export function useSigner(): WalletSigner {
     signCredit: guarded("signCredit"),
     signRelease: guarded("signRelease"),
     signPermit: guarded("signPermit"),
+    signFeedback: guarded("signFeedback"),
     signApply: guarded("signApply"),
     signControl: guarded("signControl"),
     signSteer: guarded("signSteer"),

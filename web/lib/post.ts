@@ -134,12 +134,23 @@ export async function draftJob(
 
 // ---- room server ----
 
-export type AgentEntry = { agentId: bigint; owner: Address; ensName: string; capability: string; endpoint: string };
+/** jobs / scoreSum: AgentRegistry feedback count and score sum, when the room server could read them. */
+export type AgentEntry = { agentId: bigint; owner: Address; ensName: string; capability: string; endpoint: string; jobs?: number; scoreSum?: number };
+
+/** An agent as the post form lists it: its name, and its average rating when the server sent one. */
+export function agentLabel(a: AgentEntry): string {
+  if (a.jobs === undefined || a.scoreSum === undefined) return a.ensName;
+  if (a.jobs === 0) return `${a.ensName} · no ratings yet`;
+  const avg = Math.round(a.scoreSum / a.jobs);
+  return `${a.ensName} · avg ${avg > 0 ? "+" : avg < 0 ? "\u2212" : ""}${Math.abs(avg)} · ${a.jobs} rating${a.jobs === 1 ? "" : "s"}`;
+}
 export type RoomStatus = "awaiting-lead" | "expired" | "in-progress" | "approved" | "rejected" | "refunded" | "open";
 export type RoomCard = { name: string; target?: string; client: Address; lead?: Address; reward?: bigint; status: RoomStatus; jobId?: string };
 
 export const fetchTargets = () => getJson<string[]>("/targets");
-export const fetchAgents = () => getJson<AgentEntry[]>("/agents");
+/** AgentRegistry entries; with a capability, only the agents the room server discovers for it. */
+export const fetchAgents = (capability?: string) =>
+  getJson<AgentEntry[]>(capability ? `/agents?capability=${encodeURIComponent(capability)}` : "/agents");
 export const fetchRooms = () => getJson<RoomCard[]>("/rooms");
 export const fetchPermit = (owner: Address) => getJson<PermitContext>(`/permit/${owner}`);
 export const requestFaucet = (address: Address) => postJson<{ tx: string; amount: bigint }>("/faucet", { address });

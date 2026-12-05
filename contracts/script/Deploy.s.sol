@@ -26,7 +26,7 @@ contract Deploy is Script {
         GuildEscrow escrow = new GuildEscrow(IERC20Min(address(usd)), platform, 1000, 3000, address(relay));
         require(escrow.relay() == address(relay), "relay");
         relay.init(escrow);
-        AgentRegistry registry = new AgentRegistry(escrow);
+        AgentRegistry registry = new AgentRegistry(escrow, sigChainId, salt);
         vm.stopBroadcast();
         console2.log("TestUSD", address(usd));
         console2.log("GuildEscrowRelay (EIP-712 verifyingContract)", address(relay));

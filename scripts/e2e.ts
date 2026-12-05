@@ -12,11 +12,15 @@
  * @guildhall/ens / @guildhall/steer, so this sends exactly what the pages send. The only part written
  * here is the socket plumbing useRoom (a React hook) does in the browser: GET state, then WS, hello.
  *
+ * After the payout, the client and the lead each rate the agent (RateAgent's feedbackMsg + signFeedback →
+ * feedback), which the room server relays to AgentRegistry.giveFeedbackBySig on Tachi; a second rating from
+ * the client is refused.
+ *
  * Each step prints OK/FAIL with tx hashes and the room-server events it saw; any FAIL exits 1.
  */
 process.env.NEXT_PUBLIC_ROOM_SERVER = process.env.E2E_ROOM_SERVER ?? "http://localhost:8789";
 
-import { createWalletClient, formatEther, formatUnits, getAddress, http, parseAbi, parseEther, encodeFunctionData, decodeFunctionResult, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
+import { createWalletClient, formatEther, formatUnits, getAddress, http, parseAbi, parseEther, parseEventLogs, encodeFunctionData, decodeFunctionResult, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import { TachiClient } from "@tachibtc/tachi-sdk-ts";
@@ -43,14 +47,17 @@ import {
   roomSlug,
   roomTxs,
 } from "../web/lib/post";
-import { MESSAGE_TTL_S, creditMsg, expiryIn, handOffTx, leadAccept, memberMintTxs, pointsFor, releaseMsg, sendTxs } from "../web/lib/room-actions";
+import { MESSAGE_TTL_S, creditMsg, expiryIn, feedbackMsg, handOffTx, leadAccept, memberMintTxs, pointsFor, releaseMsg, scoreForStars, sendTxs } from "../web/lib/room-actions";
 import { canApprove, invalidateApprover, viewerRole, type ViewerEns } from "../web/lib/role";
 import { reviveBigInts, serializeBigInts, type RoomSnapshot } from "../web/lib/room-client";
 import { ServerError } from "../web/lib/server";
 import { walletSigner } from "../web/lib/wallet-signer";
 import { SEPOLIA_CHAIN_ID } from "../web/lib/wagmi";
-import { tokenAbi } from "../agent/src/tachi-relay";
+import { registryAbi, tokenAbi } from "../agent/src/tachi-relay";
 import { deployer, writeEnv } from "./lib/registrar-deploy";
+
+/** The service the client hires for: the capability the seeded agent registered with (scripts/seed.ts). */
+const CAPABILITY = process.env.E2E_CAPABILITY ?? "security-review";
 
 const env = process.env;
 const TARGET = "src/demo/VulnerableVault.sol";
@@ -232,7 +239,7 @@ const escrowViews = parseAbi([
 
 function tachiReader() {
   const client = new TachiClient({ baseUrl: env.TACHI_RPC_URL! });
-  async function view<T>(to: Address, abi: typeof tokenAbi | typeof escrowViews, functionName: string, args: readonly unknown[] = []): Promise<T> {
+  async function view<T>(to: Address, abi: typeof tokenAbi | typeof escrowViews | typeof registryAbi, functionName: string, args: readonly unknown[] = []): Promise<T> {
     const data = encodeFunctionData({ abi, functionName, args } as never);
     const r = await client.evmCall({ to, data });
     if (r.status !== 1) throw new Error(`Tachi ${functionName} failed: ${r.error ?? r.return_data}`);
@@ -242,6 +249,13 @@ function tachiReader() {
     balance: (who: Address) => view<bigint>(config.usd, tokenAbi, "balanceOf", [who]),
     platform: () => view<Address>(config.escrow, escrowViews, "platform"),
     bps: async () => ({ platform: Number(await view<number>(config.escrow, escrowViews, "platformBps")), steerers: Number(await view<number>(config.escrow, escrowViews, "steererBps")) }),
+    /** AgentRegistry.agents(agentId): feedback count and score sum. */
+    reputation: async (agentId: bigint) => {
+      const [, jobs, scoreSum] = await view<readonly [Address, number, bigint]>(config.agentRegistry, registryAbi, "agents", [agentId]);
+      return { jobs: Number(jobs), scoreSum: BigInt(scoreSum) };
+    },
+    feedbackGiven: (jobId: bigint, party: Address) => view<boolean>(config.agentRegistry, registryAbi, "feedbackGiven", [jobId, party]),
+    receipt: (hash: string) => client.getEvmReceipt(hash.replace(/^0x/, "")),
   };
 }
 
@@ -306,10 +320,11 @@ async function journey() {
     assert(targets.includes(TARGET), `GET /targets lacks ${TARGET}: ${targets.join(", ")}`);
   });
 
-  const agent = await step("GET /agents: the audit agent and its owner on Tachi", async (log) => {
-    const agents = await fetchAgents();
-    assert(agents.length > 0, "GET /agents is empty");
+  const agent = await step(`GET /agents?capability=${CAPABILITY}: discover the audit agent by capability on Tachi`, async (log) => {
+    const agents = await fetchAgents(CAPABILITY);
+    assert(agents.length > 0, `no agent offers ${CAPABILITY}`);
     const a = agents[0]!;
+    assert(a.capability.toLowerCase() === CAPABILITY, `discovered ${a.ensName} offers ${a.capability}, not ${CAPABILITY}`);
     log(`agent #${a.agentId} ${a.ensName} (${a.capability}) owner ${a.owner}`);
     if (env.AGENT_OWNER_TACHI_ADDRESS) assert(same(a.owner, env.AGENT_OWNER_TACHI_ADDRESS), `agent owner ${a.owner} is not AGENT_OWNER_TACHI_ADDRESS`);
     for (const x of [C, L, S]) assert(!same(x, a.owner), `${x} is the agent owner`);
@@ -630,6 +645,70 @@ async function journey() {
     }
     record.balances = rows;
     assert(ok, "balances do not match the split");
+  });
+
+  // 9. Both parties rate the agent (RateAgent: stars → score, note → uri, signFeedback → feedback) →
+  //    agent.feedback; AgentRegistry.giveFeedbackBySig on Tachi emits FeedbackGiven; reputation moves.
+  const repBefore = await tachi.reputation(agent.agentId);
+  const ratings = [
+    { who: "client", socket: cs, address: C, sign: signer.client, stars: 5, note: "e2e: steered reentrancy proven by a passing exploit test" },
+    { who: "lead", socket: ls, address: L, sign: signer.lead, stars: 4, note: "" },
+  ] as const;
+  const feedbackTxs: Record<string, string> = {};
+  for (const r of ratings) {
+    await step(`${r.who} rates agent #${agent.agentId} ${r.stars}/5 (feedback) → agent.feedback → FeedbackGiven on Tachi`, async (log) => {
+      const { feedback, uri } = feedbackMsg(agent.agentId, jobId, scoreForStars(r.stars), r.note);
+      const from = cs.cursor;
+      const own = r.socket.cursor;
+      r.socket.send({ type: "feedback", feedback, uri, sig: await r.sign.signFeedback(feedback) });
+      const got = await Promise.race([
+        cs.waitFor("agent.feedback", from, (e) => e.type === "agent.feedback" && same(String(e.from), r.address), 240_000, isError),
+        r.socket.waitFor("agent.feedback", own, () => false, 240_000, (e) => e.type === "error"),
+      ]);
+      seen(cs, from, log);
+      assert(got.agentId === String(agent.agentId) && got.jobId === jobId, `agent.feedback names agent ${String(got.agentId)}, job ${String(got.jobId)}`);
+      assert(got.score === feedback.score && got.uri === uri, "agent.feedback score/uri differ from what was signed");
+      const tx = String(got.tx);
+      feedbackTxs[r.who] = tx;
+      tachiTxs.push({ what: `giveFeedbackBySig (${r.who} rates agent #${agent.agentId}: ${feedback.score})`, hash: tx });
+      if (tx) {
+        const receipt = await retry("feedback receipt", 5, 3000, () => tachi.receipt(tx), log);
+        assert(receipt.status === 1, `giveFeedbackBySig ${tx} has status ${receipt.status}`);
+        const evs = parseEventLogs({ abi: registryAbi, eventName: "FeedbackGiven", logs: receipt.logs as never });
+        const ev = evs.find((x) => same(x.args.from, r.address));
+        assert(ev, `receipt of ${tx} has no FeedbackGiven from ${r.address}`);
+        assert(ev.args.agentId === agent.agentId && String(ev.args.jobId) === jobId && ev.args.score === feedback.score && ev.args.uri === uri, "FeedbackGiven args differ");
+        log(`giveFeedbackBySig tx ${tx}: FeedbackGiven(agent ${ev.args.agentId}, job ${ev.args.jobId}, from ${ev.args.from}, score ${ev.args.score}, uri "${ev.args.uri}")`);
+      } else log("relay reconciled the feedback (no tx hash): checking the registry state instead");
+      assert(await tachi.feedbackGiven(BigInt(jobId), r.address), `AgentRegistry.feedbackGiven(${jobId}, ${r.who}) is false`);
+    });
+  }
+  await step(`agent #${agent.agentId} reputation moved by both ratings (AgentRegistry.agents and GET /agents)`, async (log) => {
+    const want = { jobs: repBefore.jobs + 2, scoreSum: repBefore.scoreSum + BigInt(scoreForStars(5) + scoreForStars(4)) };
+    const after = await tachi.reputation(agent.agentId);
+    log(`AgentRegistry.agents(${agent.agentId}): ${repBefore.jobs} → ${after.jobs} ratings, score sum ${repBefore.scoreSum} → ${after.scoreSum}`);
+    assert(after.jobs === want.jobs && after.scoreSum === want.scoreSum, `expected ${want.jobs} ratings / sum ${want.scoreSum}`);
+    const listed = await retry("GET /agents reputation", 6, 5000, async () => {
+      const a = (await fetchAgents(CAPABILITY)).find((x) => x.agentId === agent.agentId);
+      if (a?.jobs !== want.jobs) throw new Error(`GET /agents shows ${a?.jobs} ratings`);
+      return a;
+    }, log);
+    assert(listed.scoreSum === Number(want.scoreSum), `GET /agents scoreSum ${listed.scoreSum}`);
+    log(`GET /agents: ${listed.ensName} ${listed.jobs} ratings, score sum ${listed.scoreSum}`);
+    record.feedback = { agentId: String(agent.agentId), jobId, txs: feedbackTxs, before: { jobs: repBefore.jobs, scoreSum: String(repBefore.scoreSum) }, after: { jobs: after.jobs, scoreSum: String(after.scoreSum) } };
+  });
+
+  await step("a second rating from the client is refused (nothing relayed)", async (log) => {
+    const { feedback, uri } = feedbackMsg(agent.agentId, jobId, scoreForStars(1), "second try");
+    const from = cs.cursor;
+    cs.send({ type: "feedback", feedback, uri, sig: await signer.client.signFeedback(feedback) });
+    const err = await cs.waitFor("feedback refusal", from, (e) => e.type === "error", 30_000, (e) => e.type === "agent.feedback");
+    log(`client socket: error "${String(err.message)}"`);
+    assert(/already rated/.test(String(err.message)), `unexpected refusal: ${String(err.message)}`);
+    await sleep(3000);
+    assert(!cs.events.slice(from).some((e) => e.type === "agent.feedback" || e.type === "relay.failed"), "a second rating went through");
+    const rep = await tachi.reputation(agent.agentId);
+    assert(rep.jobs === repBefore.jobs + 2, `reputation changed to ${rep.jobs} ratings`);
   });
 
   for (const s of sockets) s.close();

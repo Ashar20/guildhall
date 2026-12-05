@@ -6,12 +6,14 @@
 import type { Address, WalletClient } from "viem";
 import {
   escrowDomain,
+  registryDomain,
   tokenDomain,
   signAcceptLead,
   signApply,
   signControl,
   signCreateJob,
   signCredit,
+  signFeedback,
   signPermit,
   signRelease,
   signSetEvaluator,
@@ -20,6 +22,7 @@ import {
   type ApplyMessage,
   type CreateJobReq,
   type Credit,
+  type Feedback,
   type Permit,
   type Release,
   type RoomControlMessage,
@@ -39,8 +42,9 @@ export class WrongChain extends Error {
 
 const relay = () => escrowDomain(config.escrowRelay as Address, TACHI_SALT);
 const usd = () => tokenDomain(config.usd as Address, TACHI_SALT);
+const registry = () => registryDomain(config.agentRegistry as Address, TACHI_SALT);
 
-/** Every signer the pages use, for one wallet. Escrow messages use GuildEscrowRelay's domain, permits TestUSD's. */
+/** Every signer the pages use, for one wallet. Escrow messages use GuildEscrowRelay's domain, permits TestUSD's, agent feedback AgentRegistry's. */
 export function walletSigner(w: WalletClient) {
   return {
     signCreateJob: (m: CreateJobReq) => signCreateJob(w, relay(), m),
@@ -49,6 +53,7 @@ export function walletSigner(w: WalletClient) {
     signCredit: (m: Credit) => signCredit(w, relay(), m),
     signRelease: (m: Release) => signRelease(w, relay(), m),
     signPermit: (m: Permit) => signPermit(w, usd(), m),
+    signFeedback: (m: Feedback) => signFeedback(w, registry(), m),
     signApply: (m: ApplyMessage) => signApply(w, SEPOLIA_CHAIN_ID, m),
     signControl: (m: RoomControlMessage) => signControl(w, SEPOLIA_CHAIN_ID, m),
     signSteer: (room: string, jobId: bigint, text: string, nonce: bigint, certName: string): Promise<SignedSteer> =>

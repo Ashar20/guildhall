@@ -9,12 +9,15 @@
  * counts as existing only if its runtime code equals the current build (immutables masked), so a
  * contract change redeploys cleanly: relay.init binds once, so a new escrow needs a new relay, and
  * AgentRegistry is bound to the escrow, so it is redeployed too and the agent re-registered (its old
- * ENSIP-25 agent-registration record is cleared on Sepolia):
+ * ENSIP-25 agent-registration record is cleared on Sepolia). The same holds when only AgentRegistry's code
+ * changed (e.g. giveFeedbackBySig): a registry counts as existing only if its code is current:
  *   1. TestUSD(11155111, TACHI_SALT)
  *   2. GuildEscrowRelay(11155111, TACHI_SALT)
  *   3. GuildEscrow(TestUSD, PLATFORM_ADDRESS, 1000, 3000, relay)
  *   4. relay.init(escrow)
- *   5. AgentRegistry(escrow)
+ *   5. AgentRegistry(escrow, 11155111, TACHI_SALT): kept only if its runtime code is the current build
+ *      (immutables masked), its DOMAIN_SEPARATOR is the salted "AgentRegistry" domain and it is bound to the
+ *      current escrow; otherwise redeployed (feedback by signature needs the new code)
  *   6. fund the agent owner's Tachi key with a few sats (extra output on a relay tx), then the agent
  *      owner (AGENT_OWNER_KEY) registers audit.agents.guildhall.eth / security-review
  *   Each address goes into .env right after its deploy (crash-safe): USD_ADDRESS, ESCROW_RELAY_ADDRESS,
@@ -302,15 +305,34 @@ async function seedTachi() {
   }
   if (!isAddressEqual(await view<Address>(relayAddr, tachiAbi, "token"), usdAddr)) throw new Error("relay.token() is not TestUSD");
 
-  // 5. AgentRegistry(escrow); FROM_HEIGHT = the tip just before the deploy (a safe lower bound)
+  // 5. AgentRegistry(escrow, sigChainId, salt); FROM_HEIGHT = the tip just before the deploy (a safe lower bound).
+  //    Kept only if its code is current (giveFeedbackBySig), its EIP-712 domain is ours and it is bound to this escrow.
   let registry = process.env.AGENT_REGISTRY_ADDRESS;
-  if ((await hasCode(registry)) && isAddressEqual(await view<Address>(registry as Address, tachiAbi, "escrow"), escrowAddr) && process.env.AGENT_REGISTRY_FROM_HEIGHT) {
+  const registryKept = await (async () => {
+    if (!(await hasCode(registry)) || !process.env.AGENT_REGISTRY_FROM_HEIGHT) return false;
+    const r = registry as Address;
+    if (!(await codeMatches(r, "AgentRegistry"))) {
+      console.log(`stale:  AgentRegistry ${r} (code differs from the current build): redeploying, the agent re-registers`);
+      return false;
+    }
+    if ((await view<Hex>(r, tachiAbi, "DOMAIN_SEPARATOR")) !== domainSeparator("AgentRegistry", r)) {
+      console.log(`stale:  AgentRegistry ${r} (EIP-712 domain is not ours): redeploying`);
+      return false;
+    }
+    if (!isAddressEqual(await view<Address>(r, tachiAbi, "escrow"), escrowAddr)) {
+      console.log(`stale:  AgentRegistry ${r} is bound to another escrow: redeploying`);
+      return false;
+    }
+    return true;
+  })();
+  if (registryKept) {
     exists(`AgentRegistry ${registry} (logs from height ${process.env.AGENT_REGISTRY_FROM_HEIGHT})`);
   } else {
     // The old registry's ENSIP-25 record is cleared in seedEns (remembered here, in case of a crash in between).
     if (registry && isAddress(registry) && process.env.AGENT_ID) save({ AGENT_REGISTRATION_PREVIOUS: `${getAddress(registry)}:${process.env.AGENT_ID}` });
     const fromHeight = await tachiLogSource(env("TACHI_RPC_URL")).latestHeight();
-    registry = await deploy(relayKey, "AgentRegistry", "AgentRegistry", encodeAbiParameters([{ type: "address" }], [escrowAddr]));
+    const args = encodeAbiParameters([{ type: "address" }, { type: "uint256" }, { type: "bytes32" }], [escrowAddr, BigInt(SEPOLIA_CHAIN_ID), TACHI_SALT]);
+    registry = await deploy(relayKey, "AgentRegistry", "AgentRegistry", args);
     save({ AGENT_REGISTRY_ADDRESS: registry, NEXT_PUBLIC_AGENT_REGISTRY: registry, AGENT_REGISTRY_FROM_HEIGHT: String(fromHeight) });
   }
   const registryAddr = getAddress(registry!);

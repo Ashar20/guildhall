@@ -6,7 +6,9 @@
  * Relay: TACHI_RPC_URL + TACHI_RELAY_KEY + ESCROW_RELAY_ADDRESS → tachiRelay.
  * Scores: SCORER_KEY + SEPOLIA_RPC_URL → ensScores. SCORER_KEY is a wallet that only holds
  * ROLE_SET_TEXT on the platform resolver (scripts/setup-scorer.ts); the server never reads DEPLOYER_KEY.
- * Agents: TACHI_RPC_URL + AGENT_REGISTRY_ADDRESS + AGENT_REGISTRY_FROM_HEIGHT → AgentRegistered logs.
+ * Agents: TACHI_RPC_URL + AGENT_REGISTRY_ADDRESS + AGENT_REGISTRY_FROM_HEIGHT → AgentRegistered logs; the same
+ * AGENT_REGISTRY_ADDRESS is the EIP-712 verifyingContract of agent feedback, which the relay submits
+ * (giveFeedbackBySig) and whose totals GET /agents reads.
  * LLM: ANTHROPIC_API_KEY.
  * Startup fails unless all of these are set (config.ts); ALLOW_FAKE=1 (tests, local dev) swaps the
  * missing ones for in-memory fakes and says so. ADMIN_TOKEN enables POST /jobs; STEER_INTERVAL_MS sets
@@ -51,14 +53,19 @@ const RELAY_ADDRESS = env.ESCROW_RELAY_ADDRESS;
 if (RELAY_ADDRESS && !isAddress(RELAY_ADDRESS)) throw new Error(`ESCROW_RELAY_ADDRESS is not an address: ${RELAY_ADDRESS}`);
 const escrow = RELAY_ADDRESS ? { relay: getAddress(RELAY_ADDRESS), salt: TACHI_SALT, chainId: SEPOLIA_CHAIN_ID } : undefined;
 
+// AgentRegistry on Tachi: discovery logs, and the EIP-712 verifyingContract for agent feedback.
+const REGISTRY_ADDRESS = env.AGENT_REGISTRY_ADDRESS?.trim();
+if (REGISTRY_ADDRESS && !isAddress(REGISTRY_ADDRESS)) throw new Error(`AGENT_REGISTRY_ADDRESS is not an address: ${REGISTRY_ADDRESS}`);
+const registry = REGISTRY_ADDRESS ? { address: getAddress(REGISTRY_ADDRESS), salt: TACHI_SALT, chainId: SEPOLIA_CHAIN_ID } : undefined;
+
 const ens = ensClient();
 
 let relay: EscrowRelay;
 const relayMissing = config.missing.relay;
 if (relayMissing.length === 0) {
-  const real = tachiRelay({ client: new TachiClient({ baseUrl: env.TACHI_RPC_URL! }), key: secret("TACHI_RELAY_KEY"), relay: escrow!.relay });
+  const real = tachiRelay({ client: new TachiClient({ baseUrl: env.TACHI_RPC_URL! }), key: secret("TACHI_RELAY_KEY"), relay: escrow!.relay, registry: registry?.address });
   relay = real;
-  console.log(`escrow relay: Tachi (${env.TACHI_RPC_URL}), relay ${escrow!.relay}, sender ${real.sender}`);
+  console.log(`escrow relay: Tachi (${env.TACHI_RPC_URL}), relay ${escrow!.relay}, registry ${registry?.address ?? "none (feedback unavailable)"}, sender ${real.sender}`);
 } else {
   relay = fakeRelay();
   console.warn(`escrow relay: FAKE (ALLOW_FAKE=1), in-memory, nothing reaches Tachi (missing ${relayMissing.join(", ")})`);
@@ -79,12 +86,10 @@ if (scoresMissing.length === 0) {
 let agents: AgentDirectory | undefined;
 const agentsMissing = config.missing.agents;
 if (agentsMissing.length === 0) {
-  const registry = env.AGENT_REGISTRY_ADDRESS!;
-  if (!isAddress(registry)) throw new Error(`AGENT_REGISTRY_ADDRESS is not an address: ${registry}`);
   const fromHeight = Number(env.AGENT_REGISTRY_FROM_HEIGHT);
   if (!Number.isInteger(fromHeight) || fromHeight < 1) throw new Error("AGENT_REGISTRY_FROM_HEIGHT must be a positive integer (the registry's deploy height)");
-  agents = agentDirectory({ source: tachiLogSource(env.TACHI_RPC_URL!), registry: getAddress(registry), fromHeight });
-  console.log(`agents: AgentRegistry ${getAddress(registry)} on Tachi, logs from height ${fromHeight}`);
+  agents = agentDirectory({ source: tachiLogSource(env.TACHI_RPC_URL!), registry: registry!.address, fromHeight });
+  console.log(`agents: AgentRegistry ${registry!.address} on Tachi, logs from height ${fromHeight}`);
 } else {
   console.warn(`agents: none (ALLOW_FAKE=1), GET /agents returns [] (missing ${agentsMissing.join(", ")})`);
 }
@@ -97,6 +102,6 @@ if (steerIntervalMs !== undefined && !(Number.isFinite(steerIntervalMs) && steer
 
 const store = createStore(ROOM_STORE_FILE);
 await store.load();
-const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, relay, scores, agents, adminToken, steerIntervalMs });
+const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, adminToken, steerIntervalMs });
 const port = await server.listen(PORT);
 console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

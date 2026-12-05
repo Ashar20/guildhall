@@ -367,6 +367,20 @@ test("GET /agents lists the registry's agents; without a registry it is an empty
   assert.equal((await fetch(`http://127.0.0.1:${port}/agents`)).status, 502);
 });
 
+test("GET /agents?capability= discovers agents by capability (exact, case-insensitive)", async () => {
+  await srv.close();
+  const owner = "0x1E8b6b1B7eF16efd257c1699584DB657bd462ff5" as Address;
+  const mk = (id: bigint, ensName: string, capability: string) => ({ agentId: id, owner, node: `0x${"11".repeat(32)}`, ensName, capability, endpoint: "https://x.test" });
+  const all = [mk(1n, "audit.agents.guildhall.eth", "security-review"), mk(2n, "gas.agents.guildhall.eth", "gas-optimisation"), mk(3n, "audit2.agents.guildhall.eth", "Security-Review")];
+  srv = createRoomServer({ ens: ens.c, store, agent, agents: { list: async () => all } });
+  port = await srv.listen(0);
+  const get = async (q: string) => ((await (await fetch(`http://127.0.0.1:${port}/agents${q}`)).json()) as { ensName: string }[]).map((a) => a.ensName);
+  assert.deepEqual(await get("?capability=security-review"), ["audit.agents.guildhall.eth", "audit2.agents.guildhall.eth"]);
+  assert.deepEqual(await get("?capability=gas-optimisation"), ["gas.agents.guildhall.eth"]);
+  assert.deepEqual(await get("?capability=security"), []);
+  assert.equal((await get("")).length, 3);
+});
+
 // ---- Final review: flooding, roles, rate limit ----
 
 async function connectTo(port: number, room: string) {

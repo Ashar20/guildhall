@@ -11,8 +11,11 @@ import {
   STEER_DOMAIN,
   STEER_TYPES,
   TACHI_SALT,
+  buildFeedback,
   buildSteer,
   escrowDomain,
+  registryDomain,
+  signFeedback,
   tokenDomain,
   signAcceptLead,
   signCreateJob,
@@ -27,6 +30,7 @@ import { createRoomServer, type AgentRunner } from "../src/room-server.js";
 import { fakeRelay, type FakeRelay } from "../src/relay.js";
 import { fakeScores, type FakeScores } from "../src/scores.js";
 import type { Lesson } from "../src/playbook.js";
+import type { AgentDirectory, AgentEntry } from "../src/agents.js";
 
 const ROOM = "demo.rooms.guildhall.eth";
 const NODE = namehash(ROOM);
@@ -37,6 +41,8 @@ const RELAY: Address = "0x00000000000000000000000000000000000beef1";
 const TOKEN: Address = "0x00000000000000000000000000000000000beef2";
 const ESCROW: Address = "0x00000000000000000000000000000000000beef3";
 const D = escrowDomain(RELAY, TACHI_SALT);
+const REGISTRY: Address = "0x00000000000000000000000000000000000beef4";
+const RD = registryDomain(REGISTRY, TACHI_SALT);
 
 const client = privateKeyToAccount(`0x${"0c".repeat(32)}`);
 const lead = privateKeyToAccount(`0x${"0b".repeat(32)}`);
@@ -156,11 +162,20 @@ const agent: AgentRunner = {
   addLesson: async (l) => ({ ...l, id: ++lessons, status: "probation", hits: 0 }) as Lesson,
 };
 
-async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean; faucet?: { cooldownMs?: number; perHour?: number }; now?: () => number; playbook?: () => Promise<Lesson[]> } = {}) {
+/** The registry's agents the server reads (GET /agents, feedback's agent check): #1 is the posted job's agent. */
+let agentList: AgentEntry[];
+const agentEntry = (agentId: bigint, owner: Address): AgentEntry => ({
+  agentId, owner, node: `0x${"11".repeat(32)}`, ensName: `a${agentId}.agents.guildhall.eth`, capability: "security-review", endpoint: "",
+});
+const directory: AgentDirectory = { list: async () => agentList };
+
+async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean; registry?: boolean; faucet?: { cooldownMs?: number; perHour?: number }; now?: () => number; playbook?: () => Promise<Lesson[]> } = {}) {
   srv = createRoomServer({
     ens: ens.c, store, agent, scores, faucet: deps.faucet, now: deps.now, playbook: deps.playbook, steerIntervalMs: 0,
     relay: "relay" in deps ? deps.relay : relay,
     escrow: deps.escrow === false ? undefined : { relay: RELAY, salt: TACHI_SALT, chainId: 11155111 },
+    registry: deps.registry === false ? undefined : { address: REGISTRY, salt: TACHI_SALT, chainId: 11155111 },
+    agents: directory,
   });
   port = await srv.listen(0);
 }
@@ -179,6 +194,7 @@ beforeEach(async () => {
   auditFindings = [];
   steerFinding = { title: "Reentrancy in withdraw()", severity: "critical", fn: "withdraw()" };
   lessons = 0;
+  agentList = [agentEntry(1n, agentOwner), agentEntry(2n, rando.address)];
   await start();
 });
 afterEach(async () => { await srv.close(); });
@@ -957,5 +973,240 @@ test("POST /jobs/<room>/refund: refused before the deadline, relays refundExpire
   const list = (await (await fetch(`http://127.0.0.1:${port}/rooms`)).json()) as { status: string }[];
   assert.equal(list[0]!.status, "refunded");
   assert.equal((await refund()).status, 404, "a refunded job is closed");
+  w.ws.close();
+});
+
+// ---- Agent feedback (AgentRegistry.giveFeedbackBySig, relayed) ----
+
+async function feedback(who: PrivateKeyAccount, score = 80, over: Partial<{ agentId: bigint; jobId: bigint; uri: string; expiry: bigint; sentUri: string }> = {}) {
+  const uri = over.uri ?? "guildhall:solid report";
+  const f = buildFeedback({ agentId: over.agentId ?? 1n, jobId: over.jobId ?? 1n, score, uri, nonce: ++nonce, expiry: over.expiry ?? secs(300) });
+  return { type: "feedback", feedback: f, uri: over.sentUri ?? uri, sig: await signFeedback(who, RD, f) };
+}
+const feedbacks = () => relay.calls.filter((c) => c.action === "feedback");
+
+test("feedback: after the payout the client and the lead each rate the agent → agent.feedback, persisted; a second rating is refused", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await feedback(client, 90));
+  assert.match(String((await w.next("error")).message), /finished/, "no rating while the job runs");
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+
+  w.send(await feedback(client, 90, { uri: "guildhall:clean, well proven" }));
+  const a = await w.next("agent.feedback");
+  assert.deepEqual(
+    { agentId: a.agentId, jobId: a.jobId, from: a.from, score: a.score, uri: a.uri },
+    { agentId: "1", jobId: "1", from: client.address, score: 90, uri: "guildhall:clean, well proven" },
+  );
+  assert.equal(typeof a.tx, "string");
+  w.send(await feedback(lead, -30, { uri: "" }));
+  const b = await w.next("agent.feedback");
+  assert.equal(b.from, lead.address);
+  assert.equal(b.score, -30);
+
+  w.send(await feedback(client, 10));
+  assert.match(String((await w.next("error")).message), /already rated/);
+  assert.equal(feedbacks().length, 2);
+  const c0 = feedbacks()[0]!;
+  assert.ok(c0.action === "feedback" && c0.c.uri === "guildhall:clean, well proven" && c0.c.feedback.score === 90);
+  assert.deepEqual(store.room(ROOM).feedback?.map((f) => [f.from, f.score]), [[client.address, 90], [lead.address, -30]]);
+  w.ws.close();
+
+  // persisted: still refused after a restart
+  await srv.close();
+  store = createStore(storeFile);
+  await store.load();
+  assert.equal(store.room(ROOM).feedback?.length, 2);
+  await start();
+  const w2 = await connect(port);
+  w2.send(await feedback(lead, 50));
+  assert.match(String((await w2.next("error")).message), /already rated/);
+  assert.equal(feedbacks().length, 2);
+  w2.ws.close();
+});
+
+test("feedback is refused for a stranger, another agent, another job, a uri that doesn't match its hash, and an expired message", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, false)); // a rejected job can be rated too
+  await w.next("job.rejected");
+  const refused = async (m: unknown, re: RegExp) => {
+    w.send(m);
+    assert.match(String((await w.next("error")).message), re);
+  };
+  await refused(await feedback(rando, 50), /only the client or the lead/);
+  await refused(await feedback(alice, 50), /only the client or the lead/);
+  await refused(await feedback(client, 50, { agentId: 2n }), /not the agent that did this job/);
+  await refused(await feedback(client, 50, { agentId: 7n }), /not the agent that did this job/);
+  await refused(await feedback(client, 50, { jobId: 2n }), /wrong job/);
+  await refused(await feedback(client, 50, { sentUri: "tampered" }), /uri/);
+  await refused(await feedback(client, 50, { expiry: secs(-5) }), /expired/);
+  await refused({ type: "feedback", feedback: { agentId: 1n, jobId: 1n, score: 101, uriHash: `0x${"00".repeat(32)}`, nonce: 1n, expiry: secs(60) }, uri: "", sig: `0x${"ab".repeat(65)}` }, /feedback needs/);
+  assert.equal(feedbacks().length, 0);
+  w.send(await feedback(client, -100));
+  assert.equal((await w.next("agent.feedback")).score, -100);
+  w.ws.close();
+});
+
+test("feedback after a lead change: the lead at release time may rate, the replaced lead may not", async () => {
+  certify(carol, "carol");
+  const w = await connect(port);
+  await fund(w);
+  const set = { jobId: 1n, evaluator: carol.address, nonce: ++nonce, expiry: secs(300) };
+  const acc = { roomNode: NODE, client: client.address, leadBps: 500, nonce: ++nonce, expiry: secs(300) };
+  w.send({ type: "lead.change", setEvaluator: set, sig: await signSetEvaluator(client, D, set), accept: acc, leadSig: await signAcceptLead(carol, D, acc) });
+  await w.next("lead.changed");
+  const r = { jobId: 1n, approve: true, nonce: ++nonce, expiry: secs(300) };
+  w.send({ type: "release", release: r, sig: await signRelease(carol, D, r) });
+  await w.next("job.approved");
+  w.send(await feedback(lead, 40));
+  assert.match(String((await w.next("error")).message), /only the client or the lead/);
+  w.send(await feedback(carol, 40));
+  assert.equal((await w.next("agent.feedback")).from, carol.address);
+  w.ws.close();
+});
+
+test("feedback relay failure → relay.failed { action: feedback }, nothing recorded; the same message can be retried", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  const m = await feedback(client, 70);
+  relay.fail = "timeout";
+  w.send(m);
+  const f = await w.next("relay.failed");
+  assert.equal(f.action, "feedback");
+  assert.equal(f.reason, "timeout");
+  assert.equal(store.room(ROOM).feedback?.length ?? 0, 0);
+  relay.fail = undefined;
+  w.send(m);
+  assert.equal((await w.next("agent.feedback")).score, 70);
+  w.ws.close();
+});
+
+test("feedback without a registry configured replies relay.failed { unavailable } to the sender only", async () => {
+  await srv.close();
+  await start({ registry: false });
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  w.send(await feedback(client, 70));
+  const f = await w.next("relay.failed");
+  assert.deepEqual([f.action, f.reason], ["feedback", "unavailable"]);
+  assert.ok(!store.room(ROOM).history.some((e) => e.type === "relay.failed"));
+  w.ws.close();
+});
+
+test("GET /agents carries each agent's jobs and scoreSum from the registry, cached for 30 s", async () => {
+  await srv.close();
+  let t = 1_000_000;
+  await start({ now: () => t });
+  relay.reputations.set(1n, { jobs: 2, scoreSum: -15n });
+  let reads = 0;
+  const realRep = relay.reputation.bind(relay);
+  relay.reputation = async (id) => { reads++; return realRep(id); };
+  const get = async () => (await (await fetch(`http://127.0.0.1:${port}/agents`)).json()) as { agentId: string; jobs?: number; scoreSum?: number }[];
+  const first = await get();
+  assert.deepEqual(first.map((a) => [a.agentId, a.jobs, a.scoreSum]), [["1n", 2, -15], ["2n", 0, 0]]);
+  assert.equal(reads, 2);
+  relay.reputations.set(1n, { jobs: 3, scoreSum: 85n });
+  await get();
+  assert.equal(reads, 2, "cached");
+  t += 30_001;
+  assert.deepEqual((await get())[0]!.scoreSum, 85);
+  assert.equal(reads, 4);
+});
+
+test("GET /agents omits jobs/scoreSum when the registry read fails, and answers within ~1 s when it stalls", async () => {
+  relay.reputation = async () => { throw new Error("tachi down"); };
+  const res = await fetch(`http://127.0.0.1:${port}/agents`);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as Record<string, unknown>[];
+  assert.equal(body.length, 2);
+  assert.ok(body.every((a) => !("jobs" in a) && !("scoreSum" in a)));
+
+  relay.reputation = () => new Promise(() => {}); // never answers
+  const t0 = Date.now();
+  const slow = (await (await fetch(`http://127.0.0.1:${port}/agents`)).json()) as Record<string, unknown>[];
+  assert.ok(Date.now() - t0 < 2000, "never blocks the list for long");
+  assert.equal(slow.length, 2);
+  assert.ok(slow.every((a) => !("jobs" in a)));
+});
+
+// ---- review fixes ----
+
+test("a new draft for another agent does not change whose rating the finished job takes", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  assert.equal(store.room(ROOM).finished?.agentOwner, agentOwner);
+  // the client posts job B for agent #2 (owned by rando): r.agentOwner is now rando
+  assert.equal((await post(await draft({ agentOwner: rando.address }))).status, 202);
+  await w.next("lead.invited");
+  assert.equal(store.room(ROOM).agentOwner, rando.address);
+  w.send(await feedback(client, 60, { agentId: 2n }));
+  assert.match(String((await w.next("error")).message), /not the agent that did this job/);
+  w.send(await feedback(client, 60, { agentId: 1n }));
+  assert.equal((await w.next("agent.feedback")).agentId, "1");
+  w.ws.close();
+});
+
+test("a feedback the relay reports as failed but the registry already records is shown as rated (catches up with the chain)", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  relay.fail = "reverted";
+  relay.given.add(`1|${client.address.toLowerCase()}`); // e.g. rated from another tab, first copy landed
+  w.send(await feedback(client, 40));
+  const a = await w.next("agent.feedback");
+  assert.deepEqual([a.from, a.tx, a.alreadyRated], [client.address, "", true]);
+  assert.ok(!w.events.some((e) => e.type === "relay.failed"));
+  assert.equal(store.room(ROOM).feedback?.length, 1);
+  // not recorded on chain: a plain relay.failed naming the sender
+  w.send(await feedback(lead, 40));
+  const f = await w.next("relay.failed");
+  assert.deepEqual([f.action, f.from], ["feedback", lead.address]);
+  w.ws.close();
+});
+
+test("feedback error replies carry action: feedback so the form can show them", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await feedback(client, 10));
+  const e = await w.next("error");
+  assert.equal(e.action, "feedback");
+});
+
+test("GET /agents: a reputation read that started before a feedback is not cached over the new totals", async () => {
+  await srv.close();
+  await start();
+  let release1: (() => void) | undefined;
+  const realRep = relay.reputation.bind(relay);
+  let calls = 0;
+  relay.reputation = async (id) => {
+    calls++;
+    if (calls === 1) {
+      const stale = await realRep(id); // read before the feedback lands
+      await new Promise<void>((r) => { release1 = r; });
+      return stale;
+    }
+    return realRep(id);
+  };
+  const get = async () => (await (await fetch(`http://127.0.0.1:${port}/agents`)).json()) as { agentId: string; jobs?: number }[];
+  await get(); // read #1 still hanging after 1 s: no fields
+  const w = await connect(port);
+  await fund(w);
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  w.send(await feedback(client, 80));
+  await w.next("agent.feedback");
+  release1!(); // the old read finally answers with 0 ratings
+  await new Promise((r) => setTimeout(r, 20));
+  const after = await get();
+  assert.equal(after.find((a) => a.agentId === "1n")?.jobs, 1);
   w.ws.close();
 });

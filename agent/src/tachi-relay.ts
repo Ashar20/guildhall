@@ -17,6 +17,9 @@
  * evaluator is the new lead; credit: the steerer holds at least these points). So a
  * landed-but-timed-out tx, or a copy someone else submitted first, never wedges the room.
  * createJob is reconciled by the server through findJob.
+ *
+ * Agent feedback goes to the AgentRegistry (`registry`), which keeps its own per-signer nonces: a
+ * feedback is reconciled when the registry burned the signer's nonce AND records feedbackGiven(job, signer).
  */
 import { schnorr } from "@noble/curves/secp256k1.js";
 import {
@@ -45,13 +48,15 @@ import {
   TACHI_SALT,
   escrowDomain,
   recoverCreateJob,
+  recoverFeedback,
+  registryDomain,
   recoverCredit,
   recoverRelease,
   recoverSetEvaluator,
   type Credit,
   type Release,
 } from "@guildhall/steer";
-import { RelayError, type EscrowRelay, type SetEvaluatorCall } from "./relay.js";
+import { RelayError, type EscrowRelay, type FeedbackCall, type Reputation, type SetEvaluatorCall } from "./relay.js";
 import type { PendingJob } from "./store.js";
 
 /** The TachiClient calls the relay uses (tests pass a stub). */
@@ -77,6 +82,13 @@ export const escrowAbi = parseAbi([
   "function refundExpired(uint256 jobId)",
   "event JobCreated(uint256 indexed jobId, address indexed client, address indexed agentOwner, address evaluator, uint256 amount, bytes32 roomNode)",
 ]);
+export const registryAbi = parseAbi([
+  "function giveFeedbackBySig(uint256 agentId, uint256 jobId, int8 score, string uri, uint256 nonce, uint64 expiry, bytes sig)",
+  "function usedNonce(address signer, uint256 nonce) view returns (bool)",
+  "function feedbackGiven(uint256 jobId, address party) view returns (bool)",
+  "function agents(uint256 agentId) view returns (address owner, uint32 jobs, int64 scoreSum)",
+  "event FeedbackGiven(uint256 indexed agentId, uint256 indexed jobId, address indexed from, int8 score, string uri)",
+]);
 export const tokenAbi = parseAbi(["function mint(address to, uint256 amount)", "function nonces(address owner) view returns (uint256)", "function balanceOf(address owner) view returns (uint256)"]);
 
 /** min(ceil(gasUsed × 1.2), Tachi's per-tx cap). */
@@ -91,6 +103,8 @@ export type TachiRelayOptions = {
   key: string;
   /** GuildEscrowRelay on Tachi (also the EIP-712 verifyingContract). */
   relay: Address;
+  /** AgentRegistry on Tachi (verifyingContract of feedback). Absent: feedback and reputation throw RelayError("rpc"). */
+  registry?: Address;
   salt?: Hex;
   sigChainId?: number;
   /** Receipt polling. Defaults: every 2 s for 60 s. */
@@ -127,13 +141,18 @@ export function tachiRelay(opts: TachiRelayOptions) {
 
   // ---- reads ----
 
-  async function view<T>(to: Address, abi: typeof relayAbi | typeof escrowAbi | typeof tokenAbi, functionName: string, args: readonly unknown[] = []): Promise<T> {
+  async function view<T>(to: Address, abi: typeof relayAbi | typeof escrowAbi | typeof tokenAbi | typeof registryAbi, functionName: string, args: readonly unknown[] = []): Promise<T> {
     const data = encodeFunctionData({ abi, functionName, args } as never);
     const r = await rpc(`evmCall ${functionName}`, () => client.evmCall({ from: sender, to, data }));
     if (r.status !== 1) throw new RelayError("rpc", undefined, `${functionName} view failed: ${r.error ?? r.return_data}`);
     return decodeFunctionResult({ abi, functionName, data: r.return_data as Hex } as never) as T;
   }
   const usedNonce = (who: Address, nonce: bigint) => view<boolean>(relay, relayAbi, "usedNonce", [who, nonce]);
+  const registry = () => {
+    if (!opts.registry) throw new RelayError("rpc", undefined, "no AgentRegistry configured (AGENT_REGISTRY_ADDRESS)");
+    return opts.registry;
+  };
+  const feedbackDomain = () => registryDomain(registry(), opts.salt ?? TACHI_SALT, opts.sigChainId ?? SEPOLIA_CHAIN_ID);
   let escrowAddr: Address | undefined;
   const escrow = async () => (escrowAddr ??= await view<Address>(relay, relayAbi, "escrow"));
   let tokenAddr: Address | undefined;
@@ -225,6 +244,7 @@ export function tachiRelay(opts: TachiRelayOptions) {
     who: () => Promise<Address>,
     nonce: bigint,
     effect: () => Promise<boolean>,
+    burned: (who: Address, nonce: bigint) => Promise<boolean> = usedNonce,
   ) {
     try {
       return await run();
@@ -232,7 +252,7 @@ export function tachiRelay(opts: TachiRelayOptions) {
       if (!(e instanceof RelayError) || e.reason === "rpc") throw e;
       let landed: boolean;
       try {
-        landed = (await usedNonce(await who(), nonce)) && (await effect());
+        landed = (await burned(await who(), nonce)) && (await effect());
       } catch (le) {
         throw new RelayError(e.reason, e.tx, `${e.message}; ${what} reconciliation failed: ${le instanceof Error ? le.message : String(le)}`);
       }
@@ -317,6 +337,29 @@ export function tachiRelay(opts: TachiRelayOptions) {
     },
     async tokenBalance(owner: Address) {
       return view<bigint>(await token(), tokenAbi, "balanceOf", [owner]);
+    },
+    async feedback(c: FeedbackCall) {
+      const reg = registry();
+      const f = c.feedback;
+      const data = encodeFunctionData({ abi: registryAbi, functionName: "giveFeedbackBySig", args: [f.agentId, f.jobId, f.score, c.uri, f.nonce, f.expiry, c.sig] });
+      let signer: Address | undefined;
+      const who = async () => (signer ??= await recoverFeedback(feedbackDomain(), f, c.sig));
+      return reconciled(
+        "feedback",
+        () => send("giveFeedbackBySig", reg, data),
+        who,
+        f.nonce,
+        // one feedback per (job, party): with the nonce burned on the registry, this is the one
+        async () => view<boolean>(reg, registryAbi, "feedbackGiven", [f.jobId, await who()]),
+        (s, n) => view<boolean>(reg, registryAbi, "usedNonce", [s, n]),
+      );
+    },
+    feedbackGiven(jobId: bigint, party: Address) {
+      return view<boolean>(registry(), registryAbi, "feedbackGiven", [jobId, party]);
+    },
+    async reputation(agentId: bigint): Promise<Reputation> {
+      const [, jobs, scoreSum] = await view<readonly [Address, number, bigint]>(registry(), registryAbi, "agents", [agentId]);
+      return { jobs: Number(jobs), scoreSum: BigInt(scoreSum) };
     },
   };
   return impl satisfies EscrowRelay;

@@ -4,11 +4,16 @@ import { createWalletClient, http, namehash, recoverTypedDataAddress, type Addre
 import { privateKeyToAccount } from "viem/accounts";
 import {
   ESCROW_TYPES,
+  FEEDBACK_TYPES,
+  MAX_FEEDBACK_URI,
   PERMIT_TYPES,
   SEPOLIA_SALT,
   TACHI_SALT,
+  buildFeedback,
   escrowDomain,
+  hashFeedbackUri,
   recoverAcceptLead,
+  recoverFeedback,
   recoverCreateJob,
   recoverCredit,
   recoverRelease,
@@ -16,9 +21,11 @@ import {
   signAcceptLead,
   signCreateJob,
   signCredit,
+  signFeedback,
   signPermit,
   signRelease,
   signSetEvaluator,
+  registryDomain,
   tokenDomain,
   type CreateJobReq,
 } from "../src/escrow.js";
@@ -30,6 +37,7 @@ const lead3 = privateKeyToAccount(`0x${"03".repeat(32)}`); // replacement lead
 const TOKEN: Address = "0x00000000000000000000000000000000000000A5";
 const ESCROW: Address = "0x00000000000000000000000000000000000000E4";
 const RELAY: Address = "0x00000000000000000000000000000000000000E5"; // verifies the escrow signatures
+const REGISTRY: Address = "0x00000000000000000000000000000000000000E6"; // AgentRegistry: verifies feedback signatures
 const EXPIRY = 2_000_000_000n;
 const ROOM: Hex = namehash("demo.guildhall.eth");
 
@@ -52,6 +60,10 @@ const credit = { jobId: 1n, steerer: "0x0000000000000000000000000000000000005678
 const setEval = { jobId: 1n, evaluator: lead3.address, nonce: 3n, expiry: EXPIRY };
 const accept3 = { roomNode: ROOM, client: client.address, leadBps: 500, nonce: 8n, expiry: EXPIRY };
 const release = { jobId: 1n, approve: true, nonce: 4n, expiry: EXPIRY };
+// After the release, the client and the job's (replacement) lead each rate agent #1 on the registry.
+const rDomain = registryDomain(REGISTRY, TACHI_SALT);
+const clientFeedback = buildFeedback({ agentId: 1n, jobId: 1n, score: 90, uri: "guildhall:clean report", nonce: 5n, expiry: EXPIRY });
+const leadFeedback = buildFeedback({ agentId: 1n, jobId: 1n, score: -20, uri: "", nonce: 9n, expiry: EXPIRY });
 
 test("salts and domain", () => {
   // Same values as Solidity keccak256("tachi-signet") / keccak256("sepolia") (checked with `cast keccak`).
@@ -69,6 +81,29 @@ test("type strings match the Solidity typehashes", () => {
   assert.equal(str("SetEvaluator"), "SetEvaluator(uint256 jobId,address evaluator,uint256 nonce,uint64 expiry)");
   assert.equal(str("Credit"), "Credit(uint256 jobId,address steerer,uint32 points,uint256 nonce,uint64 expiry)");
   assert.equal(str("Release"), "Release(uint256 jobId,bool approve,uint256 nonce,uint64 expiry)");
+  const f = `Feedback(${FEEDBACK_TYPES.Feedback.map((x) => `${x.type} ${x.name}`).join(",")})`;
+  // contracts/src/AgentRegistry.sol FEEDBACK_TYPEHASH
+  assert.equal(f, "Feedback(uint256 agentId,uint256 jobId,int8 score,bytes32 uriHash,uint256 nonce,uint64 expiry)");
+});
+
+test("registry domain and feedback message", () => {
+  assert.deepEqual(rDomain, { name: "AgentRegistry", version: "1", chainId: 11155111, verifyingContract: REGISTRY, salt: TACHI_SALT });
+  assert.equal(clientFeedback.uriHash, hashFeedbackUri("guildhall:clean report"));
+  // keccak256("") (cast keccak "")
+  assert.equal(hashFeedbackUri(""), "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+  assert.deepEqual(leadFeedback, { agentId: 1n, jobId: 1n, score: -20, uriHash: hashFeedbackUri(""), nonce: 9n, expiry: EXPIRY });
+  for (const score of [101, -101, 1.5, Number.NaN]) {
+    assert.throws(() => buildFeedback({ agentId: 1n, jobId: 1n, score, uri: "", nonce: 1n, expiry: EXPIRY }), /score/);
+  }
+  assert.throws(() => buildFeedback({ agentId: 1n, jobId: 1n, score: 1, uri: "x".repeat(MAX_FEEDBACK_URI + 1), nonce: 1n, expiry: EXPIRY }), /uri/);
+});
+
+test("feedback signs and recovers the party; another domain recovers someone else", async () => {
+  const sig = await signFeedback(client, rDomain, clientFeedback);
+  assert.equal(await recoverFeedback(rDomain, clientFeedback, sig), client.address);
+  // a signature over the escrow relay's domain is not a registry signature
+  assert.notEqual(await recoverFeedback(registryDomain(RELAY, TACHI_SALT), clientFeedback, sig), client.address);
+  assert.notEqual(await recoverFeedback(rDomain, { ...clientFeedback, score: 100 }, sig), client.address);
 });
 
 test("each type signs and recovers the signer", async () => {
@@ -115,6 +150,8 @@ const FIXTURE = {
   setEvaluator: "0x8fbd408b8057da38c3df3ca54efebef8f4c3af49ab87adc67f5412bd3247fc3e26d7fb9140d01523cf246473a83ce6162e994bfc84b22e90d75edf7a601895ad1b",
   acceptLead3: "0xe609c80dfd4e0e92ac3eff824454860812ce63327d7bbe02f1c73eab72a1edf7176c79ccb5840c7e46ef0e8b2f690b0acea02a4e0f9d39fd6d7167ca5a8bd6811c",
   release: "0x6e3fedc2ae0735b82b40b48df937de64230a3caf9d5072318014aec87fee13234da7e1310c2d040ffe691699521d4792ccfc1812a316e6716a7ec8ee7200259d1b",
+  clientFeedback: "0xd7bdce4bb8426ab17cca731e126daf0c109d56574a2a9a36539436f9f11cfe123c349ccf863b86340b9cdf11a6cd1c16eaa127b4af072f5018e8d62406bf81cb1c",
+  leadFeedback: "0x8b288deaecbe0980daefd8490a4137e6d073ca9d58db1d7284499c147d7a198d01a809af5a775ad7fa62b8d8f6995ffec252b180624cb2fe4c1055df795e7a901c",
   permit: { v: 28, r: "0x8600900852e661c8d12e088975cebf3c3d35990dba3cc3d4114429cbacbfa1a3", s: "0x04277b1e56610755ff83beb701c5ed8cc0a5ff7da35469aeb56d9a97e0ea8470" },
 };
 
@@ -125,6 +162,8 @@ test("fixtures for the Solidity cross-check", async () => {
   const setEvaluator = await signSetEvaluator(client, domain, setEval);
   const acceptLead3 = await signAcceptLead(lead3, domain, accept3);
   const releaseSig = await signRelease(lead3, domain, release);
+  const clientFeedbackSig = await signFeedback(client, rDomain, clientFeedback);
+  const leadFeedbackSig = await signFeedback(lead3, rDomain, leadFeedback);
   const permit = await signPermit(client, tokenDomain(TOKEN, TACHI_SALT), {
     owner: client.address,
     spender: ESCROW,
@@ -132,12 +171,14 @@ test("fixtures for the Solidity cross-check", async () => {
     nonce: 0n,
     deadline: EXPIRY,
   });
-  console.log(JSON.stringify({ client: client.address, lead: lead.address, lead3: lead3.address, ROOM, TACHI_SALT, createJob, acceptLead, credit: creditSig, setEvaluator, acceptLead3, release: releaseSig, permit: { v: permit.v, r: permit.r, s: permit.s } }, null, 2));
+  console.log(JSON.stringify({ client: client.address, lead: lead.address, lead3: lead3.address, ROOM, TACHI_SALT, createJob, acceptLead, credit: creditSig, setEvaluator, acceptLead3, release: releaseSig, clientFeedback: clientFeedbackSig, leadFeedback: leadFeedbackSig, permit: { v: permit.v, r: permit.r, s: permit.s } }, null, 2));
   assert.equal(createJob, FIXTURE.createJob);
   assert.equal(acceptLead, FIXTURE.acceptLead);
   assert.equal(creditSig, FIXTURE.credit);
   assert.equal(setEvaluator, FIXTURE.setEvaluator);
   assert.equal(acceptLead3, FIXTURE.acceptLead3);
   assert.equal(releaseSig, FIXTURE.release);
+  assert.equal(clientFeedbackSig, FIXTURE.clientFeedback);
+  assert.equal(leadFeedbackSig, FIXTURE.leadFeedback);
   assert.deepEqual({ v: permit.v, r: permit.r, s: permit.s }, FIXTURE.permit);
 });

@@ -52,3 +52,12 @@ export function tachiRelayUrl(): string | null {
   const relay = process.env.NEXT_PUBLIC_ESCROW_RELAY;
   return relay ? `${explorers().tachi}/evm/address/${relay}` : null;
 }
+
+/**
+ * The AgentRegistry's page on the Tachi Signet explorer (agent feedback, giveFeedbackBySig, is sent there;
+ * the page lists its txs by hash, as for the relay). Null when NEXT_PUBLIC_AGENT_REGISTRY is unset.
+ */
+export function tachiRegistryUrl(): string | null {
+  const registry = process.env.NEXT_PUBLIC_AGENT_REGISTRY;
+  return registry ? `${explorers().tachi}/evm/address/${registry}` : null;
+}

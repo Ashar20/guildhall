@@ -375,6 +375,7 @@ contract GuildEscrowSigTest is Test {
     address constant FX_TOKEN = 0x00000000000000000000000000000000000000A5;
     address constant FX_ESCROW = 0x00000000000000000000000000000000000000E4;
     address constant FX_RELAY = 0x00000000000000000000000000000000000000E5;
+    address constant FX_REGISTRY = 0x00000000000000000000000000000000000000E6;
     uint64 constant FX_EXPIRY = 2_000_000_000;
     bytes32 constant FX_ROOM = 0xcccc6a1f69952b14d6e4b1070b7c9f9e2771bfcba18d4f16a4fa624745a406b7; // namehash demo.guildhall.eth
     // Printed by `npm test -w @guildhall/steer` (escrow.test.ts "fixtures for the Solidity cross-check").
@@ -390,6 +391,10 @@ contract GuildEscrowSigTest is Test {
         hex"e609c80dfd4e0e92ac3eff824454860812ce63327d7bbe02f1c73eab72a1edf7176c79ccb5840c7e46ef0e8b2f690b0acea02a4e0f9d39fd6d7167ca5a8bd6811c";
     bytes constant FX_RELEASE =
         hex"6e3fedc2ae0735b82b40b48df937de64230a3caf9d5072318014aec87fee13234da7e1310c2d040ffe691699521d4792ccfc1812a316e6716a7ec8ee7200259d1b";
+    bytes constant FX_CLIENT_FEEDBACK =
+        hex"d7bdce4bb8426ab17cca731e126daf0c109d56574a2a9a36539436f9f11cfe123c349ccf863b86340b9cdf11a6cd1c16eaa127b4af072f5018e8d62406bf81cb1c";
+    bytes constant FX_LEAD_FEEDBACK =
+        hex"8b288deaecbe0980daefd8490a4137e6d073ca9d58db1d7284499c147d7a198d01a809af5a775ad7fa62b8d8f6995ffec252b180624cb2fe4c1055df795e7a901c";
     uint8 constant FX_PERMIT_V = 28;
     bytes32 constant FX_PERMIT_R = 0x8600900852e661c8d12e088975cebf3c3d35990dba3cc3d4114429cbacbfa1a3;
     bytes32 constant FX_PERMIT_S = 0x04277b1e56610755ff83beb701c5ed8cc0a5ff7da35469aeb56d9a97e0ea8470;
@@ -443,6 +448,18 @@ contract GuildEscrowSigTest is Test {
         (,,,,, st,,) = GuildEscrow(FX_ESCROW).jobs(id);
         assertEq(uint8(st), uint8(GuildEscrow.Status.Approved), "Release signer");
         assertEq(TestUSD(FX_TOKEN).balanceOf(fxLead3), 1e6);
+
+        // the client and lead3 rate agent #1 (owned by the job's agentOwner) on the registry
+        deployCodeTo("AgentRegistry.sol:AgentRegistry", abi.encode(FX_ESCROW, SIG_CHAIN, SALT), FX_REGISTRY);
+        vm.prank(address(0x1234));
+        uint256 agentId = AgentRegistry(FX_REGISTRY).register(bytes32(0), "a.eth", "security-review", "");
+        assertEq(agentId, 1);
+        AgentRegistry(FX_REGISTRY).giveFeedbackBySig(1, id, 90, "guildhall:clean report", 5, FX_EXPIRY, FX_CLIENT_FEEDBACK);
+        AgentRegistry(FX_REGISTRY).giveFeedbackBySig(1, id, -20, "", 9, FX_EXPIRY, FX_LEAD_FEEDBACK);
+        (, uint32 n, int64 sum) = AgentRegistry(FX_REGISTRY).agents(1);
+        assertEq(n, 2, "Feedback signers");
+        assertEq(sum, 70);
+        assertTrue(AgentRegistry(FX_REGISTRY).feedbackGiven(id, fxLead3));
     }
 
     // ---------- Tachi: 1,000,000 gas per transaction, deploy included ----------
@@ -482,8 +499,8 @@ contract GuildEscrowSigTest is Test {
         assertLt(used + 21_000 + 16 * 36, 1_000_000);
 
         g = gasleft();
-        new AgentRegistry(e);
+        new AgentRegistry(e, SIG_CHAIN, SALT);
         used = g - gasleft();
-        _assertUnderCap("AgentRegistry", used, type(AgentRegistry).creationCode.length + 32);
+        _assertUnderCap("AgentRegistry", used, type(AgentRegistry).creationCode.length + 96);
     }
 }
