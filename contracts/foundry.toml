@@ -9,6 +9,8 @@ solc_version = "0.8.28"
 evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
+# DeviceKeeper.fork.t.sol reads the ENSv2 addresses from their one home, ENS_V2 in packages/ens.
+fs_permissions = [{ access = "read", path = "../packages/ens/src/v2.ts" }]
 
 # Tachi build: Tachi caps a transaction at 1,000,000 gas, deploy included (200 gas per byte of
 # code), so deploy bytecode comes from this size-optimised profile:

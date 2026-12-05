@@ -100,7 +100,7 @@ export async function verifySteer(
 /** In-memory nonce store, fine for the hackathon server (one process). */
 export function memoryNonceStore() {
   const seen = new Set<string>();
-  return (signer: Address, nonce: bigint) => {
+  return (signer: string, nonce: bigint) => {
     const k = `${signer.toLowerCase()}:${nonce}`;
     if (seen.has(k)) return true;
     seen.add(k);
@@ -110,3 +110,4 @@ export function memoryNonceStore() {
 
 export * from "./escrow.js";
 export * from "./room.js";
+export * from "./device.js";

@@ -195,3 +195,4 @@ export * from "./v2.js";
 export * from "./erc7930.js";
 export * from "./payment.js";
 export * from "./agent-profile.js";
+export * from "./devices.js";

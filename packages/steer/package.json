@@ -9,6 +9,8 @@
     "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
+    "@noble/curves": "^1.9.1",
+    "@noble/hashes": "^1.8.0",
     "viem": "^2.21.0"
   },
   "devDependencies": {

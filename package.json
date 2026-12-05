@@ -11,6 +11,7 @@
     "test": "npm test --workspaces --if-present",
     "spike:ens": "node --env-file=.env --import tsx scripts/spike/ens-v2.ts",
     "deploy:cert-registrar": "node --env-file=.env --import tsx scripts/deploy-cert-registrar.ts",
+    "deploy:device-keeper": "node --env-file=.env --import tsx scripts/deploy-device-keeper.ts",
     "deploy:room-registrar": "node --env-file=.env --import tsx scripts/deploy-room-registrar.ts",
     "seed": "node --env-file=.env --import tsx scripts/seed.ts",
     "setup:scorer": "node --env-file=.env --import tsx scripts/setup-scorer.ts",

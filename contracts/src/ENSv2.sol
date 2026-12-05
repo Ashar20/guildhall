@@ -15,6 +15,45 @@ interface IPermissionedResolver {
     function setAddress(bytes calldata name, uint256 coinType, bytes calldata addressBytes) external;
 }
 
+/// The ENSv2 PermissionedRegistry surface beyond IUserRegistry (UserRegistry implements both). Every
+/// `anyId` accepts a labelhash, token id or resource; `findTokenId` is the registry's own label -> token id.
+interface IPermissionedRegistry is IUserRegistry {
+    function setSubregistry(uint256 anyId, address registry) external;
+    function unregister(uint256 anyId) external;
+    function getSubregistry(string calldata label) external view returns (address);
+    function getResolver(string calldata label) external view returns (address);
+    function findTokenId(string calldata label) external view returns (uint256);
+    function grantRootRoles(uint256 roleBitmap, address account) external returns (bool);
+    function hasRootRoles(uint256 roleBitmap, address account) external view returns (bool);
+}
+
+/// Grant tuple of the ENSv2 initializers (IEACGrantInitializable): roles on the root resource.
+struct RootGrant {
+    address account;
+    uint256 roleBitmap;
+}
+
+/// UserRegistry's initializer (proxy init data for VerifiableFactory.deployProxy).
+interface IUserRegistryInit {
+    function initialize(RootGrant[] calldata grants) external;
+}
+
+/// PermissionedResolver's initializer: root grants, then a multicall run without role checks.
+interface IPermissionedResolverInit {
+    function initialize(RootGrant[] calldata grants, bytes[] calldata calls) external;
+}
+
+/// PermissionedResolver's ENSIP-24 data setter (role ROLE_SET_DATA).
+interface IDataSetter {
+    function setData(bytes calldata name, string calldata key, bytes calldata value) external;
+}
+
+/// ENS VerifiableFactory: CREATE2 proxy at keccak256(abi.encode(msg.sender, salt)), then initialize(impl, data).
+interface IVerifiableFactory {
+    function deployProxy(address implementation, uint256 salt, bytes calldata data) external returns (address);
+    function predictProxyAddress(address deployer, uint256 salt) external view returns (address);
+}
+
 /// Label rule shared by the platform's registrars (and the web's labelError).
 library SubnameLabels {
     /// a-z, 0-9 and '-', 3 to 32 characters, and not "--" at positions 3-4 (ENSIP-15 rejects those, so
