@@ -87,7 +87,9 @@ export function verifyControl(s: SignedControl, o: VerifyOpts): Promise<RoomMsgC
  * Every message a browser sends on WS /rooms/<name>. Escrow messages are signed with `escrowDomain`
  * (GuildEscrowRelay address, TACHI_SALT, Sepolia chain id); the server relays them.
  *   lead.accept  the invited lead's AcceptLead for the pending job (roomNode, client, leadBps from the draft)
- *   credit       the lead's Credit; the steerer must be an approved member (their certName gets the points)
+ *   credit       the lead's Credit for one proven steer (findingId = that finding.proven's id, from the steerer's
+ *                steer in this job, not already found by the agent, credited at most once); the steerer must be
+ *                an approved member (their certName gets the points)
  *   release      the lead's Release (approve or reject)
  *   lead.change  the client's SetEvaluator plus the new lead's AcceptLead
  *   lead.offer   a candidate lead's AcceptLead for the funded job (the room's leadBps), kept in state
@@ -100,7 +102,7 @@ export type ClientMsg =
   | { type: "member.added"; certName: string }
   | { type: "control"; control: SignedControl }
   | { type: "lead.accept"; leadSig: Hex; leadNonce: bigint; leadExpiry: bigint }
-  | { type: "credit"; credit: Credit; sig: Hex }
+  | { type: "credit"; credit: Credit; sig: Hex; findingId: string }
   | { type: "release"; release: Release; sig: Hex }
   | { type: "lead.change"; setEvaluator: SetEvaluator; sig: Hex; accept: AcceptLead; leadSig: Hex }
   | { type: "lead.offer"; accept: AcceptLead; leadSig: Hex };
@@ -114,7 +116,12 @@ export type ServerEvent =
   | E<"job.started", { jobId: string; target: string }>
   | E<"agent.thinking", { text: string }>
   | E<"agent.testing", { title: string; fn: string }>
-  | E<"finding.proven", { title: string; severity: string; lessonId?: number; via?: string }>
+  /**
+   * id: the room's finding id (credits name it). via: proven through that cert's steer (creditable);
+   * absent: the agent found it on its own. duplicateOf: a steer finding the agent had already proven in
+   * this job (that finding's id): shown as "already found by the agent", not creditable.
+   */
+  | E<"finding.proven", { id?: string; title: string; severity: string; fn?: string; lessonId?: number; via?: string; duplicateOf?: string }>
   | E<"finding.unproven", { title: string; severity: string; lessonId?: number }>
   | E<"agent.verdict", { proven: number; critical: number }>
   | E<"agent.error", { message: string }>
@@ -131,11 +138,13 @@ export type ServerEvent =
   | E<"lead.invited", { lead: Address; client: Address }>
   /** reconciled: our tx reverted but the job exists (someone submitted the signed call first). */
   | E<"job.funded", { jobId: string; tx: string; reconciled?: true }>
-  | E<"steer.credited", { certName: string; steerer: Address; points: number; tx: string }>
+  | E<"steer.credited", { certName: string; steerer: Address; points: number; findingId?: string; tx: string }>
   | E<"score.updated", { certName: string; score: number }>
   /** The on-chain credit stands; only the guild.score write failed. */
   | E<"score.failed", { certName: string; points: number; reason: string }>
   | E<"job.approved" | "job.rejected", { jobId: string; tx: string }>
+  /** GuildEscrow.refundExpired after the deadline (POST /jobs/<room>/refund): the fee went back to the client. */
+  | E<"job.refunded", { jobId: string; tx: string }>
   | E<"lead.changed", { lead: Address; tx: string }>
   /** Sent live only (the offer itself is in state.leadOffers for catch-up). */
   | E<"lead.offered", { lead: Address; accept: AcceptLead; leadSig: Hex }>

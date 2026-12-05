@@ -16,19 +16,22 @@ import { MESSAGE_TTL_S, creditMsg, draftExpired, expiryIn, leadAccept, memberMin
 const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message;
 const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 
-type Proven = { key: number; title: string; severity: string; via: string };
+type Proven = { id: string; title: string; severity: string; via: string; duplicateOf?: string };
 
-/** Proven findings from a steer that no steer.credited has paid yet (credits match findings in order, per steerer). */
-function uncredited(feed: ServerEvent[]): Proven[] {
+/**
+ * Findings proven through a steer in the current job (from job.started on) that no steer.credited has
+ * paid yet, matched by finding id. Steer findings the agent had already proven on its own come with
+ * duplicateOf: listed as "already found by the agent", without credit buttons (the server refuses them).
+ */
+function uncredited(feed: ServerEvent[], jobId: string): Proven[] {
+  const start = feed.findLastIndex((e) => e.type === "job.started" && e.jobId === jobId);
   const open: Proven[] = [];
-  feed.forEach((e, i) => {
-    if (e.type === "finding.proven" && e.via) open.push({ key: i, title: e.title, severity: e.severity, via: e.via });
-    if (e.type === "steer.credited") {
-      const j = open.findIndex((p) => p.via === e.certName);
-      if (j >= 0) open.splice(j, 1);
-    }
-  });
-  return open;
+  const paid = new Set<string>();
+  for (const e of feed.slice(Math.max(start, 0))) {
+    if (e.type === "finding.proven" && e.via && e.id) open.push({ id: e.id, title: e.title, severity: e.severity, via: e.via, duplicateOf: e.duplicateOf });
+    if (e.type === "steer.credited" && e.findingId) paid.add(e.findingId);
+  }
+  return open.filter((p) => !paid.has(p.id));
 }
 
 /**
@@ -84,11 +87,11 @@ export function Inbox(p: {
     send({ type: "member.added", certName: a.certName });
   });
 
-  const credit = (pr: Proven, points: number) => run(`credit:${pr.key}`, async () => {
+  const credit = (pr: Proven, points: number) => run(`credit:${pr.id}`, async () => {
     const steerer = live.applications.findLast((a) => a.status === "approved" && a.certName === pr.via)?.wallet;
     if (!steerer || !jobId) throw new Error(`${pr.via} is not an approved member of this room`);
     const m = creditMsg(jobId, steerer, points);
-    send({ type: "credit", credit: m, sig: await signer.signCredit(m) });
+    send({ type: "credit", credit: m, sig: await signer.signCredit(m), findingId: pr.id });
   });
 
   const release = (ok: boolean) => run(ok ? "approve-payout" : "reject", async () => {
@@ -102,7 +105,7 @@ export function Inbox(p: {
   });
 
   const pendingApps = live.applications.filter((a) => a.status === "pending" && !declined.includes(a.certName));
-  const proven = evaluator && jobId ? uncredited(feed) : [];
+  const proven = evaluator && jobId ? uncredited(feed, jobId) : [];
 
   return (
     <section>
@@ -135,7 +138,7 @@ export function Inbox(p: {
       {evaluator && jobId && (
         <>
           <h3>Proven steers</h3>
-          {proven.length === 0 ? <p>Nothing to credit.</p> : <ul>{proven.map((pr) => <CreditRow key={pr.key} proven={pr} busy={!!busy} onCredit={(n) => void credit(pr, n)} />)}</ul>}
+          {proven.length === 0 ? <p>Nothing to credit.</p> : <ul>{proven.map((pr) => <CreditRow key={pr.id} proven={pr} busy={!!busy} onCredit={(n) => void credit(pr, n)} />)}</ul>}
           <h3>Payout</h3>
           <ChainGuard>
             <button type="button" disabled={!!busy} onClick={() => void release(true)}>Approve payout</button>{" "}
@@ -179,12 +182,15 @@ function Applicant({ app, lessons }: { app: Application; lessons: LessonView[] }
 /** Credit 1 (low), 2 (medium) or 3 (high/critical), preselected from the finding's severity. */
 function CreditRow({ proven, busy, onCredit }: { proven: Proven; busy: boolean; onCredit: (points: number) => void }) {
   const [points, setPoints] = useState<number>(pointsFor(proven.severity));
+  if (proven.duplicateOf) {
+    return <li>{proven.title} ({proven.severity}) by {proven.via}: <em>already found by the agent</em>, not creditable</li>;
+  }
   return (
     <li>
       {proven.title} ({proven.severity}) by {proven.via}{" "}
       <span role="radiogroup" aria-label="Points">
         {[1, 2, 3].map((n) => (
-          <label key={n}><input type="radio" name={`points-${proven.key}`} checked={points === n} onChange={() => setPoints(n)} />{n}</label>
+          <label key={n}><input type="radio" name={`points-${proven.id}`} checked={points === n} onChange={() => setPoints(n)} />{n}</label>
         ))}
       </span>{" "}
       <ChainGuard><button type="button" disabled={busy} onClick={() => onCredit(points)}>Credit {points}</button></ChainGuard>

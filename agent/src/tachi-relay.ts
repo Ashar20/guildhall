@@ -74,6 +74,7 @@ export const escrowAbi = parseAbi([
   "function jobCount() view returns (uint256)",
   "function pointsOf(uint256 jobId, address steerer) view returns (uint32)",
   "function jobs(uint256 jobId) view returns (address client, address agentOwner, address evaluator, uint96 amount, uint64 deadline, uint8 status, uint32 totalPoints, uint16 leadBps)",
+  "function refundExpired(uint256 jobId)",
   "event JobCreated(uint256 indexed jobId, address indexed client, address indexed agentOwner, address evaluator, uint256 amount, bytes32 roomNode)",
 ]);
 export const tokenAbi = parseAbi(["function mint(address to, uint256 amount)", "function nonces(address owner) view returns (uint256)", "function balanceOf(address owner) view returns (uint256)"]);
@@ -212,6 +213,7 @@ export function tachiRelay(opts: TachiRelayOptions) {
   const jobRow = async (jobId: bigint) => view<JobRow>(await escrow(), escrowAbi, "jobs", [jobId]);
   const APPROVED = 2; // GuildEscrow.Status { None, Open, Approved, Rejected, Refunded }
   const REJECTED = 3;
+  const REFUNDED = 4;
 
   /**
    * Runs a signed call; on timeout or revert, succeeds only if the signer's nonce is burned on chain
@@ -291,6 +293,19 @@ export function tachiRelay(opts: TachiRelayOptions) {
       const data = encodeFunctionData({ abi: relayAbi, functionName: "releaseBySig", args: [r.jobId, r.approve, r.nonce, r.expiry, sig] });
       const effect = async () => (await jobRow(r.jobId))[5] === (r.approve ? APPROVED : REJECTED);
       return reconciled("release", () => send("releaseBySig", relay, data), () => recoverRelease(domain, r, sig), r.nonce, effect);
+    },
+    /** Not signed by anyone: the relay key calls the escrow directly (permissionless after the deadline). */
+    async refundExpired(jobId: bigint) {
+      const esc = await escrow();
+      const data = encodeFunctionData({ abi: escrowAbi, functionName: "refundExpired", args: [jobId] });
+      try {
+        const { tx } = await send("refundExpired", esc, data);
+        return { tx };
+      } catch (e) {
+        // A timed-out or raced refund still counts if the job shows Refunded.
+        if (e instanceof RelayError && e.reason !== "rpc" && (await jobRow(jobId).catch(() => null))?.[5] === REFUNDED) return { tx: e.tx ?? "" };
+        throw e;
+      }
     },
     async mint(to: Address, amount: bigint) {
       const { tx } = await send("mint", await token(), encodeFunctionData({ abi: tokenAbi, functionName: "mint", args: [to, amount] }));

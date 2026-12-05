@@ -8,6 +8,16 @@ export type Application = { certName: string; wallet: Address; at: number; statu
 export type PendingJob = {
   roomNode: Hex; room: string; req: CreateJobReq; clientSig: Hex; permit: PermitSig; leadAddress: Address; createdAt: number;
 };
+/**
+ * A proven finding in a room (persisted, so credits survive a restart). `via`/`steerer`: proven
+ * through that member's steer (creditable); absent: the agent proved it on its own. `duplicateOf`:
+ * a steer finding the agent had already proven in this job (see findings.ts), not creditable.
+ * `credited`: the lead's credit for it was relayed; a finding is credited at most once.
+ */
+export type ProvenFinding = {
+  id: string; jobId: string; title: string; severity: string; fn: string; key: string; at: number;
+  via?: string; steerer?: Address; duplicateOf?: string; credited?: { points: number; tx: string };
+};
 /** A candidate lead's signed AcceptLead, waiting for the client's SetEvaluator (lead.change). */
 export type LeadOffer = { lead: Address; accept: AcceptLead; leadSig: Hex; at: number };
 export type RoomState = {
@@ -21,6 +31,10 @@ export type RoomState = {
   agentOwner?: Address;
   /** Signed offers from candidate leads (latest per lead); cleared when the lead changes. */
   leadOffers?: LeadOffer[];
+  /** The posted job's escrow deadline (unix s): after it anyone may trigger refundExpired. */
+  deadline?: bigint;
+  /** Proven findings of every job run in this room. */
+  findings?: ProvenFinding[];
   history: RoomEvent[]; applications: Application[]; pending?: PendingJob; presence: Address[];
 };
 

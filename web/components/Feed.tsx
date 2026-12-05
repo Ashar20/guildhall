@@ -9,7 +9,7 @@ function line(e: ServerEvent): ReactNode | null {
     case "job.started": return <>Job {e.jobId} started on {e.target}</>;
     case "agent.thinking": return e.text;
     case "agent.testing": return <>Testing {e.title} ({e.fn})</>;
-    case "finding.proven": return <>Proven: {e.title} ({e.severity}){e.via && <> via {e.via}</>}</>;
+    case "finding.proven": return <>Proven: {e.title} ({e.severity}){e.via && <> via {e.via}</>}{e.duplicateOf && <> (already found by the agent)</>}</>;
     case "finding.unproven": return <>Not proven: {e.title} ({e.severity})</>;
     case "agent.verdict": return <>Verdict: {e.proven} proven, {e.critical} critical</>;
     case "agent.error": return <>Agent error: {e.message}</>;
@@ -31,6 +31,7 @@ function line(e: ServerEvent): ReactNode | null {
     case "score.failed": return <>Score update for {e.certName} failed ({e.reason}); the credit stands</>;
     case "job.approved": return <>Payout approved</>;
     case "job.rejected": return <>Payout rejected</>;
+    case "job.refunded": return <>Deadline passed: the fee was refunded to the client</>;
     case "lead.changed": return <>Lead changed to <Identity address={e.lead} /></>;
     case "relay.failed": return <>Relay failed ({e.action}: {e.reason}); you can retry</>;
     case "error": return <>Error: {e.message}</>;

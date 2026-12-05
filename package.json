@@ -13,6 +13,7 @@
     "deploy:cert-registrar": "node --env-file=.env --import tsx scripts/deploy-cert-registrar.ts",
     "deploy:room-registrar": "node --env-file=.env --import tsx scripts/deploy-room-registrar.ts",
     "seed": "node --env-file=.env --import tsx scripts/seed.ts",
+    "setup:scorer": "node --env-file=.env --import tsx scripts/setup-scorer.ts",
     "e2e": "node --env-file=.env --import tsx scripts/e2e.ts"
   },
   "devDependencies": {

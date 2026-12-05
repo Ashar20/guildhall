@@ -3,7 +3,12 @@
  *
  *   GET  /targets                 audit targets (contracts/src/demo/*.sol)
  *   GET  /rooms/<ens-name>/state  RoomState for catch-up: history, applications, pending, paused, presence
- *   POST /jobs { room, jobId, target }   start an audit (target must be in GET /targets)
+ *   POST /jobs { room, jobId, target }   admin only (Authorization: Bearer ADMIN_TOKEN; disabled without one):
+ *                                 start an un-escrowed audit (target must be in GET /targets). Refused for a
+ *                                 room with a client or a pending draft (escrowed rooms start jobs only by
+ *                                 funding) and while an audit runs in the room.
+ *   POST /jobs/<room>/refund      after the job's deadline, relays GuildEscrow.refundExpired(jobId) (anyone may
+ *                                 call it on chain; the funds go only to the job's client). No signature.
  *   POST /jobs/draft { room, req, clientSig, permit, client? }   a client's signed CreateJob + permit;
  *                                 stored as `pending` until the named lead accepts (event lead.invited).
  *                                 The signer must own the room name in ENS (ENSv2 registry holder).
@@ -30,10 +35,20 @@
  * A steer must pass: EIP-712 signature, text hash, expiry, nonce, room, live ENS role (certification
  * resolves to the signer and meets the room's skill/score), AND membership (alice.<room> resolves to the
  * signer). Role and membership reads are cached ≤ 30 s; `member.added` drops the cache for that member
- * so an approval counts on the very next steer.
+ * so an approval counts on the very next steer. The client, the lead and the agent owner can't steer or
+ * apply. Each member may steer once per `steerIntervalMs` (each steer is an LLM call and a forge run).
+ * Rejections before the steer is accepted go to the sender only, never into history.
+ *
+ * Credits: a credit names a `finding.proven` (its id) that came from that steerer's steer in the
+ * current job, was not already proven by the agent on its own (findings.ts), and was not credited
+ * before. Credited finding ids are persisted with the room.
+ *
+ * Rooms: only POST /jobs/draft and POST /jobs create a persisted room. A socket to any other room name
+ * gets an in-memory room (presence only) that is dropped when its last socket closes.
  *
  * Bigints travel as "123n" strings, both ways.
  */
+import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, WebSocket } from "ws";
@@ -64,7 +79,8 @@ import {
 import { audit, checkSteer, type Emit, type Finding, type SteerVerdict, type WaitIfPaused } from "./audit.js";
 import { addLesson, loadPlaybook, type Lesson } from "./playbook.js";
 import { isTarget, listTargets } from "./targets.js";
-import type { LeadOffer, PendingJob, RoomEvent, RoomState, Store } from "./store.js";
+import type { LeadOffer, PendingJob, ProvenFinding, RoomEvent, RoomState, Store } from "./store.js";
+import { findingKey } from "./findings.js";
 import { FAUCET_CAP, RelayError, type EscrowRelay } from "./relay.js";
 import type { AgentDirectory } from "./agents.js";
 import { isPoints, type ScoreWriter } from "./scores.js";
@@ -96,12 +112,20 @@ export type RoomServerDeps = {
   faucet?: { cooldownMs?: number; perHour?: number };
   /** The agent's lessons. Default: playbook.json (agent/src/playbook.ts). */
   playbook?: () => Promise<Lesson[]>;
+  /** Bearer token for POST /jobs. Absent or empty: the route is disabled (404). */
+  adminToken?: string;
+  /** Minimum time between two steers of one member in one room. Default 30 s. */
+  steerIntervalMs?: number;
 };
 
 const FAUCET_COOLDOWN_MS = 24 * 3600_000;
 const FAUCET_PER_HOUR = 30;
+const STEER_INTERVAL_MS = 30_000;
+/** A draft's escrow deadline must be in the future and at most this far ahead. */
+export const MAX_DEADLINE_SECONDS = 7n * 86_400n;
 
-export type RoomStatus = "awaiting-lead" | "expired" | "in-progress" | "approved" | "rejected" | "open";
+export type RoomStatus = "awaiting-lead" | "expired" | "in-progress" | "approved" | "rejected" | "refunded" | "open";
+const CLOSED = { "job.approved": "approved", "job.rejected": "rejected", "job.refunded": "refunded" } as const;
 
 /** A draft whose request or permit has expired can never be funded. */
 const draftLive = (p: PendingJob, nowMs: number) => {
@@ -112,8 +136,8 @@ const draftLive = (p: PendingJob, nowMs: number) => {
 function roomStatus(r: RoomState, nowMs: number): RoomStatus {
   if (r.pending) return draftLive(r.pending, nowMs) ? "awaiting-lead" : "expired";
   if (r.jobId) return "in-progress";
-  const last = [...r.history].reverse().find((e) => e.type === "job.approved" || e.type === "job.rejected");
-  return last ? (last.type === "job.approved" ? "approved" : "rejected") : "open";
+  const last = [...r.history].reverse().find((e) => e.type in CLOSED);
+  return last ? CLOSED[last.type as keyof typeof CLOSED] : "open";
 }
 
 /** A room's card on the home list. Only rooms a client has posted (via /jobs/draft) are listed. */
@@ -197,8 +221,17 @@ export function createRoomServer(deps: RoomServerDeps) {
   const seenControl = memoryNonceStore();
 
   // Caches. Role and membership share one key per (room, certName, wallet) so member.added can drop both.
+  // certName is normalized by the callers, so "Alice.certified…" and "alice.certified…" share one entry.
   const rules = cached<RoomRules>(CACHE_MS, (room) => readRoom(ens, room));
   const memberKey = (room: string, certName: string, wallet: string) => [room, certName, wallet.toLowerCase()].join("\n");
+  const normalized = (name: unknown): string | null => {
+    if (typeof name !== "string" || !name) return null;
+    try {
+      return normalize(name);
+    } catch {
+      return null;
+    }
+  };
   const roles = cached(CACHE_MS, async (key) => {
     const [room, certName, wallet] = key.split("\n") as [string, string, Address];
     return roleIn(ens, await rules(room), wallet, certName);
@@ -213,6 +246,34 @@ export function createRoomServer(deps: RoomServerDeps) {
   const addressOf = new WeakMap<WebSocket, Address>();
   const resumeWaiters = new Map<string, (() => void)[]>();
   const steerCount = new Map<string, number>();
+  /** room|wallet -> last accepted steer (ms), for the per-member rate limit. */
+  const lastSteer = new Map<string, number>();
+  const steerInterval = deps.steerIntervalMs ?? STEER_INTERVAL_MS;
+  /** Rooms whose audit() is running (POST /jobs refuses them). */
+  const auditing = new Set<string>();
+  /** Finding ids whose credit is being relayed. */
+  const crediting = new Set<string>();
+
+  /**
+   * Rooms nobody has posted: sockets may watch them (presence), but nothing is persisted. Only the
+   * draft and POST /jobs paths create a stored room (`posted`).
+   */
+  const ephemeral = new Map<string, RoomState>();
+  const view = (room: string): RoomState => {
+    if (store.has(room)) return store.room(room);
+    let r = ephemeral.get(room);
+    if (!r) ephemeral.set(room, (r = { name: room, paused: false, history: [], applications: [], presence: [] }));
+    return r;
+  };
+  const posted = (room: string): RoomState => {
+    const r = store.room(room);
+    const e = ephemeral.get(room);
+    if (e) {
+      r.presence = e.presence;
+      ephemeral.delete(room);
+    }
+    return r;
+  };
 
   // Coalesce bursts of events into one save; store.save() is serialised and snapshots on run.
   let saveQueued = false;
@@ -255,7 +316,7 @@ export function createRoomServer(deps: RoomServerDeps) {
   };
 
   const presence = (room: string) =>
-    broadcast(room, { type: "presence", viewers: socketsOf(room).size, addresses: [...store.room(room).presence] });
+    broadcast(room, { type: "presence", viewers: socketsOf(room).size, addresses: [...view(room).presence] });
 
   const nextSteer = (room: string) => {
     const n = (steerCount.get(room) ?? store.room(room).history.filter((e) => e.type === "steer.received").length) + 1;
@@ -263,48 +324,83 @@ export function createRoomServer(deps: RoomServerDeps) {
     return n;
   };
 
+  /** Wallets that may never steer or apply in this room: the client, the lead (or invited lead) and the agent owner. */
+  function conflictOf(r: RoomState, wallet: string): string | null {
+    if (same(wallet, r.client)) return "the client can't steer";
+    if (same(wallet, r.evaluator) || same(wallet, r.pending?.leadAddress)) return "the lead can't steer";
+    if (same(wallet, r.agentOwner)) return "the agent owner can't steer";
+    return null;
+  }
+
   async function onSteer(room: string, ws: WebSocket, signed: SignedSteer) {
-    // Until the signer is authenticated, rejections go to the sender only: anyone could otherwise
-    // flood the room's history with junk and evict real catch-up events.
+    // Until the steer is accepted, rejections go to the sender only: anyone could otherwise flood the
+    // room's history with junk and evict real catch-up events.
+    const blocked = (reason: string) => reply(ws, { type: "steer.blocked", reason });
     let check: Awaited<ReturnType<typeof verifySteer>>;
     try {
       check = await verifySteer(signed, { chainId, room, seenNonce: seenSteer, now: now() / 1000 });
     } catch {
-      return reply(ws, { type: "steer.blocked", reason: "malformed steer" });
+      return blocked("malformed steer");
     }
-    if (!check.ok) return reply(ws, { type: "steer.blocked", reason: check.reason });
-    if (typeof signed.certName !== "string") return reply(ws, { type: "steer.blocked", reason: "malformed steer" });
+    if (!check.ok) return blocked(check.reason);
+    const certName = normalized(signed.certName);
+    if (!certName) return blocked("malformed steer");
 
-    const key = memberKey(room, signed.certName, check.signer);
-    const { role, missing } = await roles(key);
-    if (role !== "steerer" && role !== "evaluator") {
-      return broadcast(room, { type: "steer.blocked", by: check.signer, reason: missing ?? "not allowed to steer" });
-    }
-    if (!(await members(key))) {
-      return broadcast(room, { type: "steer.blocked", by: check.signer, reason: "not a member of this room" });
-    }
     const r = store.room(room);
-    if (!r.jobId || !r.target) return broadcast(room, { type: "steer.blocked", reason: "no active job" });
-    if (String(signed.message.jobId) !== r.jobId) return broadcast(room, { type: "steer.blocked", reason: "wrong job" });
+    const conflict = conflictOf(r, check.signer);
+    if (conflict) return blocked(conflict);
+    const key = memberKey(room, certName, check.signer);
+    const { role, missing } = await roles(key);
+    if (role !== "steerer" && role !== "evaluator") return blocked(missing ?? "not allowed to steer");
+    if (!(await members(key))) return blocked("not a member of this room");
+    if (!r.jobId || !r.target) return blocked("no active job");
+    if (String(signed.message.jobId) !== r.jobId) return blocked("wrong job");
+    const rateKey = `${room}|${check.signer.toLowerCase()}`;
+    const t = now();
+    const last = lastSteer.get(rateKey);
+    if (last !== undefined && t - last < steerInterval) {
+      return blocked(`one steer per ${Math.round(steerInterval / 1000)} s; wait ${Math.ceil((last + steerInterval - t) / 1000)} s`);
+    }
+    lastSteer.set(rateKey, t);
     const { jobId, target } = r;
 
-    broadcast(room, { type: "steer.received", by: signed.certName, text: signed.text });
+    const received = broadcast(room, { type: "steer.received", by: certName, text: signed.text });
     const n = nextSteer(room);
     const v = await agent.checkSteer(jobId, target, signed.text, n, emitTo(room), waitIfPaused(room));
-    broadcast(room, { type: `steer.${v.verdict}`, by: signed.certName, claim: v.claim, explanation: v.explanation });
+    broadcast(room, { type: `steer.${v.verdict}`, by: certName, claim: v.claim, explanation: v.explanation });
 
     if (v.verdict === "confirmed" && v.finding) {
-      broadcast(room, { type: "finding.proven", title: v.finding.title, severity: v.finding.severity, via: signed.certName });
-      const lesson = await agent.addLesson({ rule: v.finding.hypothesis, learnedFrom: signed.certName, jobId, pocFile: `J${jobId}_s${n}` });
-      broadcast(room, { type: "playbook.lesson", id: lesson.id, rule: lesson.rule, from: signed.certName });
-      // Task 8: the lead credits the steer (signed Credit -> relay -> scores).
+      const fkey = findingKey(v.finding.title, v.finding.fn ?? "");
+      // Already proven by the agent on its own in this job, before this steer arrived: not creditable.
+      const dup = (r.findings ?? []).find((f) => f.jobId === jobId && !f.via && f.key === fkey && f.at <= received.at);
+      const f = addFinding(r, {
+        jobId, title: v.finding.title, severity: v.finding.severity, fn: v.finding.fn ?? "", key: fkey,
+        via: certName, steerer: getAddress(check.signer), ...(dup ? { duplicateOf: dup.id } : {}),
+      });
+      broadcast(room, { type: "finding.proven", id: f.id, title: f.title, severity: f.severity, fn: f.fn, via: certName, ...(dup ? { duplicateOf: dup.id } : {}) });
+      if (dup) return; // the agent already knew it: no lesson either
+      const lesson = await agent.addLesson({ rule: v.finding.hypothesis, learnedFrom: certName, jobId, pocFile: `J${jobId}_s${n}` });
+      broadcast(room, { type: "playbook.lesson", id: lesson.id, rule: lesson.rule, from: certName });
     }
+  }
+
+  /** Records a proven finding with a room-unique id ("J<job>-<n>"). */
+  function addFinding(r: RoomState, f: Omit<ProvenFinding, "id" | "at">): ProvenFinding {
+    const list = (r.findings ??= []);
+    const found: ProvenFinding = { ...f, id: `J${f.jobId}-${list.length + 1}`, at: now() };
+    list.push(found);
+    persist();
+    return found;
   }
 
   async function onApply(room: string, ws: WebSocket, a: SignedApply) {
     const check = await verifyApply(a, { chainId, room, seenNonce: seenApply, now: now() / 1000 });
     if (!check.ok) return reply(ws, { type: "error", message: `apply rejected: ${check.reason}` });
-    const { certName } = a.message;
+    const certName = normalized(a.message.certName);
+    if (!certName) return reply(ws, { type: "error", message: "apply rejected: bad certName" });
+    const r = store.room(room);
+    const conflict = conflictOf(r, check.signer);
+    if (conflict) return reply(ws, { type: "error", message: `apply rejected: ${conflict}` });
     const cert = await readCertification(ens, certName, check.signer);
     if (!cert || !cert.active) {
       return reply(ws, { type: "error", message: `apply rejected: ${certName} is not an active certification for ${check.signer}` });
@@ -313,7 +409,6 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (rr.steer && !meets(cert, rr.steer)) {
       return reply(ws, { type: "error", message: `apply rejected: needs a ${rr.steer.skill} certification (score ≥ ${rr.steer.minScore})` });
     }
-    const r = store.room(room);
     if (r.applications.some((x) => x.certName === certName && same(x.wallet, check.signer) && x.status === "approved")) {
       return reply(ws, { type: "error", message: "already a member" });
     }
@@ -325,28 +420,24 @@ export function createRoomServer(deps: RoomServerDeps) {
   async function onMemberAdded(room: string, ws: WebSocket, certName: unknown) {
     if (typeof certName !== "string" || !certName) return reply(ws, { type: "error", message: "member.added needs certName" });
     // Same rule as readCertification: only names under the cert parent count.
-    let normalized: string;
-    try {
-      normalized = normalize(certName);
-    } catch {
-      return reply(ws, { type: "error", message: "member.added: bad certName" });
-    }
-    if (!normalized.endsWith(`.${CERT_PARENT}`)) {
+    const name = normalized(certName);
+    if (!name) return reply(ws, { type: "error", message: "member.added: bad certName" });
+    if (!name.endsWith(`.${CERT_PARENT}`)) {
       return reply(ws, { type: "error", message: `member.added: ${certName} is not under ${CERT_PARENT}` });
     }
     const r = store.room(room);
-    const app = [...r.applications].reverse().find((x) => x.certName === certName);
-    const wallet = app?.wallet ?? (await ens.getEnsAddress({ name: normalize(certName) }).catch(() => null));
+    const app = [...r.applications].reverse().find((x) => x.certName === name);
+    const wallet = app?.wallet ?? (await ens.getEnsAddress({ name }).catch(() => null));
     if (!wallet) return reply(ws, { type: "error", message: `no applicant or wallet for ${certName}` });
 
-    const key = memberKey(room, certName, wallet);
+    const key = memberKey(room, name, wallet);
     members.invalidate(key);
     roles.invalidate(key);
-    const member = memberName(room, certName);
+    const member = memberName(room, name);
     if (!(await members(key))) return reply(ws, { type: "error", message: `${member} does not resolve to ${wallet} yet` });
 
     if (app && app.status !== "approved") app.status = "approved";
-    broadcast(room, { type: "member.approved", certName, wallet, member });
+    broadcast(room, { type: "member.approved", certName: name, wallet, member });
   }
 
   async function onControl(room: string, ws: WebSocket, c: SignedControl) {
@@ -371,7 +462,7 @@ export function createRoomServer(deps: RoomServerDeps) {
     const addr = getAddress(address);
     const prev = addressOf.get(ws);
     addressOf.set(ws, addr);
-    const r = store.room(room);
+    const r = view(room);
     if (prev && prev !== addr) dropPresence(room, r, prev);
     if (!r.presence.includes(addr)) r.presence.push(addr);
     presence(room);
@@ -433,11 +524,37 @@ export function createRoomServer(deps: RoomServerDeps) {
   const expired = (expiry: bigint) => expiry <= BigInt(Math.floor(now() / 1000));
 
   function startJob(room: string, jobId: string, target: string) {
-    const r = store.room(room);
+    const r = posted(room);
     Object.assign(r, { jobId, target });
     steerCount.set(room, 0);
     broadcast(room, { type: "job.started", jobId, target });
-    agent.audit(jobId, target, emitTo(room), waitIfPaused(room)).catch((e) => broadcast(room, { type: "agent.error", message: String(e) }));
+    // The agent's own proven findings get an id and are recorded, so a steer can't be credited for them.
+    const emit: Emit = (e) => {
+      if (e.type !== "finding.proven") return void broadcast(room, e);
+      const title = String(e.title ?? "");
+      const fn = String(e.fn ?? "");
+      const f = addFinding(r, { jobId, title, severity: String(e.severity ?? ""), fn, key: findingKey(title, fn) });
+      broadcast(room, { ...e, id: f.id });
+    };
+    auditing.add(room);
+    agent
+      .audit(jobId, target, emit, waitIfPaused(room))
+      .catch((e) => broadcast(room, { type: "agent.error", message: String(e) }))
+      .finally(() => auditing.delete(room));
+  }
+
+  /**
+   * The rule for a lead (invited or replacement): an active certification recorded via POST /certs
+   * that meets the room's guild.evaluate rule (guild.steer if unset, as the post form does), read live.
+   */
+  async function leadProblem(room: string, lead: Address): Promise<string | null> {
+    const rr = await rules(room);
+    const rule = rr.evaluate ?? rr.steer;
+    const certName = store.certOf(lead)?.certName;
+    const cert = certName ? await readCertification(ens, certName, lead).catch(() => null) : null;
+    if (rule && meets(cert, rule)) return null;
+    const need = rule ? `${rule.skill}${rule.minScore ? ` (score ≥ ${rule.minScore})` : ""}` : "a";
+    return `needs an active ${need} certification`;
   }
 
   async function onLeadAccept(room: string, ws: WebSocket, m: Obj) {
@@ -457,6 +574,9 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (!same(signer ?? undefined, p.leadAddress)) {
       return reply(ws, { type: "error", message: "lead.accept rejected: only the invited lead can accept" });
     }
+    // Re-checked live: the lead's certification may have been revoked since the draft.
+    const problem = await leadProblem(room, p.leadAddress);
+    if (problem) return reply(ws, { type: "error", message: `lead.accept rejected: the lead ${problem}` });
 
     const out = await relayed(room, ws, "createJob", "createJob", () => deps.relay!.createJob(p, leadSig, leadNonce, leadExpiry), async (e) => {
       // Someone may have submitted the same signed call first: our tx then reverts, but the job exists.
@@ -471,23 +591,42 @@ export function createRoomServer(deps: RoomServerDeps) {
     startJob(room, String(out.jobId), target);
   }
 
-  async function onCredit(room: string, ws: WebSocket, c: unknown, sig: unknown) {
+  async function onCredit(room: string, ws: WebSocket, c: unknown, sig: unknown, findingId: unknown) {
     if (unavailable(ws, "credit")) return;
     const credit = asCredit(c);
-    if (!credit || !isSig(sig)) return reply(ws, { type: "error", message: "credit needs { credit: { jobId, steerer, points, nonce, expiry }, sig }" });
+    if (!credit || !isSig(sig) || typeof findingId !== "string") {
+      return reply(ws, { type: "error", message: "credit needs { credit: { jobId, steerer, points, nonce, expiry }, sig, findingId }" });
+    }
     if (!isPoints(credit.points)) return reply(ws, { type: "error", message: "credit: points must be 1, 2 or 3" });
     const r = store.room(room);
     if (!r.jobId || String(credit.jobId) !== r.jobId) return reply(ws, { type: "error", message: "credit: wrong job" });
     if (expired(credit.expiry)) return reply(ws, { type: "error", message: "credit: expired" });
     const signer = await recovered(() => recoverCredit(domain(), credit, sig));
     if (!signer || !same(signer, r.evaluator)) return reply(ws, { type: "error", message: "credit rejected: only the lead can credit" });
-    const app = [...r.applications].reverse().find((a) => a.status === "approved" && same(a.wallet, credit.steerer));
-    if (!app) return reply(ws, { type: "error", message: "credit: the steerer is not an approved member of this room" });
 
-    const out = await relayed(room, ws, "credit", `credit|${credit.nonce}`, () => deps.relay!.credit(credit, sig));
+    // The credit must pay for one specific proven steer of this job, once.
+    const f = (r.findings ?? []).find((x) => x.id === findingId && x.jobId === r.jobId);
+    if (!f) return reply(ws, { type: "error", message: "credit: no such proven finding in this job" });
+    if (!f.via || !f.steerer) return reply(ws, { type: "error", message: "credit: the agent found this on its own; only a proven steer earns credit" });
+    if (f.duplicateOf) return reply(ws, { type: "error", message: `credit: already found by the agent (${f.duplicateOf}); not creditable` });
+    if (f.credited) return reply(ws, { type: "error", message: "credit: this finding was already credited" });
+    if (!same(credit.steerer, f.steerer)) return reply(ws, { type: "error", message: `credit: this finding was proven by ${f.via}, not ${credit.steerer}` });
+    const app = [...r.applications].reverse().find((a) => a.status === "approved" && a.certName === f.via && same(a.wallet, credit.steerer));
+    if (!app) return reply(ws, { type: "error", message: "credit: the steerer is not an approved member of this room" });
+    if (crediting.has(f.id)) return reply(ws, { type: "error", message: "credit: this finding's credit is already being relayed" });
+
+    crediting.add(f.id);
+    let out: { tx: string } | undefined;
+    try {
+      out = await relayed(room, ws, "credit", `credit|${f.id}`, () => deps.relay!.credit(credit, sig));
+    } finally {
+      crediting.delete(f.id);
+    }
     if (!out) return;
+    f.credited = { points: credit.points, tx: out.tx };
+    persist();
     const { certName } = app;
-    broadcast(room, { type: "steer.credited", certName, steerer: credit.steerer, points: credit.points, tx: out.tx });
+    broadcast(room, { type: "steer.credited", certName, steerer: credit.steerer, points: credit.points, findingId: f.id, tx: out.tx });
     // The on-chain credit stands whatever happens to the score write.
     if (!deps.scores) return broadcast(room, { type: "score.failed", certName, points: credit.points, reason: "unavailable" });
     try {
@@ -582,13 +721,8 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (same(lead, r.evaluator)) return reply(ws, { type: "error", message: "lead.offer: already the lead" });
     if (same(lead, r.agentOwner)) return reply(ws, { type: "error", message: "lead.offer: the agent owner can't be the lead" });
 
-    const rule = (await rules(room)).evaluate ?? (await rules(room)).steer;
-    const certName = store.certOf(lead)?.certName;
-    const cert = certName ? await readCertification(ens, certName, lead).catch(() => null) : null;
-    if (!rule || !meets(cert, rule)) {
-      const need = rule ? `${rule.skill}${rule.minScore ? ` (score ≥ ${rule.minScore})` : ""}` : "a";
-      return reply(ws, { type: "error", message: `lead.offer: needs an active ${need} certification` });
-    }
+    const problem = await leadProblem(room, lead);
+    if (problem) return reply(ws, { type: "error", message: `lead.offer: ${problem}` });
 
     const others = (r.leadOffers ?? []).filter((o) => !same(o.lead, lead) && o.accept.expiry > nowS);
     if (others.length >= MAX_OFFERS) return reply(ws, { type: "error", message: "lead.offer: the room's offer list is full; try again later" });
@@ -601,7 +735,7 @@ export function createRoomServer(deps: RoomServerDeps) {
 
   // ---- HTTP ----
 
-  const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "content-type" };
+  const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "content-type, authorization" };
   const json = (res: ServerResponse, status: number, body: unknown) =>
     res.writeHead(status, { "content-type": "application/json", ...cors }).end(toWire(body));
 
@@ -614,7 +748,16 @@ export function createRoomServer(deps: RoomServerDeps) {
     return body;
   }
 
+  /** Constant-time check of "Authorization: Bearer <ADMIN_TOKEN>". */
+  function isAdmin(req: IncomingMessage): boolean {
+    const want = Buffer.from(`Bearer ${deps.adminToken}`);
+    const got = Buffer.from(String(req.headers.authorization ?? ""));
+    return got.length === want.length && timingSafeEqual(got, want);
+  }
+
   async function postJob(req: IncomingMessage, res: ServerResponse) {
+    if (!deps.adminToken) return json(res, 404, { error: "not found" });
+    if (!isAdmin(req)) return json(res, 401, { error: "admin token required" });
     let body: { room?: unknown; jobId?: unknown; target?: unknown };
     try {
       body = fromWire((await readBody(req)) || "{}");
@@ -625,9 +768,40 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (typeof room !== "string" || !room.endsWith(".eth")) return json(res, 400, { error: "room must be an ENS name" });
     if (jobId === undefined || jobId === null) return json(res, 400, { error: "jobId required" });
     if (typeof target !== "string" || !(await isTarget(target))) return json(res, 400, { error: "target must be one of GET /targets" });
+    const r = store.has(room) ? store.room(room) : undefined;
+    // Escrowed rooms start jobs only through funding: overwriting their jobId would wedge credit/release.
+    if (r?.client || r?.pending) return json(res, 409, { error: "this room has a client; its jobs start only when the escrow is funded" });
+    if (auditing.has(room)) return json(res, 409, { error: "an audit is already running in this room" });
 
     startJob(room, String(jobId), target);
     return json(res, 202, { ok: true });
+  }
+
+  /** After the deadline, relays GuildEscrow.refundExpired: the job's fee goes back to its client. */
+  async function postRefund(res: ServerResponse, room: string) {
+    if (!deps.relay || !deps.escrow) return json(res, 503, { error: "escrow relay unavailable" });
+    const r = store.has(room) ? store.room(room) : undefined;
+    if (!r?.jobId || !r.client) return json(res, 404, { error: "no funded job in this room" });
+    if (r.deadline === undefined) return json(res, 409, { error: "this job's deadline is unknown to the server" });
+    const nowS = BigInt(Math.floor(now() / 1000));
+    if (nowS < r.deadline) return json(res, 409, { error: `the job's deadline has not passed (${r.deadline - nowS} s left)` });
+    const lock = `${room}|refund`;
+    if (busy.has(lock) || busy.has(`${room}|release`)) return json(res, 409, { error: "a release or refund is already being relayed" });
+    busy.add(lock);
+    try {
+      const jobId = r.jobId;
+      const { tx } = await deps.relay.refundExpired(BigInt(jobId));
+      delete r.jobId; // refunded: the job is closed
+      r.leadOffers = [];
+      broadcast(room, { type: "job.refunded", jobId, tx });
+      return json(res, 200, { jobId, tx });
+    } catch (e) {
+      const reason = e instanceof RelayError ? e.reason : "rpc";
+      console.error(`refund for ${room} failed:`, e);
+      return json(res, 502, { error: `refund ${reason}` });
+    } finally {
+      busy.delete(lock);
+    }
   }
 
   async function postDraft(req: IncomingMessage, res: ServerResponse) {
@@ -657,6 +831,9 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (job.roomNode.toLowerCase() !== node) return json(res, 400, { error: "req.roomNode is not this room's namehash" });
     const nowS = BigInt(Math.floor(now() / 1000));
     if (job.expiry <= nowS || permit.deadline <= nowS) return json(res, 400, { error: "request or permit expired" });
+    if (job.deadline <= nowS || job.deadline > nowS + MAX_DEADLINE_SECONDS) {
+      return json(res, 400, { error: `the job deadline must be in the future and at most ${MAX_DEADLINE_SECONDS / 86_400n} days ahead` });
+    }
     if (permit.value < job.amount) return json(res, 400, { error: "permit value below the job amount" });
 
     let client: Address;
@@ -667,6 +844,9 @@ export function createRoomServer(deps: RoomServerDeps) {
     }
     if (body.client !== undefined && !same(client, body.client as string)) return json(res, 400, { error: "bad client signature" });
     if (same(client, job.evaluator)) return json(res, 400, { error: "the client cannot be the lead" });
+    // GuildEscrow.createJob reverts with RoleConflict for these; refuse before anyone signs an accept.
+    if (same(job.agentOwner, client)) return json(res, 400, { error: "the client cannot be the agent owner" });
+    if (same(job.agentOwner, job.evaluator)) return json(res, 400, { error: "the agent owner cannot be the lead" });
     // Every draft's permit is signed over the client's current TestUSD nonce: a second unfunded draft
     // would share it, and whichever is funded first invalidates the other's permit.
     const waitingElsewhere = () => {
@@ -691,8 +871,11 @@ export function createRoomServer(deps: RoomServerDeps) {
     rules.invalidate(room); // the client may have just set guild.target
     const target = (await rules(room)).target;
     if (!target || !(await isTarget(target))) return json(res, 400, { error: "the room's guild.target must be one of GET /targets" });
+    // The same rule a replacement lead must meet (lead.offer), read live from ENS.
+    const problem = await leadProblem(room, job.evaluator);
+    if (problem) return json(res, 403, { error: `the lead ${problem} (recorded with POST /certs)` });
 
-    const r = store.room(room);
+    const r = posted(room);
     if (r.jobId) return json(res, 409, { error: `room already has job ${r.jobId}` });
     if (r.client && !same(r.client, client)) return json(res, 409, { error: "room belongs to another client" });
     if (busy.has(`${room}|createJob`)) return json(res, 409, { error: "the lead's accept is being relayed" });
@@ -700,7 +883,7 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (waitingElsewhere()) return;
 
     const pending: PendingJob = { roomNode: job.roomNode, room, req: job, clientSig, permit, leadAddress: job.evaluator, createdAt: now() };
-    Object.assign(r, { pending, client, evaluator: job.evaluator, target, reward: job.amount, leadBps: job.leadBps, agentOwner: job.agentOwner });
+    Object.assign(r, { pending, client, evaluator: job.evaluator, target, reward: job.amount, leadBps: job.leadBps, agentOwner: job.agentOwner, deadline: job.deadline });
     broadcast(room, { type: "lead.invited", lead: job.evaluator, client });
     return json(res, 202, { ok: true, client });
   }
@@ -831,6 +1014,16 @@ export function createRoomServer(deps: RoomServerDeps) {
       if (req.method === "OPTIONS") return void res.writeHead(204, { ...cors, "access-control-allow-methods": "GET, POST" }).end();
       if (req.method === "POST" && url.pathname === "/jobs") return await postJob(req, res);
       if (req.method === "POST" && url.pathname === "/jobs/draft") return await postDraft(req, res);
+      const refund = /^\/jobs\/([^/]+)\/refund$/.exec(url.pathname);
+      if (req.method === "POST" && refund) {
+        let name: string;
+        try {
+          name = decodeURIComponent(refund[1]!);
+        } catch {
+          return json(res, 400, { error: "bad room name" });
+        }
+        return await postRefund(res, name);
+      }
       if (req.method === "GET" && url.pathname === "/targets") return json(res, 200, await listTargets());
       if (req.method === "POST" && url.pathname === "/certs") return await postCert(req, res);
       if (req.method === "GET" && url.pathname === "/rooms") {
@@ -857,7 +1050,7 @@ export function createRoomServer(deps: RoomServerDeps) {
         }
         if (!name.endsWith(".eth")) return json(res, 404, { error: "room must be an ENS name" });
         const empty: RoomState = { name, paused: false, history: [], applications: [], presence: [] };
-        return json(res, 200, store.has(name) ? store.room(name) : empty);
+        return json(res, 200, store.has(name) ? store.room(name) : (ephemeral.get(name) ?? empty));
       }
       json(res, 404, { error: "not found" });
     } catch (e) {
@@ -892,9 +1085,10 @@ export function createRoomServer(deps: RoomServerDeps) {
         return reply(ws, { type: "error", message: "bad message" });
       }
       const toSender = (e: unknown) => reply(ws, { type: "error", message: String(e) });
+      if (msg?.type === "hello") return onHello(room, ws, msg.address);
+      // Everything else acts on a posted room; an unposted name keeps nothing (no disk, no history).
+      if (!store.has(room)) return reply(ws, { type: "error", message: "this room has no posted task on this server" });
       switch (msg?.type) {
-        case "hello":
-          return onHello(room, ws, msg.address);
         case "steer":
           return void onSteer(room, ws, msg.steer as SignedSteer).catch((e) => broadcast(room, { type: "agent.error", message: String(e) }));
         case "apply":
@@ -906,7 +1100,7 @@ export function createRoomServer(deps: RoomServerDeps) {
         case "lead.accept":
           return void onLeadAccept(room, ws, msg).catch(toSender);
         case "credit":
-          return void onCredit(room, ws, msg.credit, msg.sig).catch(toSender);
+          return void onCredit(room, ws, msg.credit, msg.sig, msg.findingId).catch(toSender);
         case "release":
           return void onRelease(room, ws, msg.release, msg.sig).catch(toSender);
         case "lead.change":
@@ -921,7 +1115,12 @@ export function createRoomServer(deps: RoomServerDeps) {
     ws.on("close", () => {
       socketsOf(room).delete(ws);
       const addr = addressOf.get(ws);
-      if (addr) dropPresence(room, store.room(room), addr);
+      if (addr) dropPresence(room, view(room), addr);
+      if (socketsOf(room).size === 0) {
+        sockets.delete(room);
+        ephemeral.delete(room);
+        return;
+      }
       presence(room);
     });
   });

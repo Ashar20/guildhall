@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  bytesToHex,
   decodeFunctionData,
   encodeAbiParameters,
   encodeEventTopics,
@@ -31,7 +32,7 @@ const ZERO: Address = "0x0000000000000000000000000000000000000000";
 const SIG = `0x${"ab".repeat(65)}` as Hex;
 
 const abi = [...relayAbi, ...escrowAbi, ...tokenAbi];
-const WRITES = new Set(["createJobBySig", "setEvaluatorBySig", "creditBySig", "releaseBySig", "mint"]);
+const WRITES = new Set(["createJobBySig", "setEvaluatorBySig", "creditBySig", "releaseBySig", "mint", "refundExpired"]);
 const PENDING = () => { throw new Error("tachi_evmReceipt: no evm receipt for tx"); };
 
 type Job = { id: bigint; client: Address; room: Hex; evaluator?: Address; status?: number; points?: Record<string, number> };
@@ -298,4 +299,22 @@ test("permitContext: token and spender (the escrow) from the relay, nonce from T
   const r = tachiRelay({ client: t, key: KEY, relay: RELAY, ...fast });
   assert.deepEqual(await r.permitContext(client.address), { token: getAddress(TOKEN), spender: getAddress(ESCROW), nonce: 7n });
   assert.equal(await r.tokenBalance(client.address), 5n);
+});
+
+test("refundExpired: calls GuildEscrow.refundExpired(jobId) directly; a reverted retry of a landed refund counts as refunded", async () => {
+  const s = stubTachi();
+  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const out = await relay.refundExpired(5n);
+  assert.match(out.tx, /^[0-9a-f]{64}$/i);
+  const call = decodeFunctionData({ abi, data: bytesToHex(s.sent[0]!.data) });
+  assert.equal(call.functionName, "refundExpired");
+  assert.deepEqual(call.args, [5n]);
+  assert.equal(getAddress(bytesToHex(s.sent[0]!.to)), getAddress(ESCROW));
+
+  const s2 = stubTachi({ simStatus: 0 });
+  s2.state.jobs.push({ id: 5n, client: client.address, room: NODE, status: 4 }); // Refunded already
+  assert.equal((await tachiRelay({ client: s2.t, key: KEY, relay: RELAY, ...fast }).refundExpired(5n)).tx, "");
+  const s3 = stubTachi({ simStatus: 0 });
+  s3.state.jobs.push({ id: 5n, client: client.address, room: NODE, status: 1 }); // still open: a real revert
+  await assert.rejects(tachiRelay({ client: s3.t, key: KEY, relay: RELAY, ...fast }).refundExpired(5n), (e: unknown) => e instanceof RelayError && e.reason === "reverted");
 });

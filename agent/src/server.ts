@@ -3,12 +3,14 @@
  * escrow relay (Tachi) and the score writer (Sepolia). Routes and checks live in room-server.ts
  * (importable by tests without starting a listener).
  *
- * Relay: TACHI_RPC_URL + TACHI_RELAY_KEY + ESCROW_RELAY_ADDRESS → tachiRelay, else fakeRelay.
- * Scores: DEPLOYER_KEY + SEPOLIA_RPC_URL → ensScores, else fakeScores.
- * The fakes keep local runs working before the contracts are deployed; startup says which is live.
- * Without ESCROW_RELAY_ADDRESS drafts get 503 and escrow flows reply relay.failed { unavailable }.
- * Agents: TACHI_RPC_URL + AGENT_REGISTRY_ADDRESS + AGENT_REGISTRY_FROM_HEIGHT → AgentRegistered logs,
- * else GET /agents is an empty list.
+ * Relay: TACHI_RPC_URL + TACHI_RELAY_KEY + ESCROW_RELAY_ADDRESS → tachiRelay.
+ * Scores: SCORER_KEY + SEPOLIA_RPC_URL → ensScores. SCORER_KEY is a wallet that only holds
+ * ROLE_SET_TEXT on the platform resolver (scripts/setup-scorer.ts); the server never reads DEPLOYER_KEY.
+ * Agents: TACHI_RPC_URL + AGENT_REGISTRY_ADDRESS + AGENT_REGISTRY_FROM_HEIGHT → AgentRegistered logs.
+ * LLM: ANTHROPIC_API_KEY.
+ * Startup fails unless all of these are set (config.ts); ALLOW_FAKE=1 (tests, local dev) swaps the
+ * missing ones for in-memory fakes and says so. ADMIN_TOKEN enables POST /jobs; STEER_INTERVAL_MS sets
+ * the per-member steer rate limit (default 30 s).
  */
 import { createWalletClient, getAddress, http, isAddress, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -22,10 +24,20 @@ import { fakeRelay, type EscrowRelay } from "./relay.js";
 import { tachiRelay } from "./tachi-relay.js";
 import { ensScores, fakeScores, type ScoreWriter } from "./scores.js";
 import { agentDirectory, tachiLogSource, type AgentDirectory } from "./agents.js";
+import { UNUSED_SECRETS, checkConfig } from "./config.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const CHAIN_ID = Number(process.env.STEER_CHAIN_ID ?? 11155111); // Sepolia: where identities live
 const env = process.env;
+
+// Keys in a shared .env that this process never needs: drop them before anything else runs.
+for (const k of Object.keys(env)) {
+  if (UNUSED_SECRETS.test(k)) {
+    delete env[k];
+    console.warn(`${k} is not used by the room server; removed from its environment (give the server only its own variables, see docs/DEPLOY.md)`);
+  }
+}
+const config = checkConfig(env);
 
 /** A 32-byte hex secret, 0x optional. Checked here so a malformed key never reaches an error message. */
 function secret(name: string): Hex {
@@ -33,7 +45,6 @@ function secret(name: string): Hex {
   if (!/^[0-9a-fA-F]{64}$/.test(v)) throw new Error(`${name} must be a 32-byte hex key`);
   return `0x${v}`;
 }
-const missing = (...keys: string[]) => keys.filter((k) => !env[k]);
 
 // GuildEscrowRelay on Tachi: the EIP-712 verifyingContract for escrow signatures (users sign with Sepolia wallets).
 const RELAY_ADDRESS = env.ESCROW_RELAY_ADDRESS;
@@ -43,30 +54,30 @@ const escrow = RELAY_ADDRESS ? { relay: getAddress(RELAY_ADDRESS), salt: TACHI_S
 const ens = ensClient();
 
 let relay: EscrowRelay;
-const relayMissing = missing("TACHI_RPC_URL", "TACHI_RELAY_KEY", "ESCROW_RELAY_ADDRESS");
+const relayMissing = config.missing.relay;
 if (relayMissing.length === 0) {
   const real = tachiRelay({ client: new TachiClient({ baseUrl: env.TACHI_RPC_URL! }), key: secret("TACHI_RELAY_KEY"), relay: escrow!.relay });
   relay = real;
   console.log(`escrow relay: Tachi (${env.TACHI_RPC_URL}), relay ${escrow!.relay}, sender ${real.sender}`);
 } else {
   relay = fakeRelay();
-  console.warn(`escrow relay: FAKE, in-memory, nothing reaches Tachi (missing ${relayMissing.join(", ")})`);
+  console.warn(`escrow relay: FAKE (ALLOW_FAKE=1), in-memory, nothing reaches Tachi (missing ${relayMissing.join(", ")})`);
 }
 
 let scores: ScoreWriter;
-const scoresMissing = missing("DEPLOYER_KEY", "SEPOLIA_RPC_URL");
+const scoresMissing = config.missing.scores;
 if (scoresMissing.length === 0) {
-  const account = privateKeyToAccount(secret("DEPLOYER_KEY"));
+  const account = privateKeyToAccount(secret("SCORER_KEY"));
   const wallet = createWalletClient({ account, chain: sepolia, transport: http(env.SEPOLIA_RPC_URL) });
   scores = ensScores({ client: ens, wallet });
   console.log(`scores: guild.score on Sepolia, written by ${account.address}`);
 } else {
   scores = fakeScores();
-  console.warn(`scores: FAKE, in-memory, guild.score is not written (missing ${scoresMissing.join(", ")})`);
+  console.warn(`scores: FAKE (ALLOW_FAKE=1), in-memory, guild.score is not written (missing ${scoresMissing.join(", ")})`);
 }
 
 let agents: AgentDirectory | undefined;
-const agentsMissing = missing("TACHI_RPC_URL", "AGENT_REGISTRY_ADDRESS", "AGENT_REGISTRY_FROM_HEIGHT");
+const agentsMissing = config.missing.agents;
 if (agentsMissing.length === 0) {
   const registry = env.AGENT_REGISTRY_ADDRESS!;
   if (!isAddress(registry)) throw new Error(`AGENT_REGISTRY_ADDRESS is not an address: ${registry}`);
@@ -75,11 +86,17 @@ if (agentsMissing.length === 0) {
   agents = agentDirectory({ source: tachiLogSource(env.TACHI_RPC_URL!), registry: getAddress(registry), fromHeight });
   console.log(`agents: AgentRegistry ${getAddress(registry)} on Tachi, logs from height ${fromHeight}`);
 } else {
-  console.warn(`agents: none, GET /agents returns [] (missing ${agentsMissing.join(", ")})`);
+  console.warn(`agents: none (ALLOW_FAKE=1), GET /agents returns [] (missing ${agentsMissing.join(", ")})`);
 }
+if (config.missing.llm.length) console.warn("agent LLM: ANTHROPIC_API_KEY missing (ALLOW_FAKE=1): audits and steers will fail with agent.error");
+
+const adminToken = env.ADMIN_TOKEN?.trim() || undefined;
+console.log(adminToken ? "POST /jobs: enabled (ADMIN_TOKEN)" : "POST /jobs: disabled (no ADMIN_TOKEN)");
+const steerIntervalMs = env.STEER_INTERVAL_MS ? Number(env.STEER_INTERVAL_MS) : undefined;
+if (steerIntervalMs !== undefined && !(Number.isFinite(steerIntervalMs) && steerIntervalMs >= 0)) throw new Error("STEER_INTERVAL_MS must be a number of milliseconds");
 
 const store = createStore(ROOM_STORE_FILE);
 await store.load();
-const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, relay, scores, agents });
+const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, relay, scores, agents, adminToken, steerIntervalMs });
 const port = await server.listen(PORT);
 console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

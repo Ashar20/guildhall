@@ -8,7 +8,10 @@ import type { Address, Hex, PublicClient } from "viem";
 import { namehash } from "viem/ens";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import {
+  STEER_DOMAIN,
+  STEER_TYPES,
   TACHI_SALT,
+  buildSteer,
   escrowDomain,
   tokenDomain,
   signAcceptLead,
@@ -28,6 +31,7 @@ import type { Lesson } from "../src/playbook.js";
 const ROOM = "demo.rooms.guildhall.eth";
 const NODE = namehash(ROOM);
 const CERT = "alice.certified.guildhall.eth";
+const MEMBER = "alice.demo.rooms.guildhall.eth";
 const TARGET = "src/demo/VulnerableVault.sol";
 const RELAY: Address = "0x00000000000000000000000000000000000beef1";
 const TOKEN: Address = "0x00000000000000000000000000000000000beef2";
@@ -111,9 +115,14 @@ async function accept(who: PrivateKeyAccount, leadNonce = ++nonce) {
   const leadSig = await signAcceptLead(who, D, { roomNode: NODE, client: client.address, leadBps: 500, nonce: leadNonce, expiry: leadExpiry });
   return { type: "lead.accept", leadSig, leadNonce, leadExpiry };
 }
-async function credit(who: PrivateKeyAccount, points: number, steerer: Address = alice.address, jobId = 1n) {
+async function credit(who: PrivateKeyAccount, points: number, findingId = "J1-1", steerer: Address = alice.address, jobId = 1n) {
   const c = { jobId, steerer, points, nonce: ++nonce, expiry: secs(300) };
-  return { type: "credit", credit: c, sig: await signCredit(who, D, c) };
+  return { type: "credit", credit: c, sig: await signCredit(who, D, c), findingId };
+}
+async function steer(who: PrivateKeyAccount, text: string, certName = CERT, jobId = 1n) {
+  const message = buildSteer(ROOM, jobId, text, ++nonce);
+  const signature = await who.signTypedData({ domain: STEER_DOMAIN(11155111), types: STEER_TYPES, primaryType: "Steer", message });
+  return { type: "steer", steer: { message, text, signature, certName } };
 }
 async function release(who: PrivateKeyAccount, approve: boolean) {
   const r = { jobId: 1n, approve, nonce: ++nonce, expiry: secs(300) };
@@ -128,16 +137,28 @@ let scores: FakeScores;
 let srv: ReturnType<typeof createRoomServer>;
 let port: number;
 let audits: { jobId: string; target: string }[];
+/** Findings the fake audit proves on its own (emitted as finding.proven right when the job starts). */
+let auditFindings: { title: string; severity: string; fn: string }[];
+/** The fake agent's verdict for every steer: confirmed with this finding. */
+let steerFinding: { title: string; severity: string; fn: string };
+let lessons: number;
 
 const agent: AgentRunner = {
-  audit: async (jobId, target) => { audits.push({ jobId, target }); return []; },
-  checkSteer: async () => { throw new Error("not used"); },
-  addLesson: async () => { throw new Error("not used"); },
+  audit: async (jobId, target, emit) => {
+    audits.push({ jobId, target });
+    for (const f of auditFindings) emit({ type: "finding.proven", ...f });
+    return [];
+  },
+  checkSteer: async (_j, _t, text) => ({
+    verdict: "confirmed", claim: text, explanation: "fake",
+    finding: { ...steerFinding, hypothesis: text, pocTest: "" },
+  }),
+  addLesson: async (l) => ({ ...l, id: ++lessons, status: "probation", hits: 0 }) as Lesson,
 };
 
 async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean; faucet?: { cooldownMs?: number; perHour?: number }; now?: () => number; playbook?: () => Promise<Lesson[]> } = {}) {
   srv = createRoomServer({
-    ens: ens.c, store, agent, scores, faucet: deps.faucet, now: deps.now, playbook: deps.playbook,
+    ens: ens.c, store, agent, scores, faucet: deps.faucet, now: deps.now, playbook: deps.playbook, steerIntervalMs: 0,
     relay: "relay" in deps ? deps.relay : relay,
     escrow: deps.escrow === false ? undefined : { relay: RELAY, salt: TACHI_SALT, chainId: 11155111 },
   });
@@ -149,9 +170,15 @@ beforeEach(async () => {
   storeFile = path.join(await mkdtemp(path.join(tmpdir(), "relay-")), "rooms.json");
   store = createStore(storeFile);
   store.room(ROOM).applications.push({ certName: CERT, wallet: alice.address, at: 0, status: "approved" });
+  certify(lead, "bob"); // a draft's lead must hold a certification meeting the room's rule
+  certify(alice, "alice");
+  ens.addrs.set(MEMBER, alice.address);
   relay = fakeRelay();
   scores = fakeScores({ [CERT]: 4 });
   audits = [];
+  auditFindings = [];
+  steerFinding = { title: "Reentrancy in withdraw()", severity: "critical", fn: "withdraw()" };
+  lessons = 0;
   await start();
 });
 afterEach(async () => { await srv.close(); });
@@ -162,6 +189,15 @@ async function fund(w: Awaited<ReturnType<typeof connect>>) {
   await w.next("lead.invited");
   w.send(await accept(lead));
   return w.next("job.funded");
+}
+
+/** alice steers, the fake agent confirms: the finding.proven event (id, via alice). */
+async function proveSteer(w: Awaited<ReturnType<typeof connect>>) {
+  w.send(await steer(alice, "check withdraw() for reentrancy"));
+  const f = await w.next("finding.proven");
+  assert.equal(f.via, CERT);
+  assert.equal(typeof f.id, "string");
+  return f;
 }
 
 test("a draft with a bad client signature is refused with 400", async () => {
@@ -298,13 +334,15 @@ test("a reverted createJob is not reconciled onto another request's job for the 
   w.ws.close();
 });
 
-test("credit 3 from the lead → relay → scores.add(cert, 3) → steer.credited and score.updated", async () => {
+test("credit 3 from the lead for a proven steer → relay → scores.add(cert, 3) → steer.credited and score.updated", async () => {
   const w = await connect(port);
   await fund(w);
-  w.send(await credit(lead, 3));
+  const f = await proveSteer(w);
+  w.send(await credit(lead, 3, String(f.id)));
   const credited = await w.next("steer.credited");
   assert.equal(credited.certName, CERT);
   assert.equal(credited.points, 3);
+  assert.equal(credited.findingId, f.id);
   const updated = await w.next("score.updated");
   assert.equal(updated.certName, CERT);
   assert.equal(updated.score, 7);
@@ -312,16 +350,19 @@ test("credit 3 from the lead → relay → scores.add(cert, 3) → steer.credite
   w.ws.close();
 });
 
-test("credit is refused for bad points, a non-lead signer, a non-member steerer, or the wrong job", async () => {
+test("credit is refused for bad points, a non-lead signer, a non-member steerer, the wrong job, or no finding id", async () => {
   const w = await connect(port);
   await fund(w);
+  const f = String((await proveSteer(w)).id);
   const before = relay.calls.length;
+  const noId = { ...(await credit(lead, 2, f)), findingId: undefined };
   for (const m of [
-    await credit(lead, 4),
-    await credit(lead, 0),
-    await credit(rando, 2),
-    await credit(lead, 2, rando.address),
-    await credit(lead, 2, alice.address, 9n),
+    await credit(lead, 4, f),
+    await credit(lead, 0, f),
+    await credit(rando, 2, f),
+    await credit(lead, 2, f, rando.address),
+    await credit(lead, 2, f, alice.address, 9n),
+    noId,
   ]) {
     w.send(m);
     await w.next("error");
@@ -335,7 +376,7 @@ test("a failed score write keeps the on-chain credit: steer.credited then score.
   const w = await connect(port);
   await fund(w);
   scores.fail = "sepolia down";
-  w.send(await credit(lead, 2));
+  w.send(await credit(lead, 2, String((await proveSteer(w)).id)));
   await w.next("steer.credited");
   const f = await w.next("score.failed");
   assert.equal(f.certName, CERT);
@@ -346,8 +387,9 @@ test("a failed score write keeps the on-chain credit: steer.credited then score.
 test("a failed credit relay shows relay.failed and no credit", async () => {
   const w = await connect(port);
   await fund(w);
+  const id = String((await proveSteer(w)).id);
   relay.fail = "timeout";
-  w.send(await credit(lead, 1));
+  w.send(await credit(lead, 1, id));
   const f = await w.next("relay.failed");
   assert.equal(f.action, "credit");
   assert.equal(f.reason, "timeout");
@@ -398,9 +440,10 @@ test("lead.change: client's SetEvaluator + new lead's AcceptLead → lead.change
   const call = relay.calls.find((c) => c.action === "setEvaluator");
   assert.ok(call?.action === "setEvaluator" && call.c.evaluator === carol.address && call.c.leadNonce === accept2.nonce);
 
-  w.send(await credit(lead, 1));
+  const f = String((await proveSteer(w)).id);
+  w.send(await credit(lead, 1, f));
   await w.next("error");
-  w.send(await credit(carol, 1));
+  w.send(await credit(carol, 1, f));
   await w.next("steer.credited");
   w.ws.close();
 });
@@ -559,6 +602,7 @@ test("a client with an unfunded draft can't draft another room (409), and GET /p
   const OTHER = "other.rooms.guildhall.eth";
   ens.owners.set("other", client.address);
   ens.text.set(`${OTHER}|guild.target`, TARGET);
+  ens.text.set(`${OTHER}|guild.steer`, "certified:security");
   assert.equal((await post(await draft())).status, 202);
 
   const second = await post({ ...(await draft({ roomNode: namehash(OTHER) })), room: OTHER });
@@ -584,6 +628,7 @@ const OTHER = "other.rooms.guildhall.eth";
 function otherRoom() {
   ens.owners.set("other", client.address);
   ens.text.set(`${OTHER}|guild.target`, TARGET);
+  ens.text.set(`${OTHER}|guild.steer`, "certified:security");
 }
 const permitPending = async () => ((await (await fetch(`http://127.0.0.1:${port}/permit/${client.address}`)).json()) as { pending: string | null }).pending;
 
@@ -768,5 +813,149 @@ test("lead.offer clears when the job is approved", async () => {
   w.send(await release(lead, true));
   await w.next("job.approved");
   assert.deepEqual(store.room(ROOM).leadOffers, []);
+  w.ws.close();
+});
+
+// ---- Final review: credits bound to proven steers ----
+
+test("a second credit for the same finding is refused (also concurrently, and after a restart)", async () => {
+  const w = await connect(port);
+  await fund(w);
+  const f = String((await proveSteer(w)).id);
+  // two credits for one finding sent back to back: one relays, the other is refused
+  w.send(await credit(lead, 3, f));
+  w.send(await credit(lead, 3, f));
+  assert.match(String((await w.next("error")).message), /already (credited|being relayed)/);
+  await w.next("steer.credited");
+  w.send(await credit(lead, 1, f));
+  assert.match(String((await w.next("error")).message), /already credited/);
+  assert.equal(relay.calls.filter((c) => c.action === "credit").length, 1);
+  assert.deepEqual(scores.calls, [[CERT, 3]]);
+  w.ws.close();
+
+  // the credited set is persisted with the room
+  await srv.close();
+  store = createStore(storeFile);
+  await store.load();
+  assert.deepEqual(store.room(ROOM).findings?.find((x) => x.id === f)?.credited?.points, 3);
+  await start();
+  const w2 = await connect(port);
+  w2.send(await credit(lead, 2, f));
+  assert.match(String((await w2.next("error")).message), /already credited/);
+  assert.equal(relay.calls.filter((c) => c.action === "credit").length, 1);
+  w2.ws.close();
+});
+
+test("a credit without a proven steer finding is refused: unknown id, the agent's own finding, another steerer, a closed job", async () => {
+  auditFindings = [{ title: "Unchecked owner in setFee", severity: "medium", fn: "setFee(uint256)" }];
+  const w = await connect(port);
+  await fund(w);
+  const own = await w.next("finding.proven");
+  assert.equal(own.via, undefined);
+  w.send(await credit(lead, 2, "J1-99"));
+  assert.match(String((await w.next("error")).message), /no such proven finding/);
+  w.send(await credit(lead, 2, String(own.id)));
+  assert.match(String((await w.next("error")).message), /on its own/);
+  const f = String((await proveSteer(w)).id);
+  w.send(await credit(lead, 2, f, rando.address)); // the lead names someone else for alice's finding
+  assert.match(String((await w.next("error")).message), /proven by/);
+  assert.equal(relay.calls.filter((c) => c.action === "credit").length, 0);
+  w.ws.close();
+});
+
+test("a steer that re-proves a finding the agent already proved on its own is shown as already found and is not creditable", async () => {
+  auditFindings = [{ title: "Reentrancy in withdraw()", severity: "critical", fn: "withdraw()" }];
+  steerFinding = { title: "withdraw re-entrancy drains the vault", severity: "high", fn: "VulnerableVault.withdraw" };
+  const w = await connect(port);
+  await fund(w);
+  const own = await w.next("finding.proven");
+  w.send(await steer(alice, "check withdraw() for reentrancy"));
+  const dup = await w.next("finding.proven");
+  assert.equal(dup.via, CERT);
+  assert.equal(dup.duplicateOf, own.id);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(w.events.some((e) => e.type === "playbook.lesson"), false, "no lesson for what the agent already knew");
+  w.send(await credit(lead, 3, String(dup.id)));
+  assert.match(String((await w.next("error")).message), /already found by the agent/);
+  assert.equal(relay.calls.filter((c) => c.action === "credit").length, 0);
+
+  // a different bug in the same function is a new finding: creditable
+  steerFinding = { title: "Missing access control on withdraw", severity: "high", fn: "withdraw" };
+  w.send(await steer(alice, "anyone can call withdraw for others"));
+  const fresh = await w.next("finding.proven");
+  assert.equal(fresh.duplicateOf, undefined);
+  w.send(await credit(lead, 2, String(fresh.id)));
+  await w.next("steer.credited");
+  w.ws.close();
+});
+
+// ---- Final review: the draft's lead, roles and deadline ----
+
+test("a draft whose lead has no qualifying certification is refused (403); a lead revoked before accepting can't accept", async () => {
+  const w = await connect(port);
+  const res = await post(await draft({ evaluator: carol.address })); // carol has no cert recorded
+  assert.equal(res.status, 403);
+  assert.match(((await res.json()) as { error: string }).error, /certification/);
+  certify(carol, "carol", "gas"); // certified, wrong skill
+  assert.equal((await post(await draft({ evaluator: carol.address }))).status, 403);
+  assert.equal(store.room(ROOM).pending, undefined);
+
+  assert.equal((await post(await draft())).status, 202); // bob qualifies
+  await w.next("lead.invited");
+  ens.text.set("bob.certified.guildhall.eth|guild.status", "revoked");
+  w.send(await accept(lead));
+  assert.match(String((await w.next("error")).message), /lead.accept rejected: the lead needs/);
+  assert.equal(relay.calls.length, 0);
+  assert.ok(store.room(ROOM).pending);
+  w.ws.close();
+});
+
+test("a draft naming the client or the lead as agent owner is refused (400)", async () => {
+  assert.equal((await post(await draft({ agentOwner: client.address }))).status, 400);
+  assert.equal((await post(await draft({ agentOwner: lead.address }))).status, 400);
+  assert.equal(store.room(ROOM).pending, undefined);
+});
+
+test("a draft's escrow deadline must be in the future and at most 7 days ahead", async () => {
+  assert.equal((await post(await draft({ deadline: secs(-10) }))).status, 400);
+  const far = await post(await draft({ deadline: secs(8 * 86_400) }));
+  assert.equal(far.status, 400);
+  assert.match(((await far.json()) as { error: string }).error, /7 days/);
+  assert.equal((await post(await draft({ deadline: secs(7 * 86_400 - 60) }))).status, 202);
+  assert.equal(store.room(ROOM).deadline !== undefined, true);
+});
+
+// ---- Final review: refunds after the deadline ----
+
+test("POST /jobs/<room>/refund: refused before the deadline, relays refundExpired after it → job.refunded, status refunded", async () => {
+  let clock = Date.now();
+  await srv.close();
+  await start({ now: () => clock });
+  const refund = () => fetch(`http://127.0.0.1:${port}/jobs/${ROOM}/refund`, { method: "POST" });
+  assert.equal((await refund()).status, 404, "no funded job yet");
+  const w = await connect(port);
+  assert.equal((await post(await draft({ deadline: secs(3600) }))).status, 202);
+  await w.next("lead.invited");
+  w.send(await accept(lead));
+  await w.next("job.funded");
+  const early = await refund();
+  assert.equal(early.status, 409);
+  assert.match(((await early.json()) as { error: string }).error, /deadline has not passed/);
+  assert.equal(relay.calls.some((c) => c.action === "refund"), false);
+
+  clock += 3601_000;
+  relay.fail = "reverted";
+  assert.equal((await refund()).status, 502);
+  assert.equal(store.room(ROOM).jobId, "1", "a failed refund closes nothing");
+  relay.fail = undefined;
+  const ok = await refund();
+  assert.equal(ok.status, 200);
+  const ev = await w.next("job.refunded");
+  assert.equal(ev.jobId, "1");
+  assert.deepEqual(relay.calls.filter((c) => c.action === "refund").map((c) => c.action === "refund" && c.jobId), [1n, 1n]);
+  assert.equal(store.room(ROOM).jobId, undefined);
+  const list = (await (await fetch(`http://127.0.0.1:${port}/rooms`)).json()) as { status: string }[];
+  assert.equal(list[0]!.status, "refunded");
+  assert.equal((await refund()).status, 404, "a refunded job is closed");
   w.ws.close();
 });

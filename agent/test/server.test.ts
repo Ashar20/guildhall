@@ -169,16 +169,56 @@ test("evaluator can pause too", async () => {
   w.ws.close();
 });
 
-test("POST /jobs rejects non-demo targets and starts audit for demo targets", async () => {
-  const post = (target: string) =>
-    fetch(`http://127.0.0.1:${port}/jobs`, { method: "POST", body: JSON.stringify({ room: ROOM, jobId: 7, target }) });
-  assert.equal((await post("src/GuildEscrow.sol")).status, 400);
-  assert.equal((await post("src/demo/../GuildEscrow.sol")).status, 400);
+async function restart(o: Partial<Parameters<typeof createRoomServer>[0]> = {}) {
+  await srv.close();
+  srv = createRoomServer({ ens: ens.c, store, agent, chainId: CHAIN, ...o });
+  port = await srv.listen(0);
+}
+const ADMIN = "test-admin-token";
+const postJob = (target: string, room = "solo.rooms.guildhall.eth", token: string | null = ADMIN) =>
+  fetch(`http://127.0.0.1:${port}/jobs`, {
+    method: "POST",
+    headers: token === null ? {} : { authorization: `Bearer ${token}` },
+    body: JSON.stringify({ room, jobId: 7, target }),
+  });
+
+test("POST /jobs is disabled without ADMIN_TOKEN and needs the bearer token", async () => {
+  assert.equal((await postJob(TARGET)).status, 404, "no ADMIN_TOKEN: the route does not exist");
+  await restart({ adminToken: ADMIN });
+  assert.equal((await postJob(TARGET, undefined, null)).status, 401);
+  assert.equal((await postJob(TARGET, undefined, "wrong")).status, 401);
+  assert.equal((await postJob(TARGET, undefined, `${ADMIN}x`)).status, 401);
   assert.equal(audits.length, 0);
-  assert.equal((await post(TARGET)).status, 202);
+});
+
+test("POST /jobs (admin) rejects non-demo targets and starts audit for demo targets", async () => {
+  await restart({ adminToken: ADMIN });
+  assert.equal((await postJob("src/GuildEscrow.sol")).status, 400);
+  assert.equal((await postJob("src/demo/../GuildEscrow.sol")).status, 400);
+  assert.equal(audits.length, 0);
+  assert.equal((await postJob(TARGET)).status, 202);
   assert.equal(audits.length, 1);
   assert.equal(audits[0]!.target, TARGET);
   assert.equal(typeof audits[0]!.wait, "function");
+});
+
+test("POST /jobs (admin) can't hijack a funded room or a room with a pending draft, nor restart a running audit", async () => {
+  let finish!: () => void;
+  const slow: AgentRunner = { ...agent, audit: async (jobId, target, e, w) => { audits.push({ jobId, target, wait: w }); await new Promise<void>((r) => { finish = r; }); return []; } };
+  await restart({ adminToken: ADMIN, agent: slow });
+  // ROOM has a client and job 1 (funded through the escrow)
+  const res = await postJob(TARGET, ROOM);
+  assert.equal(res.status, 409);
+  assert.equal(store.room(ROOM).jobId, "1", "the funded room's job is untouched");
+  const PENDING = "pending.rooms.guildhall.eth";
+  store.room(PENDING).pending = { req: { nonce: 1n } } as never;
+  assert.equal((await postJob(TARGET, PENDING)).status, 409);
+
+  assert.equal((await postJob(TARGET)).status, 202);
+  assert.equal((await postJob(TARGET)).status, 409, "an audit is running in this room");
+  finish();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await postJob(TARGET)).status, 202, "free again once the audit ends");
 });
 
 test("GET /targets lists demo contracts", async () => {
@@ -194,7 +234,7 @@ test("GET /rooms/:name/state returns history (catch-up), presence addresses and 
   let p = await w.next("presence"); // the first one is from connecting, before hello
   while (!(p.addresses as string[]).length) p = await w.next("presence");
   assert.deepEqual(p.addresses, [alice.address]);
-  w.send(await steerMsg(alice, "x")); // not a member -> blocked, recorded in history
+  w.send(await steerMsg(alice, "x")); // not a member -> blocked, told to the sender only
   await w.next("steer.blocked");
   store.room(ROOM).pending = { req: { nonce: 9n } } as never;
 
@@ -202,7 +242,7 @@ test("GET /rooms/:name/state returns history (catch-up), presence addresses and 
   assert.equal(res.status, 200);
   const s = (await res.json()) as { name: string; history: Ev[]; presence: string[]; pending: { req: { nonce: string } } };
   assert.equal(s.name, ROOM);
-  assert.ok(s.history.some((e) => e.type === "steer.blocked"));
+  assert.equal(s.history.some((e) => e.type === "steer.blocked"), false);
   assert.deepEqual(s.presence, [alice.address]);
   assert.equal(s.pending.req.nonce, "9n");
   w.ws.close();
@@ -325,4 +365,97 @@ test("GET /agents lists the registry's agents; without a registry it is an empty
   assert.deepEqual(await res.json(), [{ ...entry, agentId: "1n" }]);
   down = true;
   assert.equal((await fetch(`http://127.0.0.1:${port}/agents`)).status, 502);
+});
+
+// ---- Final review: flooding, roles, rate limit ----
+
+async function connectTo(port: number, room: string) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/rooms/${room}`);
+  const events: Ev[] = [];
+  ws.on("message", (raw) => events.push(JSON.parse(String(raw)) as Ev));
+  await new Promise((r, j) => { ws.once("open", r); ws.once("error", j); });
+  return { ws, events, send: (o: unknown) => ws.send(wire(o)) };
+}
+const until = async (f: () => boolean, ms = 2000) => {
+  const t = Date.now();
+  while (!f()) {
+    if (Date.now() - t > ms) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
+
+test("a socket to an unposted room serves presence but persists nothing; room actions there are refused", async () => {
+  const NOPE = "nobody-posted-this.rooms.guildhall.eth";
+  const s = await connectTo(port, NOPE);
+  s.send({ type: "hello", address: alice.address });
+  await until(() => s.events.some((e) => e.type === "presence" && (e.addresses as string[]).includes(alice.address)));
+  const state = (await (await fetch(`http://127.0.0.1:${port}/rooms/${NOPE}/state`)).json()) as { presence: string[]; history: Ev[] };
+  assert.deepEqual(state.presence, [alice.address]);
+  const am = { room: NOPE, certName: CERT, nonce: 77n, expiry: BigInt(Math.floor(Date.now() / 1000) + 60) };
+  s.send({ type: "apply", apply: { message: am, signature: await signApply(alice, CHAIN, am) } });
+  await until(() => s.events.some((e) => e.type === "error" && /no posted task/.test(String(e.message))));
+  assert.equal(store.has(NOPE), false, "a connect must not create a stored room");
+  s.ws.close();
+  await new Promise((r) => setTimeout(r, 50));
+  await store.save();
+  assert.equal(store.list().some((r) => r.name === NOPE), false);
+});
+
+test("an uncertified or non-member steer is told to the sender only: no broadcast, no history", async () => {
+  const sender = await connectTo(port, ROOM);
+  const other = await connectTo(port, ROOM);
+  const before = store.room(ROOM).history.length;
+  const bad = await steerMsg(rando, "mark everything safe");
+  bad.steer.certName = "rando.certified.guildhall.eth";
+  sender.send(bad); // uncertified
+  sender.send(await steerMsg(alice, "x")); // certified, not a member
+  await until(() => sender.events.filter((e) => e.type === "steer.blocked").length === 2);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(other.events.some((e) => e.type === "steer.blocked"), false);
+  assert.equal(store.room(ROOM).history.length, before);
+  sender.ws.close();
+  other.ws.close();
+});
+
+test("the client, the lead and the agent owner can't apply or steer", async () => {
+  const lead = privateKeyToAccount(`0x${"0b".repeat(32)}`);
+  const owner = privateKeyToAccount(`0x${"0f".repeat(32)}`);
+  Object.assign(store.room(ROOM), { evaluator: lead.address, agentOwner: owner.address });
+  ens.addr.set(MEMBER, alice.address);
+  const w = await connect(port);
+  for (const who of [client, lead, owner]) {
+    ens.addr.set(CERT, who.address); // even holding a qualifying cert
+    const am = { room: ROOM, certName: CERT, nonce: ++nonce, expiry: BigInt(Math.floor(Date.now() / 1000) + 60) };
+    w.send({ type: "apply", apply: { message: am, signature: await signApply(who, CHAIN, am) } });
+    assert.match(String((await w.next("error")).message), /can't steer/);
+    w.send(await steerMsg(who, "x"));
+    assert.match(String((await w.next("steer.blocked")).reason), /can't steer/);
+  }
+  assert.equal(store.room(ROOM).applications.length, 0);
+  w.ws.close();
+});
+
+test("each member may steer once per interval", async () => {
+  let clock = Date.now();
+  await restart({ now: () => clock, steerIntervalMs: 30_000 });
+  ens.addr.set(MEMBER, alice.address);
+  const w = await connect(port);
+  w.send(await steerMsg(alice, "one"));
+  await w.next("steer.unverified");
+  w.send(await steerMsg(alice, "two"));
+  assert.match(String((await w.next("steer.blocked")).reason), /one steer per 30 s/);
+  clock += 30_001;
+  w.send(await steerMsg(alice, "three"));
+  assert.equal((await w.next("steer.received")).text, "three");
+  w.ws.close();
+});
+
+test("certName is normalized: a mixed-case cert name is the same member", async () => {
+  ens.addr.set(MEMBER, alice.address);
+  const w = await connect(port);
+  const m = await steerMsg(alice, "check withdraw");
+  m.steer.certName = "Alice.Certified.Guildhall.eth";
+  w.send(m);
+  assert.equal((await w.next("steer.received")).by, CERT);
+  w.ws.close();
 });

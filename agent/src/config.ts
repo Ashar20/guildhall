@@ -1,0 +1,39 @@
+/**
+ * Startup configuration rules for the room server (server.ts). Kept apart so tests can check them
+ * without starting a server.
+ *
+ * Real mode needs every dependency below. A partial config used to fall back to in-memory fakes
+ * silently (fake escrow money, fake scores); now it refuses to start unless ALLOW_FAKE=1, which is
+ * for tests and local development only.
+ */
+export const DEPS = {
+  relay: ["TACHI_RPC_URL", "TACHI_RELAY_KEY", "ESCROW_RELAY_ADDRESS"],
+  scores: ["SCORER_KEY", "SEPOLIA_RPC_URL"],
+  agents: ["TACHI_RPC_URL", "AGENT_REGISTRY_ADDRESS", "AGENT_REGISTRY_FROM_HEIGHT"],
+  llm: ["ANTHROPIC_API_KEY"],
+} as const;
+export type Dep = keyof typeof DEPS;
+
+/**
+ * Secrets in the shared .env that the room server never uses. server.ts deletes them from its own
+ * process.env at startup, so nothing it runs (or imports) can read them.
+ */
+export const UNUSED_SECRETS = /^(DEPLOYER_KEY|PLATFORM_KEY|AGENT_OWNER_KEY|E2E_\w+)$/;
+
+export type ConfigCheck = { missing: Record<Dep, string[]>; fake: Dep[] };
+
+/** Which dependencies are missing. Throws unless all are present or ALLOW_FAKE=1. */
+export function checkConfig(env: NodeJS.ProcessEnv): ConfigCheck {
+  const missing = Object.fromEntries(
+    (Object.keys(DEPS) as Dep[]).map((d) => [d, DEPS[d].filter((k) => !env[k]?.trim())]),
+  ) as Record<Dep, string[]>;
+  const fake = (Object.keys(missing) as Dep[]).filter((d) => missing[d].length > 0);
+  if (fake.length && env.ALLOW_FAKE !== "1") {
+    const keys = [...new Set(fake.flatMap((d) => missing[d]))];
+    throw new Error(
+      `refusing to start with fake ${fake.join(", ")}: missing ${keys.join(", ")}. ` +
+        "Set them all, or ALLOW_FAKE=1 for tests/local runs (in-memory escrow and scores, no money moves).",
+    );
+  }
+  return { missing, fake };
+}

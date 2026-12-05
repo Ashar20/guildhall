@@ -407,49 +407,12 @@ async function journey() {
     seen(cs, from, log);
   });
 
-  // 3. Lead accepts (room page Inbox: [Accept] → lead.accept) → job.funded (createJobBySig on Tachi).
+  // 3. Membership before funding. The audit starts the moment the escrow is funded, and a steer that
+  //    re-proves a bug the agent already proved on its own earns no credit, so the steerer is approved
+  //    first and steers right after job.started (as a prepared steerer in a live room would).
   const ls = await open("lead", L);
-  const jobId = await step("lead accepts (lead.accept) → job.funded on Tachi → job.started", async (log) => {
-    const role = viewerRole(ls.snapshot, await viewerEns(c, room, L, skill), L);
-    assert(role === "lead", `lead's role is ${role}`);
-    assert(ls.snapshot.pending, "no pending draft in the room state");
-    const m = leadAccept(ls.snapshot);
-    const from = cs.cursor;
-    ls.send({ type: "lead.accept", leadSig: await signer.lead.signAcceptLead(m), leadNonce: m.nonce, leadExpiry: m.expiry });
-    const funded = await cs.waitFor("job.funded", from, (e) => e.type === "job.funded", 240_000, (e) => e.type === "relay.failed");
-    const started = await cs.waitFor("job.started", from, (e) => e.type === "job.started", 30_000);
-    seen(cs, from, log);
-    const lsErr = ls.events.find((e) => e.type === "error");
-    assert(!lsErr, `lead socket error: ${lsErr && brief(lsErr)}`);
-    log(`createJobBySig tx ${funded.tx} → job ${funded.jobId}${funded.reconciled ? " (reconciled)" : ""}`);
-    tachiTxs.push({ what: `createJobBySig (job ${funded.jobId})`, hash: String(funded.tx) });
-    assert(started.jobId === funded.jobId && started.target === TARGET, "job.started does not match");
-    record.jobId = funded.jobId;
-    return String(funded.jobId);
-  });
-
-  // Late joiner #1: what a reload right after funding sees.
-  await step("late joiner right after funding: catch-up history in order", async (log) => {
-    const late = await open("late-joiner-1");
-    const types = late.snapshot.history.map((e) => e.type);
-    log(`history: ${types.filter((t) => t !== "agent.thinking").join(" → ")}`);
-    assertOrder(types, ["lead.invited", "job.funded", "job.started"]);
-    late.close();
-  });
-
-  const balancesBefore = await step("Tachi balances before payout", async (log) => {
-    const platform = await tachi.platform();
-    const who = { platform, steerer: S, lead: L, agentOwner: agent.owner as Address };
-    const out: Record<string, bigint> = {};
-    for (const [k, a] of Object.entries(who)) {
-      out[k] = await tachi.balance(a);
-      log(`${k} ${a}: ${formatUnits(out[k]!, USD_DECIMALS)} tUSD`);
-    }
-    return { who, out };
-  });
-
-  // 4. Steerer applies (room page: [Request to steer] → apply).
   const ss = await open("steerer", S);
+  // Steerer applies (room page: [Request to steer] → apply).
   await step("steerer applies (apply) → apply.received", async (log) => {
     const role = viewerRole(ss.snapshot, await viewerEns(c, room, S, skill), S);
     assert(role === "certified", `steerer's role before applying is ${role}`);
@@ -464,7 +427,7 @@ async function journey() {
     seen(cs, from, log);
   });
 
-  // 5. Client hands off (LeadControls: [Hand decisions to <lead>] = grant ROLE_REGISTRAR).
+  // Client hands off (LeadControls: [Hand decisions to <lead>] = grant ROLE_REGISTRAR).
   await step("client hands decisions to the lead (ROLE_REGISTRAR on the member registry)", async (log) => {
     const hashes = await sendTxs(client, SEPOLIA_CHAIN_ID, [await handOffTx(room, L, c)], c);
     log(`grantRoles ${SEPOLIA_TX(hashes[0]!)}`);
@@ -478,7 +441,7 @@ async function journey() {
     log("lead holds the registrar role");
   });
 
-  // 6. Lead approves (Inbox: [Approve] → member mint txs → member.added).
+  // Lead approves (Inbox: [Approve] → member mint txs → member.added).
   await step(`lead approves ${certs.steerer} (member mint txs + member.added) → member.approved`, async (log) => {
     const txs = await memberMintTxs(room, certs.steerer, S, L, c);
     const hashes = await sendTxs(lead, SEPOLIA_CHAIN_ID, txs, c);
@@ -503,13 +466,53 @@ async function journey() {
     log(`member name ${record.member} resolves to the steerer; role = steerer`);
   });
 
-  // 7. Steer (SteerBox: signSteer → steer) → steer.confirmed + finding.proven (LLM + forge PoC).
-  const finding = await step(`steerer steers "${STEER_TEXT}" → steer.confirmed + finding.proven`, async (log) => {
+  const balancesBefore = await step("Tachi balances before payout", async (log) => {
+    const platform = await tachi.platform();
+    const who = { platform, steerer: S, lead: L, agentOwner: agent.owner as Address };
+    const out: Record<string, bigint> = {};
+    for (const [k, a] of Object.entries(who)) {
+      out[k] = await tachi.balance(a);
+      log(`${k} ${a}: ${formatUnits(out[k]!, USD_DECIMALS)} tUSD`);
+    }
+    return { who, out };
+  });
+
+  // 4. Lead accepts (room page Inbox: [Accept] → lead.accept) → job.funded (createJobBySig on Tachi).
+  const jobId = await step("lead accepts (lead.accept) → job.funded on Tachi → job.started", async (log) => {
+    const role = viewerRole(ls.snapshot, await viewerEns(c, room, L, skill), L);
+    assert(role === "lead", `lead's role is ${role}`);
+    assert(ls.snapshot.pending, "no pending draft in the room state");
+    const m = leadAccept(ls.snapshot);
+    const from = cs.cursor;
+    const lfrom = ls.cursor;
+    ls.send({ type: "lead.accept", leadSig: await signer.lead.signAcceptLead(m), leadNonce: m.nonce, leadExpiry: m.expiry });
+    const funded = await cs.waitFor("job.funded", from, (e) => e.type === "job.funded", 240_000, (e) => e.type === "relay.failed");
+    const started = await cs.waitFor("job.started", from, (e) => e.type === "job.started", 30_000);
+    seen(cs, from, log);
+    const lsErr = ls.events.slice(lfrom).find((e) => e.type === "error");
+    assert(!lsErr, `lead socket error: ${lsErr && brief(lsErr)}`);
+    log(`createJobBySig tx ${funded.tx} → job ${funded.jobId}${funded.reconciled ? " (reconciled)" : ""}`);
+    tachiTxs.push({ what: `createJobBySig (job ${funded.jobId})`, hash: String(funded.tx) });
+    assert(started.jobId === funded.jobId && started.target === TARGET, "job.started does not match");
+    record.jobId = funded.jobId;
+    return String(funded.jobId);
+  });
+
+  // 5. Steer (SteerBox: signSteer → steer) → steer.confirmed + finding.proven (LLM + forge PoC).
+  const finding = await step(`steerer steers "${STEER_TEXT}" → steer.confirmed + finding.proven (creditable)`, async (log) => {
+    let lastSteer = 0;
     for (let attempt = 1; attempt <= 3; attempt++) {
+      const wait = lastSteer + 31_000 - Date.now(); // the server allows one steer per member per 30 s
+      if (wait > 0) await sleep(wait);
+      lastSteer = Date.now();
       const from = cs.cursor;
       const steer = await signer.steerer.signSteer(room, BigInt(jobId), STEER_TEXT, randomNonce(), certs.steerer);
+      const sfrom = ss.cursor;
       ss.send({ type: "steer", steer });
-      await cs.waitFor("steer.received", from, (e) => e.type === "steer.received" && e.by === certs.steerer, 30_000, (e) => e.type === "steer.blocked");
+      await Promise.race([
+        cs.waitFor("steer.received", from, (e) => e.type === "steer.received" && e.by === certs.steerer, 30_000),
+        ss.waitFor("steer.received", sfrom, () => false, 30_000, (e) => e.type === "steer.blocked"),
+      ]);
       const verdict = await cs.waitFor(
         "steer verdict",
         from,
@@ -526,8 +529,11 @@ async function journey() {
       log(`attempt ${attempt}: ${verdict.type}: ${String(verdict.claim)} (${String(verdict.explanation)})`);
       if (verdict.type === "steer.confirmed") {
         const f = await cs.waitFor("finding.proven via steer", from, (e) => e.type === "finding.proven" && e.via === certs.steerer, 60_000);
-        await cs.waitFor("playbook.lesson", from, (e) => e.type === "playbook.lesson" && e.from === certs.steerer, 60_000).catch(() => log("no playbook.lesson event (non-fatal)"));
         seen(cs, from, log);
+        assert(typeof f.id === "string", "finding.proven has no id");
+        assert(!f.duplicateOf, `the agent had already proven this on its own (${String(f.duplicateOf)}): not creditable`);
+        await cs.waitFor("playbook.lesson", from, (e) => e.type === "playbook.lesson" && e.from === certs.steerer, 60_000).catch(() => log("no playbook.lesson event (non-fatal)"));
+        log(`finding ${f.id}: "${String(f.title)}" (${String(f.severity)}, fn ${String(f.fn)})`);
         return f;
       }
       seen(cs, from, log);
@@ -535,14 +541,14 @@ async function journey() {
     }
     throw new Fail("the steer was not confirmed after 3 attempts");
   });
-  record.finding = { title: finding.title, severity: finding.severity };
+  record.finding = { id: finding.id, title: finding.title, severity: finding.severity };
 
-  // Late joiner #2: a reload mid-job, before the payout.
+  // Late joiner: a reload mid-job, before the payout.
   await step("late joiner mid-job (before payout): catch-up history in order", async (log) => {
-    const late = await open("late-joiner-2");
+    const late = await open("late-joiner");
     const types = late.snapshot.history.map((e) => e.type);
     log(`history (agent.thinking omitted): ${types.filter((t) => t !== "agent.thinking").join(" → ")}`);
-    assertOrder(types, ["lead.invited", "job.funded", "job.started", "apply.received", "member.approved", "steer.received", "steer.confirmed", "finding.proven"]);
+    assertOrder(types, ["lead.invited", "apply.received", "member.approved", "job.funded", "job.started", "steer.received", "steer.confirmed", "finding.proven"]);
     const live = late.snapshot;
     assert(live.jobId === jobId && same(live.evaluator, L) && same(live.client, C), "catch-up state: wrong job/lead/client");
     assert(live.applications.some((a) => a.certName === certs.steerer && a.status === "approved"), "catch-up state: steerer not approved");
@@ -550,13 +556,18 @@ async function journey() {
     late.close();
   });
 
-  // 8. Lead credits 3 (Inbox: credit buttons) → steer.credited → guild.score on Sepolia.
-  await step(`lead credits ${CREDIT_POINTS} → steer.credited → score.updated → guild.score = ${scoreBefore + CREDIT_POINTS} on Sepolia`, async (log) => {
+  // 6. Lead credits 3 for that finding (Inbox: credit buttons) → steer.credited → guild.score on Sepolia.
+  await step(`lead credits ${CREDIT_POINTS} for finding ${String(finding.id)} → steer.credited → score.updated → guild.score = ${scoreBefore + CREDIT_POINTS} on Sepolia`, async (log) => {
     log(`finding "${finding.title}" severity ${finding.severity} (the inbox suggests ${pointsFor(String(finding.severity))} points)`);
     const m = creditMsg(jobId, S, CREDIT_POINTS);
     const from = cs.cursor;
-    ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m) });
-    const credited = await cs.waitFor("steer.credited", from, (e) => e.type === "steer.credited", 240_000, isError);
+    const lfrom = ls.cursor;
+    ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: String(finding.id) });
+    const credited = await Promise.race([
+      cs.waitFor("steer.credited", from, (e) => e.type === "steer.credited", 240_000, isError),
+      ls.waitFor("steer.credited", lfrom, () => false, 240_000, (e) => e.type === "error"),
+    ]);
+    assert(credited.findingId === finding.id, `steer.credited names finding ${String(credited.findingId)}`);
     tachiTxs.push({ what: `creditBySig (${CREDIT_POINTS} points to ${certs.steerer})`, hash: String(credited.tx) });
     const scored = await cs.waitFor("score.updated", from, (e) => e.type === "score.updated" || e.type === "score.failed", 240_000);
     seen(cs, from, log);
@@ -567,11 +578,27 @@ async function journey() {
       if (cert?.score !== scoreBefore + CREDIT_POINTS) throw new Error(`guild.score reads ${cert?.score}`);
       return cert.score;
     }, log);
-    log(`creditBySig tx ${credited.tx}; ${certs.steerer} guild.score reads "${read}" on Sepolia`);
+    log(`creditBySig tx ${credited.tx}; ${certs.steerer} guild.score reads "${read}" on Sepolia (written by the scorer wallet)`);
     record.score = read;
   });
 
-  // 9. Lead approves the payout (Inbox: [Approve payout] → release) → job.approved; balances vs split.
+  // 7. The same finding can't be credited twice (a fresh signature, same finding id).
+  await step(`a second credit for finding ${String(finding.id)} is refused (nothing relayed, score unchanged)`, async (log) => {
+    const m = creditMsg(jobId, S, 1);
+    const from = cs.cursor;
+    const lfrom = ls.cursor;
+    ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: String(finding.id) });
+    const err = await ls.waitFor("credit refusal", lfrom, (e) => e.type === "error", 30_000);
+    log(`lead socket: error "${String(err.message)}"`);
+    assert(/already credited/.test(String(err.message)), `unexpected refusal: ${String(err.message)}`);
+    await sleep(5000);
+    assert(!cs.events.slice(from).some((e) => e.type === "steer.credited" || e.type === "score.updated"), "a second credit went through");
+    const cert = await readCertification(c, certs.steerer, S);
+    assert(cert?.score === scoreBefore + CREDIT_POINTS, `guild.score changed to ${cert?.score}`);
+    log(`no steer.credited, guild.score still ${cert.score}`);
+  });
+
+  // 8. Lead approves the payout (Inbox: [Approve payout] → release) → job.approved; balances vs split.
   await step("lead approves the payout (release) → job.approved; Tachi balances match the split", async (log) => {
     const m = releaseMsg(jobId, true);
     const from = cs.cursor;

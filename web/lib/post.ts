@@ -135,7 +135,7 @@ export async function draftJob(
 // ---- room server ----
 
 export type AgentEntry = { agentId: bigint; owner: Address; ensName: string; capability: string; endpoint: string };
-export type RoomStatus = "awaiting-lead" | "expired" | "in-progress" | "approved" | "rejected" | "open";
+export type RoomStatus = "awaiting-lead" | "expired" | "in-progress" | "approved" | "rejected" | "refunded" | "open";
 export type RoomCard = { name: string; target?: string; client: Address; lead?: Address; reward?: bigint; status: RoomStatus; jobId?: string };
 
 export const fetchTargets = () => getJson<string[]>("/targets");

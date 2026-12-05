@@ -66,7 +66,7 @@ export function liveRoom(s: RoomSnapshot, events: ServerEvent[]): RoomSnapshot {
       case "lead.invited": r.client = e.client; r.evaluator = e.lead; break;
       case "job.funded": r.pending = undefined; break;
       case "job.started": r.jobId = e.jobId; r.target = e.target; break;
-      case "job.approved": case "job.rejected": r.jobId = undefined; r.leadOffers = []; break;
+      case "job.approved": case "job.rejected": case "job.refunded": r.jobId = undefined; r.leadOffers = []; break;
       case "lead.changed": r.evaluator = e.lead; r.leadOffers = []; break;
       case "lead.offered":
         r.leadOffers = [...(r.leadOffers ?? []).filter((o) => !same(o.lead, e.lead)), { lead: e.lead, accept: e.accept, leadSig: e.leadSig, at: e.at }];

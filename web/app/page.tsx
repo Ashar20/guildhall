@@ -11,6 +11,7 @@ const STATUS: Record<RoomStatus, string> = {
   "in-progress": "In progress",
   approved: "Paid out",
   rejected: "Rejected",
+  refunded: "Refunded",
   open: "Open",
 };
 

@@ -59,6 +59,8 @@ export interface EscrowRelay {
   setEvaluator(c: SetEvaluatorCall): Promise<{ tx: string }>;
   credit(c: Credit, sig: Hex): Promise<{ tx: string }>;
   release(r: Release, sig: Hex): Promise<{ tx: string }>;
+  /** GuildEscrow.refundExpired(jobId): permissionless after the deadline; the fee goes back to the job's client. */
+  refundExpired(jobId: bigint): Promise<{ tx: string }>;
   /** TestUSD faucet (platform key). */
   mint(to: Address, amount: bigint): Promise<{ tx: string }>;
   /** What a client needs to sign a TestUSD permit for createJobBySig: the token, the spender (GuildEscrow) and token.nonces(owner). */
@@ -77,6 +79,7 @@ export type FakeRelayCall =
   | { action: "setEvaluator"; c: SetEvaluatorCall }
   | { action: "credit"; c: Credit; sig: Hex }
   | { action: "release"; r: Release; sig: Hex }
+  | { action: "refund"; jobId: bigint }
   | { action: "mint"; to: Address; amount: bigint };
 
 /**
@@ -129,6 +132,11 @@ export function fakeRelay(opts: { fail?: RelayReason } = {}) {
     },
     async release(r: Release, sig: Hex) {
       calls.push({ action: "release", r, sig });
+      check();
+      return { tx: tx() };
+    },
+    async refundExpired(jobId: bigint) {
+      calls.push({ action: "refund", jobId });
       check();
       return { tx: tx() };
     },

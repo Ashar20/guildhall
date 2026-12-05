@@ -1,0 +1,56 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { checkConfig, UNUSED_SECRETS } from "../src/config.js";
+
+const FULL = {
+  TACHI_RPC_URL: "https://tachi.test", TACHI_RELAY_KEY: "k", ESCROW_RELAY_ADDRESS: "0x0000000000000000000000000000000000000001",
+  SCORER_KEY: "k", SEPOLIA_RPC_URL: "https://sepolia.test",
+  AGENT_REGISTRY_ADDRESS: "0x0000000000000000000000000000000000000002", AGENT_REGISTRY_FROM_HEIGHT: "1",
+  ANTHROPIC_API_KEY: "k",
+};
+
+test("a partial config refuses to start unless ALLOW_FAKE=1", () => {
+  assert.deepEqual(checkConfig(FULL).fake, []);
+  const { SCORER_KEY: _s, ...noScorer } = FULL;
+  assert.throws(() => checkConfig(noScorer), /refusing to start with fake scores: missing SCORER_KEY/);
+  const { TACHI_RELAY_KEY: _t, ...noRelay } = FULL;
+  assert.throws(() => checkConfig({ ...noRelay, DEPLOYER_KEY: "k" }), /fake relay/);
+  assert.deepEqual(checkConfig({ ...noScorer, ALLOW_FAKE: "1" }).fake, ["scores"]);
+  assert.throws(() => checkConfig({ ...FULL, SCORER_KEY: "  " }), /SCORER_KEY/);
+});
+
+test("the server never needs the deployer, platform, agent-owner or e2e keys", () => {
+  for (const k of ["DEPLOYER_KEY", "PLATFORM_KEY", "AGENT_OWNER_KEY", "E2E_CLIENT_KEY"]) assert.ok(UNUSED_SECRETS.test(k), k);
+  for (const k of ["SCORER_KEY", "TACHI_RELAY_KEY", "ANTHROPIC_API_KEY"]) assert.ok(!UNUSED_SECRETS.test(k), k);
+});
+
+/** Starts agent/src/server.ts with exactly `env` (plus PATH/HOME); resolves with its exit code and output. */
+function boot(env: Record<string, string>, ms = 20_000): Promise<{ code: number | null; out: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--import", "tsx", path.join(import.meta.dirname, "../src/server.ts")], {
+      env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env },
+      cwd: path.join(import.meta.dirname, ".."),
+    });
+    let out = "";
+    child.stdout.on("data", (d) => { out += d; if (/room server on :/.test(out)) child.kill(); });
+    child.stderr.on("data", (d) => { out += d; });
+    const t = setTimeout(() => child.kill(), ms);
+    child.on("exit", (code) => { clearTimeout(t); resolve({ code, out }); });
+  });
+}
+
+test("server.ts exits at startup on a partial config, and boots with ALLOW_FAKE=1", { timeout: 60_000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "cfg-"));
+  const base = { PORT: "0", ROOM_STORE_FILE: path.join(dir, "rooms.json"), SEPOLIA_RPC_URL: "http://127.0.0.1:9" };
+  const bad = await boot({ ...base, DEPLOYER_KEY: `0x${"11".repeat(32)}` });
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.out, /refusing to start with fake/);
+  assert.match(bad.out, /DEPLOYER_KEY is not used by the room server/);
+  const ok = await boot({ ...base, ALLOW_FAKE: "1" });
+  assert.match(ok.out, /escrow relay: FAKE \(ALLOW_FAKE=1\)/);
+  assert.match(ok.out, /Guildhall room server on :/);
+});

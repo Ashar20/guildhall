@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useParams, useSearchParams } from "next/navigation";
 import { formatUnits } from "viem";
 import { useAccount } from "wagmi";
+import type { ServerEvent } from "@guildhall/steer";
 import { readRoom, type RoomRules } from "@guildhall/ens";
 import { WalletBar } from "../../components/WalletBar";
 import { Identity } from "../../components/Identity";
@@ -25,10 +26,14 @@ import { MESSAGE_TTL_S, draftExpired, expiryIn } from "../../lib/room-actions";
 
 const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message;
 
-function status(r: RoomSnapshot): string {
+/** Same words as the home list (app/page.tsx STATUS) for a closed job. */
+const CLOSED: Record<string, string> = { "job.approved": "Paid out", "job.rejected": "Rejected", "job.refunded": "Refunded" };
+
+function status(r: RoomSnapshot, feed: ServerEvent[]): string {
   if (r.pending) return draftExpired(r.pending) ? "This task expired before the lead accepted" : "Waiting for the lead";
   if (r.jobId) return r.paused ? "Paused" : "In progress";
-  return "No job running";
+  const last = [...feed].reverse().find((e) => e.type in CLOSED);
+  return last ? CLOSED[last.type]! : "No job running";
 }
 
 export default function RoomPage() {
@@ -92,7 +97,7 @@ export default function RoomPage() {
       {!live ? <p>Loading the room…</p> : (
         <>
           <p>
-            <RoleBadge role={role} /> · <span>{status(live)}</span>
+            <RoleBadge role={role} /> · <span>{status(live, feed)}</span>
             {live.reward !== undefined && <> · {formatUnits(live.reward, USD_DECIMALS)} tUSD</>}
           </p>
           {live.client && <p>Client <Identity address={live.client} />{live.evaluator && <> · Lead <Identity address={live.evaluator} /></>}</p>}

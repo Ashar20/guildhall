@@ -51,7 +51,9 @@ contract GuildEscrow {
     event JobClosed(uint256 indexed jobId, Status status);
 
     error NotEvaluator();
-    error NotClient(); // also: deadline not reached
+    error NotClient();
+    error NotExpired();
+    error BadPoints();
     error BadStatus();
     error RoleConflict();
     error TooManySteerers();
@@ -118,12 +120,13 @@ contract GuildEscrow {
         emit JobCreated(jobId, client, agentOwner, evaluator, amount, roomNode);
     }
 
-    /// @notice Evaluator credits points to a steerer whose steer was accepted.
+    /// @notice Evaluator credits 1-3 points to a steerer whose steer was accepted (one call per proven steer).
     function creditSteer(uint256 jobId, address steerer, uint32 points) external {
         Job storage j = jobs[jobId];
         if (_sender() != j.evaluator) revert NotEvaluator();
         if (j.status != Status.Open) revert BadStatus();
         if (steerer == j.client || steerer == j.agentOwner || steerer == j.evaluator) revert RoleConflict();
+        if (points == 0 || points > 3) revert BadPoints();
 
         if (pointsOf[jobId][steerer] == 0) {
             if (steerers[jobId].length >= MAX_STEERERS) revert TooManySteerers();
@@ -209,10 +212,12 @@ contract GuildEscrow {
         emit JobClosed(jobId, Status.Rejected);
     }
 
-    /// @notice If nobody evaluates before the deadline, the client takes the fee back.
+    /// @notice If nobody evaluates before the deadline, the fee goes back to the client. Anyone may
+    ///         call it (the room server relays it): the funds can only go to j.client, so a client
+    ///         without a Tachi key can't be stranded.
     function refundExpired(uint256 jobId) external {
         Job storage j = jobs[jobId];
-        if (msg.sender != j.client || block.timestamp < j.deadline) revert NotClient();
+        if (block.timestamp < j.deadline) revert NotExpired();
         _refund(jobId, j);
     }
 

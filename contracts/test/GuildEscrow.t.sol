@@ -92,6 +92,41 @@ contract GuildEscrowTest is Test {
         assertEq(usd.balanceOf(client), 100e6);
     }
 
+    function test_anyoneCanRefundAfterDeadlineAndOnlyTheClientGetsPaid() public {
+        uint256 id = _job(20e6);
+        vm.prank(bob); // a stranger (e.g. the room server's relay key) before the deadline
+        vm.expectRevert(GuildEscrow.NotExpired.selector);
+        escrow.refundExpired(id);
+
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(bob);
+        escrow.refundExpired(id);
+        assertEq(usd.balanceOf(client), 100e6, "the fee went back to the client");
+        assertEq(usd.balanceOf(bob), 0);
+        assertEq(usd.balanceOf(address(escrow)), 0);
+
+        vm.prank(bob);
+        vm.expectRevert(GuildEscrow.BadStatus.selector);
+        escrow.refundExpired(id);
+    }
+
+    function test_revert_refundOfUnknownJob() public {
+        vm.expectRevert(GuildEscrow.BadStatus.selector);
+        escrow.refundExpired(42);
+    }
+
+    function test_revert_creditPointsOutsideOneToThree() public {
+        uint256 id = _job(20e6);
+        vm.startPrank(evaluator);
+        vm.expectRevert(GuildEscrow.BadPoints.selector);
+        escrow.creditSteer(id, alice, 0);
+        vm.expectRevert(GuildEscrow.BadPoints.selector);
+        escrow.creditSteer(id, alice, 4);
+        escrow.creditSteer(id, alice, 3);
+        vm.stopPrank();
+        assertEq(escrow.pointsOf(id, alice), 3);
+    }
+
     function test_feedbackOnlyFromParties() public {
         vm.prank(agentOwner);
         uint256 agentId = registry.register(bytes32(uint256(1)), "audit.agents.guildhall.eth", "security-review", "https://agent.example/a2a");
