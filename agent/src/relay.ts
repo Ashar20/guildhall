@@ -3,8 +3,8 @@
  * The server checks each signature before relaying, but the contract re-checks everything:
  * the relayer delivers, it never decides.
  *
- * The real implementation (Tachi SDK: build → sign → send → poll receipt) waits on the Tachi
- * spike (plan Task 2); `fakeRelay` stands in for tests and local runs.
+ * The real implementation is `tachiRelay` (./tachi-relay.ts: simulate → build → sign → send → poll
+ * receipt); `fakeRelay` stands in for tests and local runs.
  */
 import { keccak256, toHex, type Address, type Hex } from "viem";
 import type { Credit, Release } from "@guildhall/steer";
@@ -36,6 +36,12 @@ export type SetEvaluatorCall = {
   leadSig: Hex;
 };
 
+/**
+ * Nonces: GuildEscrowRelay keeps ONE nonce space per signer, shared by every message type
+ * (CreateJob, AcceptLead, SetEvaluator, Credit, Release) and every job. Signers must never reuse a
+ * nonce across messages: generate a random 256-bit nonce per signature (web: crypto.getRandomValues).
+ * Reconciliation after a timeout relies on this, plus a check of the message's on-chain effect.
+ */
 export interface EscrowRelay {
   /** createJobBySig(req, clientSig, permit, leadSig, leadNonce, leadExpiry); jobId from the JobCreated event. */
   createJob(p: PendingJob, leadSig: Hex, leadNonce: bigint, leadExpiry: bigint): Promise<{ jobId: bigint; tx: string }>;

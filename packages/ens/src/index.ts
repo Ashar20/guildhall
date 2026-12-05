@@ -177,3 +177,6 @@ export function cached<T>(ttlMs: number, fn: (key: string) => Promise<T>) {
   };
   return Object.assign(get, { invalidate: (key: string) => void m.delete(key) });
 }
+
+// ENSv2 write side (calldata builders, addresses, roles) and registry reads.
+export * from "./v2.js";

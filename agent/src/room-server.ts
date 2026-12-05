@@ -5,7 +5,8 @@
  *   GET  /rooms/<ens-name>/state  RoomState for catch-up: history, applications, pending, paused, presence
  *   POST /jobs { room, jobId, target }   start an audit (target must be in GET /targets)
  *   POST /jobs/draft { room, req, clientSig, permit, client? }   a client's signed CreateJob + permit;
- *                                 stored as `pending` until the named lead accepts (event lead.invited)
+ *                                 stored as `pending` until the named lead accepts (event lead.invited).
+ *                                 The signer must own the room name in ENS (ENSv2 registry holder).
  *   WS   /rooms/<ens-name>        live feed; ClientMsg in, ServerEvent out (see @guildhall/steer room.ts)
  *
  * Escrow decisions (lead.accept, credit, release, lead.change) are signed by users and relayed to
@@ -25,7 +26,7 @@ import type { AddressInfo } from "node:net";
 import { WebSocketServer, WebSocket } from "ws";
 import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient } from "viem";
 import { namehash, normalize } from "viem/ens";
-import { CERT_PARENT, cached, isMember, meets, memberName, readCertification, readRoom, roleIn, type RoomRules } from "@guildhall/ens";
+import { CERT_PARENT, cached, isMember, meets, memberName, nameOwner, readCertification, readRoom, roleIn, type RoomRules } from "@guildhall/ens";
 import {
   escrowDomain,
   memoryNonceStore,
@@ -561,6 +562,17 @@ export function createRoomServer(deps: RoomServerDeps) {
     }
     if (body.client !== undefined && !same(client, body.client as string)) return json(res, 400, { error: "bad client signature" });
     if (same(client, job.evaluator)) return json(res, 400, { error: "the client cannot be the lead" });
+
+    // Only the room's ENS owner may post its job; otherwise anyone could claim an unclaimed room.
+    // Read fresh (the client may have just minted the room), and refuse when ownership is unknown.
+    let owner: Address | null;
+    try {
+      owner = await nameOwner(room, ens);
+    } catch (e) {
+      console.error(`owner lookup for ${room} failed:`, e);
+      return json(res, 502, { error: "could not read the room's ENS owner" });
+    }
+    if (!owner || !same(owner, client)) return json(res, 403, { error: "the client does not own this room name" });
 
     rules.invalidate(room); // the client may have just set guild.target
     const target = (await rules(room)).target;

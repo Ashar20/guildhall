@@ -7,7 +7,8 @@
     "typecheck": "tsc -b && npm run typecheck -w web",
     "agent": "tsc -b && npm run dev -w agent",
     "contracts:test": "cd contracts && forge test -vv",
-    "test": "npm test --workspaces --if-present"
+    "test": "npm test --workspaces --if-present",
+    "spike:ens": "node --env-file=.env --import tsx scripts/spike/ens-v2.ts"
   },
   "devDependencies": {
     "typescript": "^5.6.0",

@@ -48,11 +48,20 @@ function fakeEns() {
     [`${ROOM}|guild.steer`, "certified:security"],
     [`${ROOM}|guild.target`, TARGET],
   ]);
+  // ENSv2 ownership: the rooms registry holds <slug>.rooms.guildhall.eth; findOwner(label) is its holder.
+  const owners = new Map<string, Address>([["demo", client.address]]);
+  const reg = { down: false };
   const c = {
     getEnsAddress: async () => null,
     getEnsText: async ({ name, key }: { name: string; key: string }) => text.get(`${name}|${key}`) ?? null,
+    readContract: async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
+      if (reg.down) throw new Error("sepolia rpc down");
+      if (functionName === "findParentRegistry") return "0x00000000000000000000000000000000000000a1";
+      if (functionName === "findOwner") return owners.get(args[0] as string) ?? "0x0000000000000000000000000000000000000000";
+      throw new Error(`fakeEns: unexpected ${functionName}`);
+    },
   } as unknown as PublicClient;
-  return { c, text };
+  return { c, text, owners, reg };
 }
 
 type Ev = { type: string; [k: string]: unknown };
@@ -160,6 +169,27 @@ test("a draft with a bad client signature is refused with 400", async () => {
   assert.equal((await post({ ...other, client: client.address })).status, 400);
   assert.equal(store.room(ROOM).pending, undefined);
   assert.equal(store.room(ROOM).history.some((e) => e.type === "lead.invited"), false);
+});
+
+test("a draft is accepted only from the wallet that owns the room name in ENS", async () => {
+  // rando signs a valid draft for a room the client owns: refused, the room stays unclaimed
+  const res = await post(await draft({}, rando));
+  assert.equal(res.status, 403);
+  assert.match(String(((await res.json()) as { error: string }).error), /own/);
+  assert.equal(store.room(ROOM).pending, undefined);
+  assert.equal(store.room(ROOM).client, undefined);
+
+  ens.owners.delete("demo"); // unregistered room name
+  assert.equal((await post(await draft())).status, 403);
+
+  ens.reg.down = true; // ownership unknown: refuse, don't guess
+  assert.equal((await post(await draft())).status, 502);
+  ens.reg.down = false;
+
+  ens.owners.set("demo", client.address);
+  const ok = await post(await draft());
+  assert.equal(ok.status, 202);
+  assert.equal(store.room(ROOM).client, client.address);
 });
 
 test("a draft for another room's node, or for a room without a demo target, is refused", async () => {
