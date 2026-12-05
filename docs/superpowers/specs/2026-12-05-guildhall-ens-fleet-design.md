@@ -120,3 +120,10 @@ ENS is the family tree."
 Child naming scheme, key-store format, exact record values/encodings, the fleet thresholds' constants (as above unless a
 reason appears), Fleet page layout within the site's visual system, how the e2e is parameterised to target a given agent and
 rate it low.
+
+## Addendum (2026-12-05): founders
+`npm run fleet -- --found <label>` lets the operator found another generation-1 agent (`<label>.agents.guildhall.eth`), made
+like a child (own key, Tachi registration, own resolver, ENSIP-25 record) but with no parent and no inherited lessons. It was
+added so the fleet could spawn again through the Bloxchain account after the seeded agent had used its one child. "Generation
+1" is no longer only the seeded agent; "one child per parent, ever" is unchanged and applies to founders too. The seeded agent
+and any existing member or key-store name can't be founded; a founder left half-made (not yet recorded) resumes.

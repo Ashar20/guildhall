@@ -32,6 +32,7 @@ import { TACHI_CHAIN_ID, type AgentProfile } from "@guildhall/ens";
 import { fakeScores, type FakeScores } from "../src/scores.js";
 import type { Lesson } from "../src/playbook.js";
 import { fakeAgentRecords, type FakeAgentRecords } from "../src/agent-records.js";
+import type { FleetAccountView } from "../src/fleet-account.js";
 import type { AgentDirectory, AgentEntry } from "../src/agents.js";
 
 const ROOM = "demo.rooms.guildhall.eth";
@@ -201,13 +202,13 @@ const registrationRecord = async (name: string, agentId: bigint) => {
 let agentCalls: { jobId: string; agentName?: string | undefined }[];
 let records: FakeAgentRecords;
 
-async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean; registry?: boolean; faucet?: { cooldownMs?: number; perHour?: number }; now?: () => number; playbook?: () => Promise<Lesson[]>; agentRecords?: FakeAgentRecords | undefined } = {}) {
+async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean; registry?: boolean; faucet?: { cooldownMs?: number; perHour?: number }; now?: () => number; playbook?: () => Promise<Lesson[]>; agentRecords?: FakeAgentRecords | undefined; fleetAccount?: () => Promise<FleetAccountView> } = {}) {
   srv = createRoomServer({
     ens: ens.c, store, agent, scores, faucet: deps.faucet, now: deps.now, playbook: deps.playbook, steerIntervalMs: 0,
     relay: "relay" in deps ? deps.relay : relay,
     escrow: deps.escrow === false ? undefined : { relay: RELAY, salt: TACHI_SALT, chainId: 11155111 },
     registry: deps.registry === false ? undefined : { address: REGISTRY, salt: TACHI_SALT, chainId: 11155111 },
-    agents: directory, profiles, registrationRecord,
+    agents: directory, profiles, registrationRecord, fleetAccount: deps.fleetAccount,
     agentRecords: "agentRecords" in deps ? deps.agentRecords : records,
   });
   port = await srv.listen(0);
@@ -1605,4 +1606,42 @@ test("feedback on a job finished before agentName was recorded writes no record 
   assert.equal(f.reason, "the finished job has no recorded agent name");
   assert.equal(records.writes.filter(([, recs]) => recs[0]![0] === "guild.rating").length, 0);
   w.ws.close();
+});
+
+const ACCOUNT_VIEW: FleetAccountView = {
+  address: "0x20E5e5a149cB6cae7AC714a313ed16E1D70E264f", owner: agentOwner, broadcasters: [rando.address],
+  bot: lead.address, timeLockSec: 86_400, balance: 5_000_000_000_000_000n, whitelisted: 2,
+  held: [{ txId: 7n, to: rando.address, value: 2_000_000_000_000_000n, releaseTime: 1_800_000_000n }],
+};
+
+test("GET /fleet/account answers the view with bigints as 123n and caches it for 30 s", async () => {
+  await srv.close();
+  let reads = 0;
+  await start({ fleetAccount: async () => { reads++; return ACCOUNT_VIEW; } });
+  const r = await get("/fleet/account");
+  assert.equal(r.status, 200);
+  const body = (await r.json()) as any;
+  assert.equal(body.address, ACCOUNT_VIEW.address);
+  assert.equal(body.timeLockSec, 86_400);
+  assert.equal(body.balance, "5000000000000000n");
+  assert.equal(body.whitelisted, 2);
+  assert.deepEqual(body.held, [{ txId: "7n", to: rando.address, value: "2000000000000000n", releaseTime: "1800000000n" }]);
+  assert.equal((await get("/fleet/account")).status, 200);
+  assert.equal(reads, 1, "second request served from the 30 s cache");
+});
+
+test("GET /fleet/account answers 404 without a fleet account, and /fleet is unaffected", async () => {
+  const r = await get("/fleet/account");
+  assert.equal(r.status, 404);
+  assert.deepEqual(await r.json(), { error: "no fleet account configured" });
+  assert.equal((await get("/fleet")).status, 200);
+});
+
+test("GET /fleet/account answers 502 when the read fails, and /fleet is unaffected", async () => {
+  await srv.close();
+  await start({ fleetAccount: async () => { throw new Error("rpc down"); } });
+  const r = await get("/fleet/account");
+  assert.equal(r.status, 502);
+  assert.deepEqual(await r.json(), { error: "could not read the fleet account" });
+  assert.equal((await get("/fleet")).status, 200);
 });

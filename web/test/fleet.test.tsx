@@ -23,6 +23,7 @@ const CHILD = { ...base, agentId: "2n", ensName: "audit-2.agents.guildhall.eth",
 
 beforeEach(() => {
   fetchMock.mockReset();
+  account = reply(404, { error: "no fleet account configured" });
   vi.stubGlobal("fetch", fetchMock);
   delete process.env.NEXT_PUBLIC_TACHI_EXPLORER;
   const a = "0x00000000000000000000000000000000000000a1";
@@ -35,12 +36,23 @@ beforeEach(() => {
 
 const TOKEN = "0x00000000000000000000000000000000000000d1";
 /** GET /fleet answers `fleet`; GET /escrow/terms answers `terms` (a promise that never settles: still loading). */
+const ACCOUNT = "0x20E5e5a149cB6cae7AC714a313ed16E1D70E264f";
+const BOT = "0x00000000000000000000000000000000000000b0";
+const BROADCASTER = "0x00000000000000000000000000000000000000b1";
+const VIEW = {
+  address: ACCOUNT, owner: OWNER, broadcasters: [BROADCASTER], bot: BOT, timeLockSec: 86_400,
+  balance: "5000000000000000n", whitelisted: 2,
+  held: [{ txId: "3n", to: OWNER, value: "2000000000000000n", releaseTime: "1800000000n" }],
+};
+/** GET /fleet/account answer; the default is 404 (no fleet account configured). */
+let account: unknown = reply(404, { error: "no fleet account configured" });
 function serve(fleet: unknown, terms: unknown = reply(200, { token: TOKEN, platformBps: 500, steererBps: 2000 })) {
   fetchMock.mockImplementation(async (url: string) => {
     if (url.endsWith("/escrow/terms")) {
       if (terms instanceof Error) throw terms;
       return terms;
     }
+    if (url.endsWith("/fleet/account")) return account;
     if (url.endsWith("/fleet")) return fleet instanceof Error ? Promise.reject(fleet) : reply(200, fleet);
     return reply(404, { error: "no route" });
   });
@@ -135,6 +147,66 @@ describe("fleet page", () => {
     await screen.findByRole("link", { name: "audit.agents.guildhall.eth" });
     await waitFor(() => expect(fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/escrow/terms")).length).toBe(2));
     expect(card("audit.agents.guildhall.eth")).not.toHaveTextContent("Paid in tUSD");
+  });
+
+  it("shows the Bloxchain account panel: address, owner, bot, broadcaster, time-lock, balance, resolvers", async () => {
+    account = reply(200, VIEW);
+    serve([ROOT]);
+    render(<FleetPage />);
+    const panel = (await screen.findByRole("heading", { name: "Governed by a Bloxchain account" })).closest("section")!;
+    expect(within(panel).getByRole("link", { name: ACCOUNT })).toHaveAttribute("href", `https://sepolia.etherscan.io/address/${ACCOUNT}`);
+    expect(panel).toHaveTextContent(`Owner${OWNER}`);
+    expect(panel).toHaveTextContent(`Fleet bot${BOT}`);
+    expect(panel).toHaveTextContent(`Broadcaster${BROADCASTER}`);
+    expect(panel).toHaveTextContent("Time-lock1 day");
+    expect(panel).toHaveTextContent("Balance0.005 ETH");
+    expect(panel).toHaveTextContent("2 agent resolvers allowed");
+    expect(panel).toHaveTextContent("payment #3 · 0.002 ETH to audit.agents.guildhall.eth · awaiting the owner");
+  });
+
+  it("lists a held payment with the fleet name when the recipient owns an agent, else the address", async () => {
+    const other = "0x00000000000000000000000000000000000000c9";
+    account = reply(200, { ...VIEW, held: [
+      { txId: "3n", to: OWNER, value: "2000000000000000n", releaseTime: "1n" },
+      { txId: "4n", to: other, value: "2000000000000000n", releaseTime: "1n" },
+    ] });
+    serve([CHILD]);
+    render(<FleetPage />);
+    expect(await screen.findByText("payment #3 · 0.002 ETH to audit-2.agents.guildhall.eth · awaiting the owner")).toBeInTheDocument();
+    expect(screen.getByText(`payment #4 · 0.002 ETH to ${other} · awaiting the owner`)).toBeInTheDocument();
+  });
+
+  it("formats other time-locks in hours or days, and a single resolver in the singular", async () => {
+    account = reply(200, { ...VIEW, timeLockSec: 7200, whitelisted: 1 });
+    serve([ROOT]);
+    render(<FleetPage />);
+    const panel = (await screen.findByRole("heading", { name: "Governed by a Bloxchain account" })).closest("section")!;
+    expect(panel).toHaveTextContent("Time-lock2 hours");
+    expect(panel).toHaveTextContent("1 agent resolver allowed");
+  });
+
+  it("says No payments held when nothing waits", async () => {
+    account = reply(200, { ...VIEW, held: [] });
+    serve([ROOT]);
+    render(<FleetPage />);
+    expect(await screen.findByText("No payments held")).toBeInTheDocument();
+  });
+
+  it("shows no panel when no fleet account is configured (404)", async () => {
+    serve([ROOT]);
+    render(<FleetPage />);
+    await screen.findByRole("link", { name: "audit.agents.guildhall.eth" });
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/fleet/account"))).toBe(true));
+    expect(screen.queryByRole("heading", { name: "Governed by a Bloxchain account" })).toBeNull();
+    expect(screen.queryByText("Fleet account unavailable")).toBeNull();
+  });
+
+  it("says Fleet account unavailable on 502, and the fleet still shows", async () => {
+    account = reply(502, { error: "could not read the fleet account" });
+    serve([ROOT]);
+    render(<FleetPage />);
+    expect(await screen.findByText("Fleet account unavailable")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "audit.agents.guildhall.eth" })).toBeInTheDocument();
   });
 
   it("header links to /fleet", () => {

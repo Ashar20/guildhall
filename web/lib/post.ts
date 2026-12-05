@@ -167,6 +167,14 @@ export type FleetEntry = {
 };
 export const fetchFleet = () => getJson<FleetEntry[]>("/fleet");
 
+/** GET /fleet/account: the Bloxchain account governing the fleet. 404 (ServerError) when the room server has none. */
+export type FleetAccount = {
+  address: Address; owner: Address; broadcasters: Address[]; bot: Address; timeLockSec: number;
+  balance: bigint; whitelisted: number;
+  held: { txId: bigint; to: Address; value: bigint; releaseTime: bigint }[];
+};
+export const fetchFleetAccount = () => getJson<FleetAccount>("/fleet/account");
+
 /** "+75", "\u221220", "0": signed with the Unicode minus. */
 export const signed = (n: number) => `${n > 0 ? "+" : n < 0 ? "\u2212" : ""}${Math.abs(n)}`;
 

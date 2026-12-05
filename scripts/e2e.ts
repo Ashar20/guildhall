@@ -68,7 +68,7 @@ import { deployer, writeEnv } from "./lib/registrar-deploy";
 
 /** The service the client hires for: the capability the seeded agent registered with (scripts/seed.ts). */
 const CAPABILITY = process.env.E2E_CAPABILITY ?? "security-review";
-/** Generation 1, registered by seed under AGENT_OWNER_TACHI_ADDRESS (scripts/seed.ts AGENT_NAME). */
+/** The seeded generation 1, registered by seed under AGENT_OWNER_TACHI_ADDRESS (scripts/seed.ts AGENT_NAME). */
 const GEN1_AGENT = "audit.agents.guildhall.eth";
 
 const env = process.env;
@@ -373,9 +373,10 @@ async function journey() {
     log(`agent #${a.agentId} ${a.ensName} (${a.capability}) owner ${a.owner}`);
     const entry = keyEntryOf(a.ensName);
     if (entry) assert(same(a.owner, agentAddress(entry.key)), `agent owner ${a.owner} is not the key store's key for ${a.ensName}`);
-    // AGENT_OWNER_TACHI_ADDRESS (written by seed) owns generation 1 only; a child's owner is its own key.
-    const gen1 = entry ? entry.generation === 1 && !entry.parent : a.ensName.toLowerCase() === GEN1_AGENT;
-    if (gen1 && env.AGENT_OWNER_TACHI_ADDRESS) assert(same(a.owner, env.AGENT_OWNER_TACHI_ADDRESS), `agent owner ${a.owner} is not AGENT_OWNER_TACHI_ADDRESS`);
+    // AGENT_OWNER_TACHI_ADDRESS (written by seed) owns the seeded agent only; a child's or a founder's
+    // (npm run fleet -- --found) owner is its own key, checked against the key store above.
+    const seeded = a.ensName.toLowerCase() === GEN1_AGENT;
+    if (seeded && env.AGENT_OWNER_TACHI_ADDRESS) assert(same(a.owner, env.AGENT_OWNER_TACHI_ADDRESS), `agent owner ${a.owner} is not AGENT_OWNER_TACHI_ADDRESS`);
     for (const x of [C, L, S]) assert(!same(x, a.owner), `${x} is the agent owner`);
     record.agent = { id: String(a.agentId), ensName: a.ensName, owner: a.owner };
     return a;

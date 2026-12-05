@@ -28,6 +28,7 @@ import { ensScores, fakeScores, type ScoreWriter } from "./scores.js";
 import { agentDirectory, tachiLogSource, type AgentDirectory } from "./agents.js";
 import { AGENT_KEYS_FILE, loadAgentKeys } from "./agent-keys.js";
 import { ensAgentRecords, type AgentRecordWriter } from "./agent-records.js";
+import { fleetAccountReader, type FleetAccountView } from "./fleet-account.js";
 import { UNUSED_SECRETS, checkConfig } from "./config.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -113,8 +114,21 @@ console.log(adminToken ? "POST /jobs: enabled (ADMIN_TOKEN)" : "POST /jobs: disa
 const steerIntervalMs = env.STEER_INTERVAL_MS ? Number(env.STEER_INTERVAL_MS) : undefined;
 if (steerIntervalMs !== undefined && !(Number.isFinite(steerIntervalMs) && steerIntervalMs >= 0)) throw new Error("STEER_INTERVAL_MS must be a number of milliseconds");
 
+// Optional: the Bloxchain account governing the fleet (GET /fleet/account). Needs the account and the fleet bot's address.
+let fleetAccount: (() => Promise<FleetAccountView>) | undefined;
+const FLEET_ACCOUNT = env.FLEET_ACCOUNT_ADDRESS?.trim();
+const FLEET_BOT = env.FLEET_BOT_ADDRESS?.trim();
+if (FLEET_ACCOUNT && FLEET_BOT) {
+  if (!isAddress(FLEET_ACCOUNT)) throw new Error(`FLEET_ACCOUNT_ADDRESS is not an address: ${FLEET_ACCOUNT}`);
+  if (!isAddress(FLEET_BOT)) throw new Error(`FLEET_BOT_ADDRESS is not an address: ${FLEET_BOT}`);
+  fleetAccount = fleetAccountReader({ client: ens, address: getAddress(FLEET_ACCOUNT), bot: getAddress(FLEET_BOT) });
+  console.log(`fleet account: ${getAddress(FLEET_ACCOUNT)} on Sepolia, read as the fleet bot ${getAddress(FLEET_BOT)}`);
+} else {
+  console.log(`fleet account: none, GET /fleet/account is 404 (set FLEET_ACCOUNT_ADDRESS and FLEET_BOT_ADDRESS)`);
+}
+
 const store = createStore(ROOM_STORE_FILE);
 await store.load();
-const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, adminToken, steerIntervalMs });
+const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, fleetAccount, adminToken, steerIntervalMs });
 const port = await server.listen(PORT);
 console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

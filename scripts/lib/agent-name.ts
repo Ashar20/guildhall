@@ -129,6 +129,8 @@ export type ProvisionOpts = {
   agentsRegistry: Address;
   texts: [string, string][];
   datas: [string, Hex][];
+  /** Step (5), the deployer's ETH top-up of the agent's key. Default true; the fleet account path funds children by a held payment instead. */
+  topUp?: boolean;
 };
 
 const shortKey = (k: string, n = 60) => (k.length > n ? `${k.slice(0, n)}…` : k);
@@ -136,7 +138,8 @@ const shortKey = (k: string, n = 60) => (k.length > n ? `${k.slice(0, n)}…` : 
 /**
  * Idempotent, in this order: (1) the agent's resolver, deployed by the deployer; (2) records on it; (3) per-key text
  * grants for the agent's own scoreboard keys; (4) the name minted to the deployer with this resolver, or switched to
- * it. Records land before the name points at the resolver, so it never resolves empty. (5) gas for the agent's key.
+ * it. Records land before the name points at the resolver, so it never resolves empty. (5) gas for the agent's key,
+ * unless `topUp` is false.
  */
 export async function provisionAgentName(d: Deployer, o: ProvisionOpts): Promise<void> {
   const agent = privateKeyToAccount(o.agentKey).address;
@@ -177,6 +180,7 @@ export async function provisionAgentName(d: Deployer, o: ProvisionOpts): Promise
   const after = await read<Address>("getResolver", [label]);
   if (!isAddressEqual(after, resolver)) throw new Error(`${o.name} resolver is ${after}, expected ${resolver}`);
 
+  if (o.topUp === false) return;
   const bal = await d.pub.getBalance({ address: agent });
   if (bal >= AGENT_ETH_MIN) exists(`${o.name} agent ${agent} holds ${bal} wei`);
   else {

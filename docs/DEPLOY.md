@@ -105,6 +105,38 @@ The key store holds testnet keys only.
 > `AGENT_OWNER_TACHI_ADDRESS`. The same secret controls it: as a BIP-340 key on Tachi, or as
 > `n − key` for ECDSA.
 
+### The fleet account: `npm run blox:setup`
+
+Optional. It moves the fleet's Sepolia authority into an official Bloxchain BasicAccount (README: "Bloxchain: the governed
+fleet account"). Order: `npm run seed` (the agent resolvers must exist) → `npm run blox:setup` → start the room server
+with `FLEET_ACCOUNT_ADDRESS` (and `FLEET_BOT_ADDRESS`) set → `npm run fleet`. The setup is idempotent and needs `DEPLOYER_KEY` (the account's owner), `SEPOLIA_RPC_URL`, and the registry settings and
+agent key store that `npm run seed` writes (`AGENT_REGISTRY_ADDRESS`, `AGENT_REGISTRY_FROM_HEIGHT`, `TACHI_RPC_URL`); it generates the three new keys into `.env` (never printed),
+funds them, mints the account, registers `setText`, whitelists every agent resolver, creates the `FLEET_BOT` role, funds
+the account's treasury and grants it `guild.status` on each agent resolver. Re-running redoes only what is missing.
+
+Seven variables, all written by `blox:setup` (testnet keys only, `.env` is git-ignored):
+
+| Variable | Meaning |
+|---|---|
+| `BLOX_BROADCASTER_KEY`, `BLOX_BROADCASTER_ADDRESS` | relayer that submits signed meta-transactions and pays their gas |
+| `BLOX_RECOVERY_KEY`, `BLOX_RECOVERY_ADDRESS` | the account's recovery role |
+| `FLEET_BOT_KEY`, `FLEET_BOT_ADDRESS` | the automated fleet job (the `FLEET_BOT` role) |
+| `FLEET_ACCOUNT_ADDRESS` | the account; when set, `npm run fleet` retires through the bot and holds child funding for review |
+
+Only the operator-run scripts hold the keys. The room server needs no key: it reads the account (read-only, as the bot's
+address) for `GET /fleet/account` and the `/fleet` panel, so give it just `FLEET_ACCOUNT_ADDRESS` and `FLEET_BOT_ADDRESS`.
+Without them that endpoint answers 404 and everything else is unchanged.
+
+`npm run fleet -- --held` lists held payments; `--approve <id>` / `--cancel <id>` sign as the owner, `--fund <child name>`
+requests a cancelled child's funding again. `npm run blox:demo` records the allowed action and the three refusals.
+
+**Gas lesson.** A Bloxchain batch or meta-tx runs its inner calls from inside the outer transaction. Under the EVM's 63/64
+rule, an outer gas limit that is only just enough starves an inner call: the inner call fails (with empty revert data)
+while the outer transaction still succeeds, so a batch can mine "successfully" and have done nothing. The scripts therefore
+send fixed, generous gas limits (Sepolia gas is ~0.002 gwei, so this costs next to nothing) and check the inner
+transaction record (`waitForTransactionAndAssertInner`), not just the receipt. The first setup run left a harmless FAILED
+record #1 on the account this way.
+
 ### The score writer: `npm run setup:scorer`
 
 ```bash
@@ -250,22 +282,23 @@ automatically. A bind-mounted host directory must be writable by uid 1000.
 
 The server **refuses to start** unless the relay, scorer, agent registry and Anthropic variables are all
 set; it used to fall back to in-memory fakes, which fake money and scores. `ALLOW_FAKE=1` allows that for
-tests and local development only. `DEPLOYER_KEY`, `PLATFORM_KEY`, `AGENT_OWNER_KEY` and `E2E_*` are never
-needed; if they are present the server deletes them from its environment and says so. At startup check for
+tests and local development only. `DEPLOYER_KEY`, `PLATFORM_KEY`, `AGENT_OWNER_KEY`, `BLOX_BROADCASTER_KEY`, `BLOX_RECOVERY_KEY`,
+`FLEET_BOT_KEY` and `E2E_*` are never needed; if they are present the server deletes them from its environment and says so. At startup check for
 `escrow relay: Tachi (…)` and `scores: guild.score on Sepolia, written by 0xf96d…f2d8`.
 
 **Minimal environment per service**
 
 | Service | Secrets | Other variables |
 |---|---|---|
-| Room server | `TACHI_RELAY_KEY`, `SCORER_KEY`, `ANTHROPIC_API_KEY`, `ADMIN_TOKEN` (optional) | the table above |
+| Room server | `TACHI_RELAY_KEY`, `SCORER_KEY`, `ANTHROPIC_API_KEY`, `ADMIN_TOKEN` (optional) | the table above, plus `FLEET_ACCOUNT_ADDRESS` and `FLEET_BOT_ADDRESS` (optional, read-only) |
 | Web app | none | `NEXT_PUBLIC_*` only (section 3) |
 | `npm run seed`, `deploy:*-registrar`, `setup:scorer` (run by the operator, not hosted) | `DEPLOYER_KEY`, `TACHI_RELAY_KEY`, `AGENT_OWNER_KEY` | RPC URLs, `PLATFORM_ADDRESS`, addresses |
+| `npm run blox:setup`, `blox:demo`, `fleet` (operator) | `DEPLOYER_KEY`, `BLOX_BROADCASTER_KEY`, `BLOX_RECOVERY_KEY`, `FLEET_BOT_KEY` | `BLOX_*_ADDRESS`, `FLEET_BOT_ADDRESS`, `FLEET_ACCOUNT_ADDRESS`, RPC URLs |
 | `npm run e2e` (operator) | `E2E_CLIENT_KEY`, `E2E_LEAD_KEY`, `E2E_STEERER_KEY` (`--setup` also reads `DEPLOYER_KEY` to fund them) | `E2E_ROOM_SERVER`, RPC URLs |
 
 Locally, `npm run agent` loads the shared `.env`; the server then drops the keys it never uses. To keep
 them out of the process entirely, start it from a filtered file:
-`grep -E '^(ANTHROPIC_API_KEY|AGENT_MODEL|SEPOLIA_RPC_URL|STEER_CHAIN_ID|CERT_PARENT|ROOMS_PARENT|TACHI_RPC_URL|TACHI_RELAY_KEY|ESCROW_RELAY_ADDRESS|AGENT_REGISTRY_ADDRESS|AGENT_REGISTRY_FROM_HEIGHT|SCORER_KEY|ADMIN_TOKEN)=' .env > server.env`,
+`grep -E '^(ANTHROPIC_API_KEY|AGENT_MODEL|SEPOLIA_RPC_URL|STEER_CHAIN_ID|CERT_PARENT|ROOMS_PARENT|TACHI_RPC_URL|TACHI_RELAY_KEY|ESCROW_RELAY_ADDRESS|AGENT_REGISTRY_ADDRESS|AGENT_REGISTRY_FROM_HEIGHT|SCORER_KEY|ADMIN_TOKEN|FLEET_ACCOUNT_ADDRESS|FLEET_BOT_ADDRESS)=' .env > server.env`,
 then `cd agent && node --env-file=../server.env --import tsx src/server.ts`.
 
 **Refunds.** After a job's deadline anyone may call `POST /jobs/<room>/refund`; the server relays

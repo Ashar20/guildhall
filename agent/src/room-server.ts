@@ -35,6 +35,8 @@
  *                                 lessons copied from its parent) }, sorted by generation then agentId. A profile read that
  *                                 fails or takes over 1 s gives status "unknown" with null fields; teachers come from disk.
  *                                 [] without a registry; 502 when the registry read fails.
+ *   GET  /fleet/account           the Bloxchain account governing the fleet: { address, owner, broadcasters, bot, timeLockSec,
+ *                                 balance, whitelisted, held[] }, cached 30 s; 404 without deps.fleetAccount, 502 when the read fails.
  *   GET  /escrow/terms           { token, platformBps, steererBps }: GuildEscrow's immutable terms (503 without a relay)
  *   GET  /stats                   read-only landing numbers over posted rooms: { rooms, open, paidOut, steerers,
  *                                 proven, credited, agents, lastRun? }; lastRun = the latest paid-out job with
@@ -80,6 +82,7 @@ import type { AddressInfo } from "node:net";
 import { WebSocketServer, WebSocket } from "ws";
 import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient } from "viem";
 import { namehash, normalize } from "viem/ens";
+import type { FleetAccountView } from "./fleet-account.js";
 import { CERT_PARENT, TACHI_CHAIN_ID, acceptsToken, agentRegistrationKey, cached, readTextFrom, isMember, readAgentProfile, type AgentProfile, meets, memberName, nameOwner, readCertification, readRoom, roleIn, type RoomRules } from "@guildhall/ens";
 import {
   MAX_FEEDBACK_URI,
@@ -155,6 +158,8 @@ export type RoomServerDeps = {
    * name's resolver, for deps.registry (no registry: "").
    */
   registrationRecord?: (ensName: string, agentId: bigint, resolver: Address | null) => Promise<string>;
+  /** The fleet's Bloxchain account (agent/src/fleet-account.ts). Absent: GET /fleet/account is 404. Cached 30 s. */
+  fleetAccount?: () => Promise<FleetAccountView>;
   /** Bearer token for POST /jobs. Absent or empty: the route is disabled (404). */
   adminToken?: string;
   /** Minimum time between two steers of one member in one room. Default 30 s. */
@@ -1298,6 +1303,18 @@ export function createRoomServer(deps: RoomServerDeps) {
    */
   const FLEET_PROFILE_WAIT_MS = 5000;
 
+  const fleetAccountCached = deps.fleetAccount ? cached(CACHE_MS, () => deps.fleetAccount!()) : undefined;
+
+  async function getFleetAccount(res: ServerResponse) {
+    if (!fleetAccountCached) return json(res, 404, { error: "no fleet account configured" });
+    try {
+      return json(res, 200, await fleetAccountCached("account"));
+    } catch (e) {
+      console.error("fleet account read failed:", e);
+      return json(res, 502, { error: "could not read the fleet account" });
+    }
+  }
+
   /** The fleet page's feed: registry + ENS profile + reputation + teachers per agent, oldest generation first. */
   async function getFleet(res: ServerResponse) {
     if (!deps.agents) return json(res, 200, []);
@@ -1440,6 +1457,7 @@ export function createRoomServer(deps: RoomServerDeps) {
         return json(res, 200, store.list().filter((r) => r.client).sort((a, b) => lastAt(b) - lastAt(a)).map((r) => roomCard(r, now())));
       }
       if (req.method === "GET" && url.pathname === "/fleet") return await getFleet(res);
+      if (req.method === "GET" && url.pathname === "/fleet/account") return await getFleetAccount(res);
       if (req.method === "GET" && url.pathname === "/agents") return await getAgents(res, url.searchParams.get("capability"));
       if (req.method === "GET" && url.pathname === "/stats") return await getStats(res);
       if (req.method === "GET" && url.pathname === "/playbook") return await getPlaybook(res, url.searchParams.get("agent"));

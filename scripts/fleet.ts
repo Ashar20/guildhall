@@ -5,21 +5,37 @@
  *     own resolver with the ENSIP-25 record), and finishes any child a crash left half-made;
  *   - retires a badly rated agent (deployer writes guild.status = retired on the agent's resolver).
  *
+ * With FLEET_ACCOUNT_ADDRESS set (npm run blox:setup), the Sepolia authority is the fleet's Bloxchain account: the
+ * bot retires through it (bot-signed setText, broadcaster-submitted), and a child's ETH is a held payment from the
+ * account treasury that waits for the owner's review instead of a deployer top-up. Spawn also grants the account the
+ * child's guild.status and whitelists the child's resolver. A child whose funding is held or cancelled is reported,
+ * neither finished nor requested again.
+ *
  *   node --env-file=.env --import tsx scripts/fleet.ts [--dry-run]        (npm run fleet)
+ *   ... --held | --approve <id> | --cancel <id> | --fund <child or founder name>   (fleet account only; acts and exits)
+ *   ... --found <label>   found a new generation-1 agent <label>.agents.guildhall.eth (no parent, nothing inherited),
+ *                         made like a child: own key, Tachi registration, own resolver; on the account path its ETH is
+ *                         a held payment too. It then earns ratings like any agent and spawns by the fleet rules.
  *
  * Idempotent and resumable: every step already done on chain (or on disk) is reported as "exists" and costs nothing.
  * --dry-run prints the plan and sends nothing. With nothing to do it exits 0 without sending. Before any spawn it
- * refuses when the deployer or the relay is short of funds. Never prints keys.
+ * refuses when the deployer or the relay (or, with the account, its treasury) is short of funds. Never prints keys.
  */
 import { pathToFileURL } from "node:url";
 import { encodeFunctionData, formatEther, getAddress, isAddressEqual, namehash, parseAbi, parseEther, parseEventLogs, zeroAddress, type Address, type PublicClient } from "viem";
-import { AGENT_KEYS, ENS_V2, TACHI_CHAIN_ID, agentRegistrationKey, readAgentProfile, readTextFrom, registryAbi, setTextCalldata, type AgentProfile } from "../packages/ens/src/index.js";
+import { txStatusName } from "@bloxchain/sdk";
+import { AGENT_KEYS, ENS_V2, TACHI_CHAIN_ID, agentRegistrationKey, canSetText, readAgentProfile, readTextFrom, registryAbi, setTextCalldata, type AgentProfile } from "../packages/ens/src/index.js";
 import { agentDirectory, agentRegistryAbi, tachiLogSource, type AgentEntry } from "../agent/src/agents.js";
 import { agentAddress, loadAgentKeys, newAgentKey, saveAgentKey, type AgentKeyStore } from "../agent/src/agent-keys.js";
-import { FLEET, planFleet, type FleetAction, type FleetMember, type PendingChild } from "../agent/src/fleet.js";
+import { FLEET, SEEDED_AGENT, founderName, founderTaken, planFleet, type FleetAction, type FleetMember, type PendingChild } from "../agent/src/fleet.js";
 import { copyPlaybook } from "../agent/src/playbook.js";
+import { childFundingState, heldPayments, type FundingState } from "../agent/src/blox.js";
+import {
+  accountBalance, accountRecords, addResolvers, approvePayment, botSetText, cancelPayment, fleetAccount, grantStatusSetter, requestPayment,
+  whitelistedResolvers, type FleetAccount,
+} from "./lib/blox.js";
 import { deployer, type Deployer } from "./lib/registrar-deploy.js";
-import { AGENT_ETH_MIN, agentTexts, ownedAccountRecords, paymentPreferenceRecord, provisionAgentName, publicUrl } from "./lib/agent-name.js";
+import { AGENT_ETH_MIN, AGENT_ETH_TOPUP, agentResolverAddress, agentTexts, ownedAccountRecords, paymentPreferenceRecord, provisionAgentName, publicUrl } from "./lib/agent-name.js";
 import { done, env, exists } from "./lib/log.js";
 import { fundSats, sats, sendEvm, tachiKey, txs, view, type TachiKey } from "./lib/tachi-tx.js";
 
@@ -104,9 +120,30 @@ async function childFunded(pub: PublicClient, address: Address): Promise<boolean
   return (await pub.getBalance({ address })) >= AGENT_ETH_MIN;
 }
 
-async function readFleet(d: Deployer, registry: Address, entries: AgentEntry[], store: AgentKeyStore) {
+type Funding = { state: FundingState; txId?: bigint };
+
+/** A child's funding on the account path: its own nonce and balance first, the account's records only when needed. */
+async function fundingOf(b: FleetAccount, child: Address): Promise<Funding> {
+  const [nonce, balance] = await Promise.all([b.pub.getTransactionCount({ address: child }), b.pub.getBalance({ address: child })]);
+  const records = nonce > 0 || balance >= AGENT_ETH_MIN ? [] : await accountRecords(b);
+  return childFundingState({ nonce, balance, min: AGENT_ETH_MIN, records, child });
+}
+
+/** What the owner has to do for a child whose funding waits on them; undefined otherwise. */
+function fundingNote(child: string, f: Funding): string | undefined {
+  if (f.state === "held") return `${child} funding held (payment #${f.txId}): npm run fleet -- --approve ${f.txId}`;
+  if (f.state === "cancelled") return `${child} funding cancelled by the owner; npm run fleet -- --fund ${child} to request again`;
+  return undefined;
+}
+
+/**
+ * `waiting` (account path only): recorded children whose funding is held or cancelled, with the owner's next step.
+ * They are neither complete nor resumed.
+ */
+async function readFleet(d: Deployer, registry: Address, entries: AgentEntry[], store: AgentKeyStore, b?: FleetAccount) {
   const members: Member[] = [];
   const complete = new Set<string>();
+  const waiting = new Map<string, string>();
   for (const e of selectMembers(entries, store)) {
     let profile: AgentProfile;
     try {
@@ -133,11 +170,20 @@ async function readFleet(d: Deployer, registry: Address, entries: AgentEntry[], 
     // A child is complete only once its key has held gas (a crash between the mint and the top-up resumes it).
     // A key that has already sent a Sepolia transaction was funded: its own record writes drain the top-up, which
     // must not make every later run resume (and top it up) again. A retired child needs no gas.
+    // On the account path a payment the account completed also counts, and a held or cancelled one waits for the owner.
     const entry = store[e.ensName];
-    const funded = !entry?.parent || profile.status === "retired" || (await childFunded(d.pub, agentAddress(entry.key)));
+    let funded: boolean;
+    if (!entry?.parent || profile.status === "retired") funded = true;
+    else if (!b) funded = await childFunded(d.pub, agentAddress(entry.key));
+    else {
+      const f = await fundingOf(b, agentAddress(entry.key));
+      funded = f.state === "funded";
+      const note = fundingNote(e.ensName, f);
+      if (recorded && note) waiting.set(e.ensName, note);
+    }
     if (recorded && funded) complete.add(e.ensName);
   }
-  return { members, complete };
+  return { members, complete, waiting };
 }
 
 // ── actions ──────────────────────────────────────────────────────────────────
@@ -148,26 +194,36 @@ type Ctx = {
   registry: Address;
   agentsRegistry: Address;
   usd: Address;
+  /** The fleet account, when configured. */
+  b?: FleetAccount;
   findRegistration: (owner: Address, name: string) => Promise<bigint | undefined>;
 };
 
 async function spawn(c: Ctx, byName: Map<string, Member>, a: Extract<FleetAction, { kind: "spawn" }>) {
-  const { child, generation, parent } = a;
   console.log(`\n== ${describe(a)} ==`);
+  await makeAgent(c, byName, { child: a.child, generation: a.generation, parent: a.parent.ensName, capability: a.parent.capability });
+}
+
+/** A new agent: a spawned child (parent set, inherits the parent's lessons) or an operator-founded generation 1 (none). */
+type NewAgent = { child: string; generation: number; parent: string | null; capability: string };
+
+async function makeAgent(c: Ctx, byName: Map<string, Member>, { child, generation, parent, capability }: NewAgent) {
 
   // 1. key, saved before anything is spent
   const stored = (await loadAgentKeys())[child];
   const key = stored?.key ?? newAgentKey();
   if (stored) exists(`key store holds ${child} (${agentAddress(key)})`);
   else {
-    await saveAgentKey(child, { key, parent: parent.ensName, generation });
+    await saveAgentKey(child, parent ? { key, parent, generation } : { key, generation });
     done(`key store holds ${child} (${agentAddress(key)})`);
   }
 
-  // 2. the parent's lessons (never overwrites a playbook the child already has)
-  const copied = await copyPlaybook(parent.ensName, child);
-  if (copied > 0) done(`playbook: ${copied} lesson(s) copied from ${parent.ensName}`);
-  else exists(`playbook for ${child} (or none to inherit from ${parent.ensName})`);
+  // 2. the parent's lessons (never overwrites a playbook the child already has); a founder starts empty
+  if (parent) {
+    const copied = await copyPlaybook(parent, child);
+    if (copied > 0) done(`playbook: ${copied} lesson(s) copied from ${parent}`);
+    else exists(`playbook for ${child} (or none to inherit from ${parent})`);
+  } else console.log(`note:   ${child} is a founder: no parent, starts with an empty playbook`);
 
   // 3. registration on Tachi by the child's own key
   const k = tachiKey(key, child);
@@ -178,7 +234,7 @@ async function spawn(c: Ctx, byName: Map<string, Member>, a: Extract<FleetAction
     else exists(`${child} Tachi key holds sats`);
     const receipt = await sendEvm(k, `register ${child}`, {
       to: c.registry,
-      data: encodeFunctionData({ abi: registryAbiExtras, functionName: "register", args: [namehash(child), child, parent.capability, publicUrl() ?? ""] }),
+      data: encodeFunctionData({ abi: registryAbiExtras, functionName: "register", args: [namehash(child), child, capability, publicUrl() ?? ""] }),
     });
     const ev = parseEventLogs({ abi: agentRegistryAbi, eventName: "AgentRegistered", logs: receipt.logs as never })[0];
     agentId = ev?.args.agentId ?? (await c.findRegistration(k.address, child));
@@ -193,48 +249,190 @@ async function spawn(c: Ctx, byName: Map<string, Member>, a: Extract<FleetAction
     agentsRegistry: c.agentsRegistry,
     texts: agentTexts({
       name: child,
-      capability: parent.capability,
+      capability,
       generation,
-      parent: parent.ensName,
+      parent,
       status: "active",
       registration: [agentRegistrationKey(TACHI_CHAIN_ID, c.registry, agentId), "1"],
     }).map(([k, v]): [string, string] => (k === AGENT_KEYS.status && retired ? [k, "retired"] : [k, v])),
     datas: [...(await ownedAccountRecords(child, key)), paymentPreferenceRecord(c.usd)],
+    topUp: !c.b, // the account path funds the child by a held payment (step 5)
   });
+
+  if (c.b) await governChild(c.d, c.b, child, agentAddress(key));
 }
 
-async function retire(d: Deployer, byName: Map<string, Member>, a: Extract<FleetAction, { kind: "retire" }>) {
+/**
+ * Account path, after the name: (5a) the deployer grants the account the child's guild.status; (5b) the owner
+ * whitelists the child's resolver for setText; (5c) the child's ETH as a held payment, requested once.
+ */
+async function governChild(d: Deployer, b: FleetAccount, child: string, agent: Address) {
+  const resolver = await agentResolverAddress(d, agent);
+  await grantStatusSetter(d, resolver, b.address);
+  const hash = await addResolvers(b, [resolver]);
+  if (hash) done(`fleet account: whitelist ${resolver} for setText: ${hash}`);
+  else exists(`fleet account: ${resolver} whitelisted for setText`);
+
+  const f = await fundingOf(b, agent);
+  if (f.state === "funded") exists(`${child} agent ${agent} funded`);
+  else if (f.state === "unfunded") await requestFunding(b, child, agent);
+  else console.log(fundingNote(child, f));
+}
+
+/** The bot requests AGENT_ETH_TOPUP for `child` from the account treasury, held for the owner's review. */
+async function requestFunding(b: FleetAccount, child: string, agent: Address) {
+  const balance = await accountBalance(b);
+  if (balance < AGENT_ETH_TOPUP) {
+    throw new Error(`refusing to request funding for ${child}: fleet account ${b.address} has ${formatEther(balance)} ETH, needs ${formatEther(AGENT_ETH_TOPUP)}; top it up (nothing sent)`);
+  }
+  const { hash, txId } = await requestPayment(b, agent, AGENT_ETH_TOPUP);
+  done(`${child} funding requested: payment #${txId} of ${formatEther(AGENT_ETH_TOPUP)} ETH to ${agent}, held for the owner's review: ${hash}`);
+  console.log(fundingNote(child, { state: "held", txId }));
+}
+
+async function retire(d: Deployer, b: FleetAccount | undefined, byName: Map<string, Member>, a: Extract<FleetAction, { kind: "retire" }>) {
   const { ensName } = a.agent;
   const profile = byName.get(ensName)!.profile;
   console.log(`\n== ${describe(a)} ==`);
   if (!profile.resolver) throw new Error(`${ensName} has no resolver: cannot write ${AGENT_KEYS.status}`);
   if ((await readTextFrom(profile.resolver, ensName, AGENT_KEYS.status, d.pub)) === "retired") exists(`${ensName} ${AGENT_KEYS.status} = retired`);
-  else await d.send(`set ${ensName} ${AGENT_KEYS.status} = retired`, setTextCalldata(profile.resolver, ensName, AGENT_KEYS.status, "retired"));
+  else if (!b) await d.send(`set ${ensName} ${AGENT_KEYS.status} = retired`, setTextCalldata(profile.resolver, ensName, AGENT_KEYS.status, "retired"));
+  else {
+    // the bot signs, the broadcaster submits; the account must already be allowed on this resolver (npm run blox:setup)
+    const resolver = getAddress(profile.resolver);
+    const missing: string[] = [];
+    if (!(await canSetText(resolver, AGENT_KEYS.status, b.address, d.pub))) missing.push(`the account lacks ${AGENT_KEYS.status} on ${resolver}`);
+    if (!(await whitelistedResolvers(b)).some((r) => isAddressEqual(r, resolver))) missing.push(`${resolver} is not whitelisted for setText`);
+    if (missing.length) throw new Error(`cannot retire ${ensName} through the fleet account: ${missing.join("; ")}; run npm run blox:setup (nothing sent)`);
+    const hash = await botSetText(b, resolver, ensName, AGENT_KEYS.status, "retired");
+    done(`set ${ensName} ${AGENT_KEYS.status} = retired through the fleet account (bot-signed, broadcaster-submitted): ${hash}`);
+  }
+}
+
+// ── review commands (fleet account only) ─────────────────────────────────────
+
+const REVIEW_FLAGS = ["--held", "--approve", "--cancel", "--fund"] as const;
+
+/**
+ * Runs --held / --approve <id> / --cancel <id> / --fund <child name> and returns true; false when none is given.
+ * With --dry-run the acting commands print what they would do and send nothing.
+ */
+async function review(argv: string[]): Promise<boolean> {
+  const dryRun = argv.includes("--dry-run");
+  const flags = REVIEW_FLAGS.filter((f) => argv.includes(f));
+  if (flags.length === 0) return false;
+  if (flags.length > 1) throw new Error(`use one of ${flags.join(", ")} at a time`);
+  const flag = flags[0]!;
+  if (!process.env.FLEET_ACCOUNT_ADDRESS?.trim()) throw new Error(`${flag} needs the fleet account: FLEET_ACCOUNT_ADDRESS is not set (run npm run blox:setup)`);
+  const arg = argv[argv.indexOf(flag) + 1];
+  const b = fleetAccount();
+  const store = await loadAgentKeys();
+  const nameOf = new Map(Object.entries(store).map(([name, e]) => [agentAddress(e.key).toLowerCase(), name] as const));
+  const who = (to: Address) => (nameOf.has(to.toLowerCase()) ? `${to} (${nameOf.get(to.toLowerCase())})` : to);
+
+  if (flag === "--held") {
+    const held = heldPayments(await accountRecords(b));
+    console.log(`== held payments on the fleet account ${b.address} (treasury ${formatEther(await accountBalance(b))} ETH) ==`);
+    if (held.length === 0) console.log("none");
+    for (const p of held) {
+      const name = nameOf.get(p.to.toLowerCase());
+      // a held payment to a child that was retired since: the owner should cancel it, not approve it
+      const retired = name && (await readAgentProfile(b.pub, name).then((x) => x.status === "retired", () => false)) ? "  (retired)" : "";
+      console.log(`#${p.txId}  to ${who(p.to)}${retired}  ${formatEther(p.value)} ETH  release ${new Date(Number(p.releaseTime) * 1000).toISOString()}`);
+    }
+    if (held.length > 0) console.log("approve: npm run fleet -- --approve <id>; cancel: npm run fleet -- --cancel <id>");
+    return true;
+  }
+
+  if (flag === "--fund") {
+    if (!arg || arg.startsWith("--")) throw new Error("usage: npm run fleet -- --fund <child or founder name>");
+    const entry = store[arg];
+    if (!entry || arg === SEEDED_AGENT) throw new Error(`${arg} is not a fleet child or founder in the key store`);
+    const agent = agentAddress(entry.key);
+    const f = await fundingOf(b, agent);
+    if (f.state !== "cancelled" && f.state !== "unfunded") {
+      throw new Error(`${arg} funding is ${f.state}${f.txId !== undefined ? ` (payment #${f.txId})` : ""}: nothing to request`);
+    }
+    if (dryRun) {
+      console.log(`dry run: would request ${formatEther(AGENT_ETH_TOPUP)} ETH of funding for ${arg} (${agent}) as a held payment; nothing sent`);
+      return true;
+    }
+    await requestFunding(b, arg, agent);
+    return true;
+  }
+
+  // --approve <id> / --cancel <id>: only a payment that is still held
+  if (!arg || !/^\d+$/.test(arg)) throw new Error(`usage: npm run fleet -- ${flag} <payment id> (see --held)`);
+  const txId = BigInt(arg);
+  const record = (await accountRecords(b)).find((r) => r.txId === txId);
+  if (!record) throw new Error(`no payment #${txId} on the fleet account ${b.address}`);
+  const held = heldPayments([record])[0];
+  if (!held) throw new Error(`#${txId} is not a held payment (status ${txStatusName(record.status)})`);
+  if (dryRun) {
+    console.log(`dry run: would ${flag === "--cancel" ? "cancel" : "approve"} payment #${txId} of ${formatEther(held.value)} ETH to ${who(held.to)}; nothing sent`);
+    return true;
+  }
+  if (flag === "--cancel") {
+    const hash = await cancelPayment(b, txId);
+    done(`cancelled payment #${txId} of ${formatEther(held.value)} ETH to ${who(held.to)}: ${hash}`);
+    const name = nameOf.get(held.to.toLowerCase());
+    if (name) console.log(fundingNote(name, { state: "cancelled" }));
+    return true;
+  }
+  try {
+    const hash = await approvePayment(b, txId);
+    done(`approved payment #${txId}: ${formatEther(held.value)} ETH sent to ${who(held.to)}: ${hash}`);
+  } catch (e) {
+    const balance = await accountBalance(b).catch(() => undefined);
+    const short = balance !== undefined && balance < held.value ? `; the account holds ${formatEther(balance)} ETH, less than the payment` : "";
+    throw new Error(`${(e as Error).message}${short}; ${who(held.to)} may stay unfunded; check --held`);
+  }
+  return true;
 }
 
 // ── main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
+  if (await review(process.argv)) return;
   const dryRun = process.argv.includes("--dry-run");
   const registry = getAddress(env("AGENT_REGISTRY_ADDRESS"));
   const dir = agentDirectory({ source: tachiLogSource(env("TACHI_RPC_URL")), registry, fromHeight: Number(env("AGENT_REGISTRY_FROM_HEIGHT")) });
   const d = deployer();
   const store = await loadAgentKeys();
+  const b = process.env.FLEET_ACCOUNT_ADDRESS?.trim() ? fleetAccount() : undefined;
 
   console.log(`== fleet (AgentRegistry ${registry}; spawn at avg >= +${FLEET.spawnAvg}, retire below ${FLEET.retireBelow}, min ${FLEET.minRatings} ratings) ==`);
-  const { members, complete } = await readFleet(d, registry, await dir.list(), store);
+  if (b) console.log(`fleet account ${b.address} (treasury ${formatEther(await accountBalance(b))} ETH): retires and child funding go through it`);
+  const { members, complete, waiting } = await readFleet(d, registry, await dir.list(), store, b);
   for (const m of members) console.log(`member #${m.agentId} ${m.ensName} gen ${m.generation} ${m.status}: ${ratingReason(m)}${m.recorded ? "" : " (no ENSIP-25 record: no action)"}`);
-  const pending = pendingChildren(store, complete);
+  for (const note of waiting.values()) console.log(note);
+  const pending = pendingChildren(store, new Set([...complete, ...waiting.keys()]));
   const names = new Set(members.map((m) => m.ensName));
   for (const p of pending) if (!names.has(p.parent)) console.warn(`warn:   pending child ${p.ensName}: parent ${p.parent} is not a member, skipped`);
 
-  const actions = orderActions(planFleet(members, pending));
-  if (actions.length === 0) {
+  // --found <label>: one new generation-1 agent instead of the rule-based plan. A founder this command left half-made
+  // (in the key store, not yet a recorded member) resumes; the seeded agent, members and other key-store names are refused.
+  const foundAt = process.argv.indexOf("--found");
+  let founder: NewAgent | undefined;
+  if (foundAt >= 0) {
+    const child = founderName(process.argv[foundAt + 1] ?? "", founderTaken(members, store));
+    const seeded = members.find((m) => m.ensName === SEEDED_AGENT);
+    founder = { child, generation: 1, parent: null, capability: seeded?.capability ?? "security-review" };
+    if (store[child]) console.log(`note:   ${child} is a half-made founder in the key store: resuming it`);
+    if (pending.length > 0) console.log(`note:   --found runs only the founding; ${pending.length} pending child(ren) wait for a plain npm run fleet`);
+  }
+
+  const actions = founder ? [] : orderActions(planFleet(members, pending));
+  if (founder) {
+    console.log(`\nplan:\n  found ${founder.child} (gen 1, capability ${founder.capability}, no parent)`);
+  } else if (actions.length === 0) {
     console.log("nothing to do");
     return;
   }
-  console.log("\nplan:");
-  for (const a of actions) console.log(`  ${describe(a)}`);
+  if (!founder) {
+    console.log("\nplan:");
+    for (const a of actions) console.log(`  ${describe(a)}`);
+  }
   if (dryRun) {
     console.log("\n--dry-run: nothing sent");
     return;
@@ -245,10 +443,15 @@ async function main() {
   const startSats = await sats(relay);
   const spawns = actions.filter((a) => a.kind === "spawn");
   let ctx: Ctx | undefined;
-  if (spawns.length > 0) {
+  if (spawns.length > 0 || founder) {
     const short: string[] = [];
     if (startEth < MIN_DEPLOYER_ETH) short.push(`deployer ${d.account.address} has ${formatEther(startEth)} ETH, needs ${formatEther(MIN_DEPLOYER_ETH)}`);
     if (startSats < MIN_RELAY_SATS) short.push(`relay ${relay.address} has ${startSats} sats, needs ${MIN_RELAY_SATS}`);
+    if (b) {
+      // the account treasury funds the children (held payments), not the deployer
+      const treasury = await accountBalance(b);
+      if (treasury < AGENT_ETH_TOPUP) short.push(`fleet account ${b.address} has ${formatEther(treasury)} ETH, needs ${formatEther(AGENT_ETH_TOPUP)} per child`);
+    }
     if (short.length) throw new Error(`refusing to spawn, top up first: ${short.join("; ")}`);
     const agentsRegistry = await subregistryOf(d.pub, AGENTS_PARENT);
     if (isAddressEqual(agentsRegistry, zeroAddress)) throw new Error(`${AGENTS_PARENT} has no registry: run npm run seed first`);
@@ -258,6 +461,7 @@ async function main() {
       registry,
       agentsRegistry,
       usd: getAddress(env("USD_ADDRESS")),
+      b,
       findRegistration: async (owner, name) =>
         (await dir.list()).find((e) => isAddressEqual(e.owner, owner) && e.node === namehash(name))?.agentId,
     };
@@ -265,9 +469,13 @@ async function main() {
 
   const byName = new Map(members.map((m) => [m.ensName, m] as const));
   try {
+    if (founder) {
+      console.log(`\n== found ${founder.child} (gen 1) ==`);
+      await makeAgent(ctx!, byName, founder);
+    }
     for (const a of actions) {
       if (a.kind === "spawn") await spawn(ctx!, byName, a);
-      else await retire(d, byName, a);
+      else await retire(d, b, byName, a);
     }
   } finally {
     // printed even after a throw, so a partial run still shows what it sent and spent
@@ -279,6 +487,7 @@ async function main() {
       console.log(`deployer ${formatEther(endEth)} ETH (spent ${formatEther(startEth - endEth)} this run; Sepolia tx hashes above)`);
       console.log(`relay    ${endSats} sats (spent ${startSats - endSats} this run)`);
     }
+    if (b) console.log(`account  ${await accountBalance(b).then(formatEther, () => "(could not be read)")} ETH (held payments leave it only once the owner approves)`);
   }
 }
 

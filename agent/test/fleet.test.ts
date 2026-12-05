@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Address } from "viem";
-import { FLEET, childName, planFleet, type FleetMember } from "../src/fleet.js";
+import { FLEET, SEEDED_AGENT, childName, founderName, founderTaken, planFleet, type FleetMember } from "../src/fleet.js";
 
 const owner = "0x1111111111111111111111111111111111111111" as Address;
 
@@ -138,4 +138,35 @@ test("a member without a readable ENSIP-25 record is never a spawn parent and is
   assert.deepEqual(planFleet([unverified], []), []);
   const bad = member({ agentId: 2n, ensName: "b.agents.guildhall.eth", jobs: 2, scoreSum: -200, recorded: false });
   assert.deepEqual(planFleet([bad], []), []);
+});
+
+test("founderName: a new generation-1 label under agents.guildhall.eth, never one that reads as a child", () => {
+  assert.equal(founderName("sentinel", new Set()), "sentinel.agents.guildhall.eth");
+  assert.equal(founderName("bug-hunter", new Set()), "bug-hunter.agents.guildhall.eth");
+  for (const bad of ["", "Sentinel", "a.b", "-x", "x-", "a--b", "audit-g2", "x-g10", "with space"]) {
+    assert.throws(() => founderName(bad, new Set()), /label/, bad);
+  }
+  assert.throws(() => founderName("audit", new Set(["audit.agents.guildhall.eth"])), /already/);
+});
+
+test("founderTaken: only a half-made founder (parent-less gen 1 in the key store, not yet a recorded member) is free to resume", () => {
+  const k = { key: "0x01" as const };
+  const store = {
+    [SEEDED_AGENT]: { ...k, generation: 1 }, // the seeded agent has the founder shape but is never resumable
+    "half.agents.guildhall.eth": { ...k, generation: 1 }, // founded, crashed before its ENSIP-25 record
+    "done.agents.guildhall.eth": { ...k, generation: 1 }, // founded and recorded
+    "x-g2.agents.guildhall.eth": { ...k, generation: 2, parent: "x.agents.guildhall.eth" }, // pending child, not a member
+  };
+  const members = [
+    { ensName: "half.agents.guildhall.eth", recorded: false },
+    { ensName: "done.agents.guildhall.eth", recorded: true },
+    { ensName: "other.agents.guildhall.eth", recorded: true },
+  ];
+  const taken = founderTaken(members, store);
+  assert.ok(taken.has(SEEDED_AGENT), "seeded agent, even with 0 jobs and not a member");
+  assert.ok(!taken.has("half.agents.guildhall.eth"));
+  assert.ok(taken.has("done.agents.guildhall.eth"));
+  assert.ok(taken.has("x-g2.agents.guildhall.eth"), "a pending child in the key store");
+  assert.ok(taken.has("other.agents.guildhall.eth"));
+  assert.throws(() => founderName("audit", taken), /already/);
 });
