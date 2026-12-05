@@ -1,0 +1,2 @@
+/* The landing spans the page; each section sets its own measure. */
+.landing { max-width: none; padding: 0; }

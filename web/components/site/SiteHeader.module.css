@@ -1,0 +1,24 @@
+.header { border-bottom: 1px solid var(--rule); }
+.inner {
+  max-width: var(--page);
+  margin-inline: auto;
+  padding: var(--s-4) var(--gutter);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3) var(--s-6);
+}
+.mark {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  font: 400 1.6rem/1 var(--font-display);
+  color: var(--parchment);
+  text-decoration: none;
+}
+.mark:hover { color: var(--parchment); }
+.seal { width: 1.75rem; height: 1.75rem; color: var(--gilt); }
+.nav { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-5); font-size: var(--step--1); font-weight: 500; }
+.nav a { color: var(--lichen); text-decoration: none; padding-block: var(--s-1); }
+.nav a:hover { color: var(--parchment); }

@@ -20,7 +20,7 @@ import { CERT_KEYS, ROLE_SET_TEXT, dnsEncode, grantResolverRolesCalldata, readTe
 import { deployer, deployerResolver, writeEnv } from "./lib/registrar-deploy.js";
 
 const CERT_PARENT = process.env.CERT_PARENT ?? "certified.guildhall.eth";
-const SET_TEXT_GAS = 120_000n; // generous for one PermissionedResolver.setText
+const SET_TEXT_GAS = 200_000n; // one PermissionedResolver.setText estimates ~171k
 const TXS = 20n;
 
 const d = deployer();

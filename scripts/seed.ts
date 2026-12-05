@@ -5,7 +5,11 @@
  *   node --env-file=.env --import tsx scripts/seed.ts        (npm run seed)
  *
  * Tachi Signet (signer TACHI_RELAY_KEY, FOUNDRY_PROFILE=tachi bytecode, EIP-712 domains on chain id
- * 11155111 with salt TACHI_SALT = keccak256("tachi-signet")):
+ * 11155111 with salt TACHI_SALT = keccak256("tachi-signet")). A deployed GuildEscrow / GuildEscrowRelay
+ * counts as existing only if its runtime code equals the current build (immutables masked), so a
+ * contract change redeploys cleanly: relay.init binds once, so a new escrow needs a new relay, and
+ * AgentRegistry is bound to the escrow, so it is redeployed too and the agent re-registered (its old
+ * ENSIP-25 agent-registration record is cleared on Sepolia):
  *   1. TestUSD(11155111, TACHI_SALT)
  *   2. GuildEscrowRelay(11155111, TACHI_SALT)
  *   3. GuildEscrow(TestUSD, PLATFORM_ADDRESS, 1000, 3000, relay)
@@ -125,15 +129,30 @@ const ownerKey = tachiKey("AGENT_OWNER_KEY");
 
 const sats = async (k: TachiKey) => BigInt((await tachi.getAddress(k.pubKey)).balance_sat);
 
-const artifact = (name: string) => {
+type Artifact = { bytecode: { object: Hex }; deployedBytecode: { object: Hex; immutableReferences?: Record<string, { start: number; length: number }[]> } };
+const artifactJson = (name: string): Artifact => {
   const file = path.join(ROOT, `contracts/out-tachi/${name}.sol/${name}.json`);
   if (!existsSync(file) || !built) {
     execFileSync("forge", ["build"], { cwd: path.join(ROOT, "contracts"), env: { ...process.env, FOUNDRY_PROFILE: "tachi" }, stdio: "ignore" });
     built = true;
   }
-  return JSON.parse(readFileSync(file, "utf8")).bytecode.object as Hex;
+  return JSON.parse(readFileSync(file, "utf8")) as Artifact;
 };
+const artifact = (name: string) => artifactJson(name).bytecode.object;
 let built = false;
+
+/** Is the runtime code at `a` the current build of `name`? Immutable slots (zero in the artifact) are masked. */
+async function codeMatches(a: string, name: string): Promise<boolean> {
+  const { code } = await tachi.getEvmCode(a);
+  const want = artifactJson(name).deployedBytecode;
+  const have = (code ?? "").toLowerCase().replace(/^0x/, "").split("");
+  const expected = want.object.toLowerCase().replace(/^0x/, "");
+  if (have.length !== expected.length) return false;
+  for (const refs of Object.values(want.immutableReferences ?? {})) {
+    for (const { start, length } of refs) have.fill("0", start * 2, (start + length) * 2);
+  }
+  return have.join("") === expected;
+}
 
 async function view<T>(to: Address, abi: readonly unknown[], functionName: string, args: readonly unknown[] = []): Promise<T> {
   const data = encodeFunctionData({ abi, functionName, args } as never);
@@ -229,9 +248,31 @@ async function seedTachi() {
   }
   const usdAddr = getAddress(usd!);
 
-  // 2. GuildEscrowRelay
+  // 2. GuildEscrowRelay. Kept only if its code is current AND it is unbound or bound to a current escrow
+  //    (init binds once: an escrow with old code needs a fresh relay).
   let relay = process.env.ESCROW_RELAY_ADDRESS;
-  if ((await hasCode(relay)) && (await view<Hex>(relay as Address, tachiAbi, "DOMAIN_SEPARATOR")) === domainSeparator("Guildhall Escrow", relay as Address)) exists(`GuildEscrowRelay ${relay}`);
+  let escrow = process.env.ESCROW_ADDRESS;
+  const escrowOk = async (a: string | undefined, relayAt: Address) =>
+    (await hasCode(a)) &&
+    (await codeMatches(a!, "GuildEscrow")) &&
+    isAddressEqual(await view<Address>(a as Address, tachiAbi, "token"), usdAddr) &&
+    isAddressEqual(await view<Address>(a as Address, tachiAbi, "relay"), relayAt) &&
+    isAddressEqual(await view<Address>(a as Address, tachiAbi, "platform"), platform);
+  const relayKept = await (async () => {
+    if (!(await hasCode(relay))) return false;
+    const r = relay as Address;
+    if ((await view<Hex>(r, tachiAbi, "DOMAIN_SEPARATOR")) !== domainSeparator("Guildhall Escrow", r)) return false;
+    if (!(await codeMatches(r, "GuildEscrowRelay"))) {
+      console.log(`stale:  GuildEscrowRelay ${r} (code differs from the current build): redeploying`);
+      return false;
+    }
+    const bound = await view<Address>(r, tachiAbi, "escrow");
+    if (isAddressEqual(bound, zeroAddress)) return true;
+    if (await escrowOk(bound, r)) return true;
+    console.log(`stale:  GuildEscrowRelay ${r} is bound to GuildEscrow ${bound}, whose code differs from the current build: redeploying both`);
+    return false;
+  })();
+  if (relayKept) exists(`GuildEscrowRelay ${relay}`);
   else {
     relay = await deploy(relayKey, "GuildEscrowRelay", "GuildEscrowRelay", domainArgs);
     save({ ESCROW_RELAY_ADDRESS: relay, NEXT_PUBLIC_ESCROW_RELAY: relay });
@@ -239,12 +280,7 @@ async function seedTachi() {
   const relayAddr = getAddress(relay!);
 
   // 3. GuildEscrow(token, platform, 10% platform, 30% steerers, relay)
-  let escrow = process.env.ESCROW_ADDRESS;
-  const escrowOk = async (a: Address) =>
-    isAddressEqual(await view<Address>(a, tachiAbi, "token"), usdAddr) &&
-    isAddressEqual(await view<Address>(a, tachiAbi, "relay"), relayAddr) &&
-    isAddressEqual(await view<Address>(a, tachiAbi, "platform"), platform);
-  if ((await hasCode(escrow)) && (await escrowOk(escrow as Address))) exists(`GuildEscrow ${escrow}`);
+  if (await escrowOk(escrow, relayAddr)) exists(`GuildEscrow ${escrow}`);
   else {
     const args = encodeAbiParameters(
       [{ type: "address" }, { type: "address" }, { type: "uint16" }, { type: "uint16" }, { type: "address" }],
@@ -271,6 +307,8 @@ async function seedTachi() {
   if ((await hasCode(registry)) && isAddressEqual(await view<Address>(registry as Address, tachiAbi, "escrow"), escrowAddr) && process.env.AGENT_REGISTRY_FROM_HEIGHT) {
     exists(`AgentRegistry ${registry} (logs from height ${process.env.AGENT_REGISTRY_FROM_HEIGHT})`);
   } else {
+    // The old registry's ENSIP-25 record is cleared in seedEns (remembered here, in case of a crash in between).
+    if (registry && isAddress(registry) && process.env.AGENT_ID) save({ AGENT_REGISTRATION_PREVIOUS: `${getAddress(registry)}:${process.env.AGENT_ID}` });
     const fromHeight = await tachiLogSource(env("TACHI_RPC_URL")).latestHeight();
     registry = await deploy(relayKey, "AgentRegistry", "AgentRegistry", encodeAbiParameters([{ type: "address" }], [escrowAddr]));
     save({ AGENT_REGISTRY_ADDRESS: registry, NEXT_PUBLIC_AGENT_REGISTRY: registry, AGENT_REGISTRY_FROM_HEIGHT: String(fromHeight) });
@@ -381,6 +419,12 @@ async function seedEns(t: Awaited<ReturnType<typeof seedTachi>>) {
     [registration, "1"],
   ];
   if (PUBLIC_URL) texts.push(["agent-endpoint[a2a]", PUBLIC_URL]);
+  // A redeployed AgentRegistry: the old agent-registration record must no longer claim the agent.
+  const [prevRegistry, prevId] = (process.env.AGENT_REGISTRATION_PREVIOUS ?? "").split(":");
+  if (prevRegistry && isAddress(prevRegistry) && prevId) {
+    const old = agentRegistrationKey(TACHI_CHAIN_ID, getAddress(prevRegistry), BigInt(prevId));
+    if (old !== registration) texts.push([old, ""]);
+  }
   for (const [key, value] of texts) {
     const shown = key.length > 60 ? `${key.slice(0, 60)}…` : key;
     if ((await readTextFrom(resolver, AGENT_NAME, key, d.pub)) === value) exists(`${AGENT_NAME} text ${shown}`);

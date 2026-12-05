@@ -11,6 +11,7 @@ import { checkLead, type LeadCheck } from "../lib/post";
 import { canApprove, invalidateApprover } from "../lib/role";
 import { useSigner } from "../lib/signer";
 import type { RoomSnapshot } from "../lib/room-client";
+import styles from "./LeadControls.module.css";
 import { handOffTx, leadOffer, sendTxs, setEvaluatorMsg, takeBackTx } from "../lib/room-actions";
 
 const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message;
@@ -113,25 +114,28 @@ export function LeadControls({ live, me, rules, send, onRolesChanged }: {
   });
 
   return (
-    <section>
-      <h2>Lead</h2>
-      <ChainGuard>
-        {leadHolds === false && <button type="button" disabled={!!busy} onClick={() => void run("hand", () => setRole(true, lead))}>Hand decisions to {leadName}</button>}
-        {leadHolds && <>{leadName} approves steerers. <button type="button" disabled={!!busy} onClick={() => void run("take", () => setRole(false, lead))}>Take back</button></>}
-      </ChainGuard>
+    <section className={`card ${styles.lead}`} aria-labelledby="lead-title">
+      <h2 id="lead-title" className={styles.title}>Lead</h2>
+      <div className={`button-row ${styles.roles}`}>
+        <ChainGuard>
+          {leadHolds === false && <button type="button" disabled={!!busy} onClick={() => void run("hand", () => setRole(true, lead))}>Hand decisions to {leadName}</button>}
+          {leadHolds && <><span className={styles.holds}>{leadName} approves steerers.</span> <button type="button" disabled={!!busy} onClick={() => void run("take", () => setRole(false, lead))}>Take back</button></>}
+        </ChainGuard>
+      </div>
       {live.jobId && (
-        <form onSubmit={(e) => { e.preventDefault(); void change(); }}>
-          <p>
-            <label>New lead <input value={newLead} onChange={(e) => setNewLead(e.target.value)} placeholder="carol.eth" autoComplete="off" /></label>{" "}
-            {check === "checking" && "checking…"}
-          </p>
-          {check !== null && check !== "checking" && !check.ok && <p role="alert">{check.error}</p>}
-          {ok && !offer && <p>Waiting for {newLead.trim()} to accept. Send them this link: <code>{invite}</code></p>}
-          {ok && offer && <ChainGuard><button type="submit" disabled={!!busy}>Change lead to {newLead.trim()}</button></ChainGuard>}
+        <form className={`form ${styles.change}`} onSubmit={(e) => { e.preventDefault(); void change(); }}>
+          <div className="field">
+            <label htmlFor="new-lead">New lead</label>
+            <input id="new-lead" value={newLead} onChange={(e) => setNewLead(e.target.value)} placeholder="carol.eth" autoComplete="off" aria-invalid={check !== null && check !== "checking" && !check.ok} />
+            {check === "checking" && <p className="field-hint">checking…</p>}
+            {check !== null && check !== "checking" && !check.ok && <p role="alert">{check.error}</p>}
+          </div>
+          {ok && !offer && <p className={styles.invite}>Waiting for {newLead.trim()} to accept. Send them this link: <code>{invite}</code></p>}
+          {ok && offer && <div className="button-row"><ChainGuard><button type="submit" disabled={!!busy}>Change lead to {newLead.trim()}</button></ChainGuard></div>}
         </form>
       )}
       {outgoing && busy !== "revoke" && error && (
-        <p><button type="button" onClick={() => void run("revoke", async () => { await setRole(false, outgoing); setOutgoing(null); })}>Retry taking back the old lead's approvals</button></p>
+        <p className={styles.retry}><button type="button" onClick={() => void run("revoke", async () => { await setRole(false, outgoing); setOutgoing(null); })}>Retry taking back the old lead's approvals</button></p>
       )}
       {error && <p role="alert">{error}</p>}
     </section>
@@ -156,7 +160,7 @@ export function CandidateAccept({ live, me, invited, send }: { live: RoomSnapsho
   }, [invited, me]);
 
   if (!isInvitee || !live.jobId || live.leadBps === undefined || same(me, live.client) || same(me, live.evaluator)) return null;
-  if (live.leadOffers?.some((o) => same(o.lead, me) && o.accept.expiry > nowS())) return <p>You offered to lead. Waiting for the client to confirm.</p>;
+  if (live.leadOffers?.some((o) => same(o.lead, me) && o.accept.expiry > nowS())) return <p className={styles.offered}>You offered to lead. Waiting for the client to confirm.</p>;
 
   async function offer() {
     setBusy(true);
@@ -172,9 +176,9 @@ export function CandidateAccept({ live, me, invited, send }: { live: RoomSnapsho
   }
 
   return (
-    <section>
+    <section className={`card ${styles.candidate}`} aria-label="Lead invitation">
       <p>The client asked you to take over as lead (fee {live.leadBps / 100}%).</p>
-      <ChainGuard><button type="button" disabled={busy} onClick={() => void offer()}>Accept lead role</button></ChainGuard>
+      <div className="button-row"><ChainGuard><button type="button" className="btn-primary" disabled={busy} onClick={() => void offer()}>Accept lead role</button></ChainGuard></div>
       {error && <p role="alert">{error}</p>}
     </section>
   );

@@ -59,3 +59,11 @@ export const config: Config = new Proxy({} as Config, {
 
 /** Absolute URL of a room server path, e.g. serverUrl("/targets"). */
 export const serverUrl = (path: string) => `${config.roomServer.replace(/\/$/, "")}${path}`;
+
+/** Explorer bases: optional, never part of getConfig's required set. Read on every call. */
+export function explorers(): { sepolia: string; tachi: string } {
+  return {
+    sepolia: (process.env.NEXT_PUBLIC_SEPOLIA_EXPLORER || "https://sepolia.etherscan.io").replace(/\/+$/, ""),
+    tachi: (process.env.NEXT_PUBLIC_TACHI_EXPLORER || "https://signet.tachibtcscan.com").replace(/\/+$/, ""),
+  };
+}

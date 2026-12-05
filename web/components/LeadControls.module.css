@@ -1,0 +1,12 @@
+.lead { padding: var(--s-4) var(--s-5); }
+.title { font-size: var(--step-2); margin: 0 0 var(--s-3); }
+.roles { font-size: var(--step--1); }
+.holds { color: var(--lichen); }
+.change { margin-top: var(--s-5); gap: var(--s-3); }
+.invite { margin: 0; font-size: var(--step--1); color: var(--lichen); }
+.invite code { display: block; margin-top: var(--s-2); padding: var(--s-2); overflow-wrap: anywhere; color: var(--parchment); background: var(--baize); }
+.retry { margin: var(--s-4) 0 0; }
+.lead [role="alert"] { margin: var(--s-3) 0 0; font-size: var(--step--1); }
+.candidate { border-color: var(--gilt-deep); display: grid; gap: var(--s-3); }
+.candidate p { margin: 0; }
+.offered { margin: 0; color: var(--lichen); }

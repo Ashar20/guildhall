@@ -1,0 +1,51 @@
+/* The feed is the room's test log, set like the landing's proof sheet: a ledger page with a punched margin. */
+.title { font-size: var(--step-3); margin: 0 0 var(--s-4); }
+.empty { color: var(--lichen); }
+
+.log {
+  list-style: none;
+  margin: 0;
+  padding: var(--s-3) 0;
+  background: var(--ledger);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  position: relative;
+  font-size: var(--step--1);
+  line-height: 1.5;
+}
+.log::before {
+  content: "";
+  position: absolute;
+  inset: var(--s-3) auto var(--s-3) calc(3.6rem + var(--s-3) * 2);
+  border-left: 1px solid var(--rule);
+}
+
+.line {
+  display: grid;
+  grid-template-columns: 3.6rem minmax(0, 1fr);
+  gap: var(--s-3) calc(var(--s-3) * 2);
+  padding: var(--s-2) var(--s-4) var(--s-2) var(--s-3);
+  margin: 0;
+}
+.line + .line { margin: 0; }
+
+.who { font: 400 0.75rem / 1.9 var(--font-mono); color: var(--lichen); opacity: 0.8; text-align: right; }
+.what { color: var(--parchment); overflow-wrap: anywhere; min-width: 0; }
+
+.line[data-tone="quiet"] .what { color: var(--lichen); }
+.line[data-tone="test"] .what { font: 400 0.75rem / 1.75 var(--font-mono); color: var(--lichen); }
+.line[data-tone="mark"] .what { font-weight: 600; }
+.line[data-tone="steer"] .what { font-style: italic; color: var(--parchment); }
+.line[data-tone="alert"] .what { color: var(--seal); }
+.line[data-tone="alert"] .who { color: var(--seal); }
+
+/* Proven: the only gilt in the log, as [PASS] is on the landing. */
+.line[data-tone="proven"] { background: color-mix(in srgb, var(--gilt) 9%, var(--ledger)); box-shadow: inset 2px 0 0 var(--gilt); }
+.line[data-tone="proven"] .who { color: var(--gilt); opacity: 1; }
+.line[data-tone="proven"] .what { color: var(--gilt); font-weight: 600; }
+
+@media (max-width: 30rem) {
+  .log::before { left: calc(3rem + var(--s-4)); }
+  .line { grid-template-columns: 3rem minmax(0, 1fr); column-gap: var(--s-4); padding-left: var(--s-2); }
+  .who { font-size: 0.7rem; }
+}

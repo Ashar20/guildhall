@@ -9,6 +9,7 @@ import { WrongChain, useSigner } from "../../lib/signer";
 import { SEPOLIA_CHAIN_ID } from "../../lib/wagmi";
 import { config } from "../../lib/config";
 import { SKILLS } from "../../lib/register";
+import styles from "./page.module.css";
 import {
   DEFAULT_DEADLINE_HOURS,
   LEAD_FEE_PCT,
@@ -174,91 +175,101 @@ export default function PostPage() {
 
   if (done) {
     return (
-      <main>
-        <h1>Post a task</h1>
-        <p>Waiting for {done.lead} to accept</p>
-        <p>Room: <a href={`/${done.room}`}>{done.room}</a></p>
+      <main className={styles.page}>
+        <header className="page-head"><h1>Post a task</h1></header>
+        <div className={`card ${styles.done}`}>
+          <p className={styles.waiting}>Waiting for {done.lead} to accept</p>
+          <p className={styles.room}>Room: <a href={`/${done.room}`}>{done.room}</a></p>
+        </div>
       </main>
     );
   }
 
   return (
-    <main>
-      <h1>Post a task</h1>
-      <p>The agent audits the contract; certified steerers guide it. Your reward is locked in escrow once the lead accepts.</p>
-      {loadError && <p role="alert">{loadError}</p>}
+    <main className={styles.page}>
+      <header className="page-head">
+        <h1>Post a task</h1>
+        <p>The agent audits the contract; certified steerers guide it. Your reward is locked in escrow once the lead accepts.</p>
+      </header>
+      {loadError && <p role="alert" className={styles.loadError}>{loadError}</p>}
       <ChainGuard>
         {address && (
-          <form onSubmit={(e) => { e.preventDefault(); void post(); }}>
-            <p>Client: <Identity address={address} /></p>
-            <p>
-              <label>
-                Contract{" "}
-                <select value={target} onChange={(e) => setTarget(e.target.value)}>
+          <form className={`card form ${styles.form}`} onSubmit={(e) => { e.preventDefault(); void post(); }}>
+            <p className={styles.wallet}>Client <Identity address={address} /></p>
+
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="post-contract">Contract</label>
+                <select id="post-contract" value={target} onChange={(e) => setTarget(e.target.value)}>
                   {targets.map((t) => <option key={t} value={t}>{t}</option>)}
                 </select>
-              </label>
-            </p>
-            <p>
-              <label>
-                Agent{" "}
-                <select value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+              </div>
+              <div className="field">
+                <label htmlFor="post-agent">Agent</label>
+                <select id="post-agent" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
                   {agents.map((a) => <option key={String(a.agentId)} value={String(a.agentId)}>{a.ensName}</option>)}
                 </select>
-              </label>
-              {agent && <> owned by <Identity address={agent.owner as Address} /></>}
-            </p>
-            {agents.length === 0 && !loadError && <p role="alert">No agent is registered yet.</p>}
-            {ownAgent && <p role="alert">You own this agent; post from another wallet.</p>}
-            <p>
-              <label>
-                Reward (tUSD){" "}
-                <input value={reward} onChange={(e) => setReward(e.target.value)} inputMode="decimal" size={10} />
-              </label>{" "}
-              <button type="button" onClick={() => void getTestUsd()}>Get test tUSD</button>
-              {faucet && <> {faucet}</>}
-            </p>
-            {amount === null && <p role="alert">Enter a positive amount (up to 6 decimals)</p>}
+                {agent && <p className="field-hint">Owned by <Identity address={agent.owner as Address} /></p>}
+                {agents.length === 0 && !loadError && <p role="alert">No agent is registered yet.</p>}
+                {ownAgent && <p role="alert">You own this agent; post from another wallet.</p>}
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="post-reward">Reward (tUSD)</label>
+              <div className={styles.reward}>
+                <input id="post-reward" value={reward} onChange={(e) => setReward(e.target.value)} inputMode="decimal" size={10} aria-invalid={amount === null} />
+                <button type="button" onClick={() => void getTestUsd()}>Get test tUSD</button>
+              </div>
+              {faucet && <p className="field-hint" role="status">{faucet}</p>}
+              {amount === null && <p role="alert">Enter a positive amount (up to 6 decimals)</p>}
+            </div>
+
             <fieldset>
               <legend>Minimum to steer and to lead</legend>
-              <label>
-                Skill{" "}
-                <select value={skill} onChange={(e) => setSkill(e.target.value)}>
-                  {SKILLS.map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
-              </label>{" "}
-              <label>
-                Minimum score <input value={minScore} onChange={(e) => setMinScore(e.target.value)} inputMode="numeric" size={4} />
-              </label>
+              <div className="field-row">
+                <div className="field">
+                  <label htmlFor="post-skill">Skill</label>
+                  <select id="post-skill" value={skill} onChange={(e) => setSkill(e.target.value)}>
+                    {SKILLS.map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="post-min-score">Minimum score</label>
+                  <input id="post-min-score" value={minScore} onChange={(e) => setMinScore(e.target.value)} inputMode="numeric" size={4} />
+                </div>
+              </div>
             </fieldset>
-            <p>
-              <label>
-                Lead <input value={leadName} onChange={(e) => setLeadName(e.target.value)} placeholder="bob.eth" autoComplete="off" />
-              </label>{" "}
-              {leadOk && <>certified as {leadOk.certName}</>}
-              {lead === "checking" && <>checking…</>}
-            </p>
-            {lead !== null && lead !== "checking" && !lead.ok && <p role="alert">{lead.error}</p>}
-            <p>
-              <label>
-                Lead fee (%) <input type="number" min={0} max={LEAD_FEE_PCT.max} step={0.5} value={feePct} onChange={(e) => setFeePct(e.target.value)} />
-              </label>{" "}
-              paid from the agent owner's share, on approve or reject
-            </p>
-            {!feeOk && <p role="alert">The lead fee is 0–{LEAD_FEE_PCT.max}%</p>}
-            <p>
-              <label>
-                Deadline (hours) <input type="number" min={1} value={hours} onChange={(e) => setHours(e.target.value)} />
-              </label>
-            </p>
-            <p>
+
+            <div className="field">
+              <label htmlFor="post-lead">Lead</label>
+              <input id="post-lead" value={leadName} onChange={(e) => setLeadName(e.target.value)} placeholder="bob.eth" autoComplete="off" aria-invalid={lead !== null && lead !== "checking" && !lead.ok} />
+              {leadOk && <p className={`field-hint ${styles.ok}`}>certified as {leadOk.certName}</p>}
+              {lead === "checking" && <p className="field-hint">checking…</p>}
+              {lead !== null && lead !== "checking" && !lead.ok && <p role="alert">{lead.error}</p>}
+            </div>
+
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="post-fee">Lead fee (%)</label>
+                <input id="post-fee" type="number" min={0} max={LEAD_FEE_PCT.max} step={0.5} value={feePct} onChange={(e) => setFeePct(e.target.value)} aria-invalid={!feeOk} />
+                <p className="field-hint">paid from the agent owner's share, on approve or reject</p>
+                {!feeOk && <p role="alert">The lead fee is 0–{LEAD_FEE_PCT.max}%</p>}
+              </div>
+              <div className="field">
+                <label htmlFor="post-hours">Deadline (hours)</label>
+                <input id="post-hours" type="number" min={1} value={hours} onChange={(e) => setHours(e.target.value)} />
+              </div>
+            </div>
+
+            <div className="button-row">
               <button type="submit" disabled={!canPost}>{busy ?? "Post task"}</button>
-            </p>
+            </div>
             {error && <p role="alert">{error}</p>}
             {unsent && !busy && (
-              <p>
+              <p className={styles.unsent}>
                 {unsent.room} is created and the job is signed, but the room server didn't take it.{" "}
-                <button type="button" onClick={() => void retry()}>Retry</button>
+                <button type="button" className="btn-primary" onClick={() => void retry()}>Retry</button>
               </p>
             )}
           </form>

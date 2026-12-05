@@ -84,7 +84,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
 import { draftJob, roomSlug, roomTxs } from "../lib/post";
 import { labelError } from "../lib/register";
 import PostPage from "../app/post/page";
-import Home from "../app/page";
+import TasksPage from "../app/tasks/page";
 
 beforeEach(() => {
   process.env.NEXT_PUBLIC_ROOM_SERVER = "http://srv.test";
@@ -291,9 +291,9 @@ describe("/post page", () => {
   });
 });
 
-describe("home", () => {
+describe("/tasks", () => {
   it("lists rooms with target, reward, status and client, and links to /post", async () => {
-    render(<Home />);
+    render(<TasksPage />);
     expect(await screen.findByRole("link", { name: "vulnerablevault-k3f9.rooms.guildhall.eth" })).toHaveAttribute("href", "/vulnerablevault-k3f9.rooms.guildhall.eth");
     expect(screen.getByText("250 tUSD")).toBeInTheDocument();
     expect(screen.getByText("Waiting for the lead")).toBeInTheDocument();

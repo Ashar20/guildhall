@@ -1,0 +1,13 @@
+.section {
+  max-width: var(--page);
+  margin-inline: auto;
+  padding: var(--s-9) var(--gutter);
+  border-top: 1px solid var(--rule);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: var(--s-6);
+}
+.title { font-size: var(--step-5); line-height: 0.98; letter-spacing: -0.02em; margin: 0; max-width: 14ch; }
+.actions { display: flex; flex-wrap: wrap; gap: var(--s-3); }

@@ -1,0 +1,75 @@
+.hero {
+  max-width: var(--page);
+  margin-inline: auto;
+  padding: var(--s-8) var(--gutter) var(--s-9);
+  display: grid;
+  gap: var(--s-7);
+  align-items: end;
+}
+@media (min-width: 60rem) {
+  .hero {
+    grid-template-columns: minmax(0, 6fr) minmax(0, 5fr);
+    grid-template-areas: "title title" "copy sheet";
+    column-gap: var(--s-8);
+    row-gap: var(--s-6);
+    align-items: start;
+    padding-top: var(--s-9);
+  }
+  .title { grid-area: title; margin-bottom: 0; }
+  .copy { grid-area: copy; padding-top: var(--s-2); }
+  .sheet { grid-area: sheet; }
+}
+
+.title {
+  font-size: clamp(2.9rem, 0.9rem + 5.6vw, 6.5rem);
+  line-height: 0.96;
+  letter-spacing: -0.025em;
+  margin: 0;
+  text-wrap: balance;
+}
+.line { display: block; }
+@media (min-width: 60rem) { .line { white-space: nowrap; } }
+
+.lede { font-size: var(--step-1); line-height: 1.55; color: var(--lichen); max-width: 34rem; margin-bottom: var(--s-6); }
+.actions { display: flex; flex-wrap: wrap; gap: var(--s-3); }
+
+/* The proof sheet: a test log on a ledger page. */
+.sheet {
+  margin: 0;
+  background: var(--ledger);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  padding: var(--s-5) var(--s-5) var(--s-4);
+  box-shadow: 0 1px 0 rgba(236, 228, 207, 0.04) inset, 0 30px 60px -30px rgba(0, 0, 0, 0.55);
+  position: relative;
+}
+.sheet::before {
+  /* a punched margin, like a ledger page */
+  content: "";
+  position: absolute;
+  inset: var(--s-4) auto var(--s-4) 2.6rem;
+  border-left: 1px solid var(--rule);
+}
+.caption { font: italic 400 var(--step-1) / 1.2 var(--font-display); color: var(--lichen); margin: 0 0 var(--s-4) 2.6rem; padding-left: var(--s-4); }
+.log { list-style: none; margin: 0; padding: 0; font: 400 0.84rem / 1.5 var(--font-mono); }
+.log li {
+  display: grid;
+  grid-template-columns: 2.6rem minmax(0, 1fr);
+  gap: var(--s-4);
+  padding: var(--s-2) 0;
+  margin: 0;
+  animation: enter 520ms var(--ease-out) both;
+  animation-delay: calc(350ms + var(--i) * 420ms);
+}
+.who { color: var(--lichen); opacity: 0.8; text-align: right; }
+.what { color: var(--parchment); overflow-wrap: anywhere; }
+.pass .what { color: var(--gilt); }
+
+@keyframes enter {
+  from { opacity: 0; transform: translateY(0.35rem); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .log li { animation: none; }
+  }

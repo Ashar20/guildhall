@@ -1,0 +1,17 @@
+.playbook { margin-top: var(--s-5); }
+.title { font-size: var(--step-3); margin: 0 0 var(--s-2); }
+.lede { color: var(--lichen); margin-bottom: var(--s-4); }
+.empty { color: var(--lichen); }
+.lessons { margin: 0; padding: 0; list-style: none; counter-reset: lesson; }
+.lessons li {
+  counter-increment: lesson;
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr);
+  column-gap: var(--s-3);
+  padding: var(--s-3) 0;
+  margin: 0;
+  border-top: 1px solid var(--rule);
+}
+.lessons li::before { content: counter(lesson); grid-row: span 2; font: 500 var(--step-0) / 1.5 var(--font-body); font-variant-numeric: lining-nums tabular-nums; color: var(--gilt-deep); }
+.rule { overflow-wrap: anywhere; }
+.lessons small { grid-column: 2; overflow-wrap: anywhere; }

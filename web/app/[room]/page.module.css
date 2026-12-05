@@ -1,0 +1,40 @@
+/* The room: a wide page. Feed and playbook on the left, the room's standing, rules and decisions beside them. */
+.page { max-width: var(--page); }
+
+.head { margin-bottom: var(--s-6); display: grid; gap: var(--s-3); }
+.back { margin: 0; font-size: var(--step--1); }
+.back a { color: var(--lichen); text-decoration: none; }
+.back a:hover { color: var(--parchment); text-decoration: underline; }
+.title {
+  margin: 0;
+  font: 500 clamp(1.25rem, 0.9rem + 1.6vw, 2rem) / 1.25 var(--font-mono);
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.wallet { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+
+.serverError { margin-bottom: var(--s-5); }
+
+.loading { display: grid; gap: var(--s-4); max-width: 26rem; }
+
+.layout { display: grid; gap: var(--s-6); }
+.side, .work { display: grid; gap: var(--s-4); align-content: start; min-width: 0; }
+@media (min-width: 64rem) {
+  .layout { grid-template-columns: minmax(0, 1fr) 22rem; grid-template-areas: "work side"; column-gap: var(--s-7); }
+  .work { grid-area: work; }
+  .side { grid-area: side; }
+}
+
+.panel { padding: var(--s-4) var(--s-5); }
+.panel > :last-child { margin-bottom: 0; }
+
+.standing { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-3); margin: 0 0 var(--s-4); }
+.status { font-weight: 600; }
+.reward { font: 600 var(--step-0) / 1 var(--font-body); color: var(--gilt); margin-left: auto; font-variant-numeric: lining-nums tabular-nums; }
+
+.people { margin: 0 0 var(--s-3); display: grid; gap: var(--s-2); font-size: var(--step--1); }
+.people > div { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: var(--s-3); align-items: center; }
+.people dt { color: var(--lichen); }
+.people dd { margin: 0; min-width: 0; }
+
+.note { margin: 0; }

@@ -1,4 +1,5 @@
 import type { ViewerRole } from "../lib/role";
+import styles from "./RoleBadge.module.css";
 
 const LABEL: Record<ViewerRole, string> = {
   client: "Client",
@@ -12,7 +13,7 @@ const LABEL: Record<ViewerRole, string> = {
 /** The viewer's role in this room. */
 export function RoleBadge({ role }: { role: ViewerRole }) {
   return (
-    <span aria-label="Your role" style={{ border: "1px solid currentColor", borderRadius: 999, padding: "0.05rem 0.6rem", fontSize: "0.85em" }}>
+    <span aria-label="Your role" className={styles.badge} data-role={role}>
       {LABEL[role]}
     </span>
   );

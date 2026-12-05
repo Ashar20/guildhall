@@ -1,0 +1,6 @@
+.page { max-width: 44rem; }
+.form { max-width: 36rem; }
+.wallet { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); font-size: var(--step--1); color: var(--lichen); }
+.done { max-width: 36rem; }
+.minted { font: 500 var(--step-1) / 1.35 var(--font-body); font-variant-numeric: lining-nums; color: var(--gilt); margin-bottom: var(--s-3); overflow-wrap: anywhere; }
+.next { color: var(--lichen); margin: 0; }

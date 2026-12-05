@@ -43,7 +43,7 @@ export function Identity({ address }: { address: Address }) {
   return (
     <span className={styles.identity} title={address}>
       {profile?.avatar && <img className={styles.avatar} src={profile.avatar} alt={profile.name ?? address} />}
-      <span>{profile?.name ?? shortAddress(address)}</span>
+      <span className={profile?.name ? styles.name : styles.address}>{profile?.name ?? shortAddress(address)}</span>
     </span>
   );
 }

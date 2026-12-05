@@ -15,6 +15,6 @@ agent/playbook.json
 .DS_Store
 .superpowers/
 agent/rooms.json
-.next/
+.next*/
 next-env.d.ts
 web/tsconfig.tsbuildinfo

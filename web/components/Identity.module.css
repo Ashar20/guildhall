@@ -1,2 +1,5 @@
-.identity { display: inline-flex; align-items: center; gap: 0.4rem; font-family: ui-monospace, monospace; }
-.avatar { width: 1.4rem; height: 1.4rem; border-radius: 50%; object-fit: cover; }
+/* A primary ENS name reads as a name (body face); a bare address is a hash, so mono. */
+.identity { display: inline-flex; align-items: center; gap: 0.4rem; max-width: 100%; vertical-align: middle; }
+.name { overflow-wrap: anywhere; }
+.address { font-family: var(--font-mono); font-size: 0.86em; }
+.avatar { width: 1.4rem; height: 1.4rem; border-radius: 50%; object-fit: cover; flex: none; border: 1px solid var(--rule); }

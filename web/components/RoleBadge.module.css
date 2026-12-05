@@ -1,0 +1,18 @@
+/* Weight follows standing in the room: the people who decide are gilt, members parchment, outsiders lichen. */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  font: 600 var(--step--1) / 1.2 var(--font-body);
+  letter-spacing: 0.01em;
+  color: var(--lichen);
+  white-space: nowrap;
+}
+.badge[data-role="client"] { border-color: var(--gilt-deep); color: var(--gilt); }
+.badge[data-role="lead"] { background: var(--gilt); border-color: var(--gilt); color: var(--baize); }
+.badge[data-role="steerer"] { border-color: var(--parchment); color: var(--parchment); }
+.badge[data-role="applicant"] { border-style: dashed; border-color: var(--lichen); color: var(--parchment); }
+.badge[data-role="certified"] { border-color: var(--lichen); }
+.badge[data-role="visitor"] { border-style: dotted; }

@@ -52,8 +52,9 @@ scripts/          seed.ts (idempotent deploy/seed), registrar deploys, spikes
 cp .env.example .env                # testnet keys only; deployed addresses are in docs/DEPLOY.md
 npm install
 cd contracts && forge install foundry-rs/forge-std --no-git && forge test && cd ..
-npm run seed                        # checks the ENS tree + Tachi contracts (prints "exists" for each; deploys what's missing)
-npm run agent                       # room server on :8787; startup must show the Tachi relay and Sepolia scores, not FAKE
+npm run seed                        # checks the ENS tree + Tachi contracts (prints "exists" for each; deploys what's missing or outdated)
+npm run setup:scorer                # the room server's score wallet: SCORER_KEY, funded, ROLE_SET_TEXT on the cert resolver
+npm run agent                       # room server on :8787; refuses to start on a partial config (ALLOW_FAKE=1 for local fakes)
 npm run dev -w web                  # web app on :3000
 ```
 
@@ -87,7 +88,7 @@ Hosting (container + Vercel) is in [docs/DEPLOY.md](docs/DEPLOY.md).
 | `guild.target` | `src/demo/VulnerableVault.sol` |
 
 **Agent** `audit.agents.guildhall.eth`: `alias`, `description`, `avatar` (inline SVG), `class=Agent`,
-`agent-context` (ENSIP-26), `agent-registration[0x00010000045443484914c04a16aa72757119cf9c88307a6eaebd94fa48f1][1]=1`
+`agent-context` (ENSIP-26), `agent-registration[0x00010000045443484914ab63876fbeeb1f855498ff15659f3912e3856552][1]=1`
 (ENSIP-25: the ERC-7930 address of AgentRegistry on Tachi, chain id `0x54434849`, agent #1), and
 ENSIP-28 data records `accounts[1413695561]` / `accounts-chains` / signed consent listing the agent
 owner's Tachi account `0x7554Bf3Be785553C8F1472DB24E7a772161C8921`. `agent-endpoint[a2a]` is set
@@ -100,9 +101,13 @@ once the room server is publicly hosted (`PUBLIC_ROOM_SERVER_URL`, see docs/DEPL
 | Contract | Address |
 |---|---|
 | TestUSD | `0xEb0B2ab920f8f63759EAcF65b2018C3163404E12` |
-| GuildEscrowRelay (EIP-712 verifyingContract) | `0xeBA980Ab437a29e214573bdC8382D72a825A74e5` |
-| GuildEscrow | `0x3F2614F7f469a5af607d55Dd4b41C602e4fFe56E` |
-| AgentRegistry | `0xC04A16AA72757119CF9C88307A6EaeBd94fA48F1` (agent #1 = `audit.agents.guildhall.eth`, `security-review`) |
+| GuildEscrowRelay (EIP-712 verifyingContract) | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` |
+| GuildEscrow | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` |
+| AgentRegistry | `0xAb63876FbeEb1f855498Ff15659F3912E3856552` (agent #1 = `audit.agents.guildhall.eth`, `security-review`) |
+
+Redeployed on 2026-12-05 after the final review (permissionless `refundExpired`, credit points 1-3). The first
+escrow `0x3F2614F7…E56E`, its relay `0xeBA980Ab…74e5` and AgentRegistry `0xC04A16AA…48F1` are retired; see
+Known limits for the job stranded there.
 
 **Sepolia**: CertRegistrar `0x5845F4CCC7e72bC204822538CEfD0aC65521508f`, RoomRegistrar
 `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5`, plus the registries above. Tx hashes for every deploy
@@ -168,38 +173,47 @@ Room server container, Vercel and the post-hosting ENS step: [docs/DEPLOY.md](do
   [Signet faucet](https://faucet.tachibtc.com/signet) · [npm](https://www.npmjs.com/org/tachibtc) ·
   [Explorer](https://signet.tachibtcscan.com/) · [Telegram](https://t.me/+hyoDQk1mUxxjMTgy)
 
-### Live run (2026-12-05, local room server + web app against live Sepolia and Tachi Signet)
+### Live run (2026-12-05, after the final-review fixes; local room server + web app against live Sepolia and Tachi Signet)
 `npm run e2e` (scripts/e2e.ts) plays client, lead and steerer with three throwaway wallets (`E2E_*_KEY` in `.env`). It uses the web app's own
-transaction and message builders, so it sends exactly what the pages send. Run 1 stopped at the steer step: the agent's LLM calls failed, fixed in cb0ba45. Run 2 passed all 19 steps in 2.0 min.
-The wallets and the bob/alice certs persist across runs: run 2 reused the certs from run 1 and the lead's resolver.
-The room server and web app ran locally, so there is no public demo link yet.
+transaction and message builders, so it sends exactly what the pages send. This run used the redeployed escrow and a room server
+in real mode (no `ALLOW_FAKE`) whose environment held only its own variables: no `DEPLOYER_KEY`; scores were written by the
+scorer wallet `0xf96dE244713BE772Ec4e29b751b7dc39FF3cf2d8`. All 19 steps passed in 2.2 min. The wallets and the bob/alice certs persist
+from earlier runs. The room server and web app ran locally, so there is no public demo link yet.
 
-- Room: **`vulnerablevault-kgf7.rooms.guildhall.eth`**, target `src/demo/VulnerableVault.sol`, 100 tUSD, lead fee 5%, job #2 on Tachi
-- Lead: **`bob.certified.guildhall.eth`**; steerer: **`alice.certified.guildhall.eth`**, member name **`alice.vulnerablevault-kgf7.rooms.guildhall.eth`**
+The steerer is approved before the lead accepts: the audit starts the moment the escrow is funded, and a steer that re-proves a bug
+the agent already proved on its own earns no credit, so the steer goes in right after `job.started`. Here the steer's finding (`J1-1`)
+was proven 8 s after the job started; the agent's own audit proved the same reentrancy later (`J1-2`, not creditable to anyone).
+
+- Room: **`vulnerablevault-khxr.rooms.guildhall.eth`**, target `src/demo/VulnerableVault.sol`, 100 tUSD, lead fee 5%, job #1 on the new escrow
+- Lead: **`bob.certified.guildhall.eth`**; steerer: **`alice.certified.guildhall.eth`**, member name **`alice.vulnerablevault-khxr.rooms.guildhall.eth`**
 - Agent: `audit.agents.guildhall.eth` (AgentRegistry #1 on Tachi, discovered through `GET /agents`)
 
-| Step | Run | Chain | Tx |
-|---|---|---|---|
-| Register `bob.certified.guildhall.eth` (CertRegistrar) | run 1 | Sepolia | [`0x49871852…`](https://sepolia.etherscan.io/tx/0x49871852f81b491d9e7786f3e853878a9710f60297f9cea52b0fc6cc11f60239) |
-| Register `alice.certified.guildhall.eth` (CertRegistrar) | run 1 | Sepolia | [`0x7304c343…`](https://sepolia.etherscan.io/tx/0x7304c343c504d4c08cc77bdc425f1dd3a3f1c1f89424a965ebef4b9b6def4255) |
-| Client gets 1,000 tUSD (faucet) | run 2 | Tachi | [`9a1af45f90…`](https://signet.tachibtcscan.com/tx/0x9a1af45f909d9580d798c2d8c42a49ae0bc04890e6f41cb2dfb0c5866a6c6072) |
-| Room: member registry deploy | run 2 | Sepolia | [`0x248b8a10…`](https://sepolia.etherscan.io/tx/0x248b8a10cf74f5ab444090e9cebf5aac3c6c6d471dca5530e19243161eaac363) |
-| Room: `RoomRegistrar.open` (mints the room + guild.* records) | run 2 | Sepolia | [`0xdafb3aa7…`](https://sepolia.etherscan.io/tx/0xdafb3aa763e0705e634b21c3e6b8ee334d0b147b24ec8848d7f4c028d07f4794) |
-| Lead accepts → `createJobBySig` (escrow funded, `job.funded`) | run 2 | Tachi | [`6f3e77c886…`](https://signet.tachibtcscan.com/tx/0x6f3e77c8860b91bec03df11e768d5bce87a5f0c2f28a90b57203f513cfc35beb) |
-| Client hands decisions to the lead (ROLE_REGISTRAR) | run 2 | Sepolia | [`0xc338a277…`](https://sepolia.etherscan.io/tx/0xc338a277d3dd4650fca69005c06162bb73ee421724c7d7887cc371a6f47ea67a) |
-| Lead's resolver (deployed by its first approval) | run 1 | Sepolia | [`0x68b7d8f5…`](https://sepolia.etherscan.io/tx/0x68b7d8f5ed0334d3ffe1a40aff9076bc419a000fb4246f6e6dc0198813800ee2) |
-| Lead approves alice: register member name | run 2 | Sepolia | [`0x50705a28…`](https://sepolia.etherscan.io/tx/0x50705a28203b6c05961fb1befb935f8eb4e790cd791abc1333338a9e9cdb975e) |
-| Lead approves alice: `setAddr` | run 2 | Sepolia | [`0x3a378b30…`](https://sepolia.etherscan.io/tx/0x3a378b30a1d2383ac806e75440b327c545f44726fdd2749bc1357f1cd20a2808) |
-| Steer "check withdraw() for reentrancy" → `steer.confirmed` + `finding.proven` (critical, PoC passed) | run 2 | off-chain | (signed EIP-712) |
-| Lead credits 3 → `creditBySig`; alice's `guild.score` reads **3** on Sepolia | run 2 | Tachi | [`d0ba5a2d31…`](https://signet.tachibtcscan.com/tx/0xd0ba5a2d31a78e979108ff637b4aaf524c3747d5e404c14d5facf1bd72f2d653) |
-| Lead approves the payout → `releaseBySig` (`job.approved`) | run 2 | Tachi | [`49f7764d1e…`](https://signet.tachibtcscan.com/tx/0x49f7764d1edc108377f16860a812b5ac08d057b8b4ce968f83b430d957d1a664) |
+| Step | Chain | Tx |
+|---|---|---|
+| Room: member registry deploy | Sepolia | [`0x827a0bf6…`](https://sepolia.etherscan.io/tx/0x827a0bf60e0ab8d8eecc88ab9fc291e48c94ce84b18b3400bcf02698ea31fc5e) |
+| Room: `RoomRegistrar.open` (mints the room + guild.* records) | Sepolia | [`0x9d6b9f2d…`](https://sepolia.etherscan.io/tx/0x9d6b9f2dac02c5f05bcf1e4d3d79cf6be0c3ef1081aff4618a36743f9761f9c6) |
+| `POST /jobs/draft` (the server checks bob's certification live) → `lead.invited` | off-chain | (signed EIP-712 CreateJob + permit) |
+| alice applies → `apply.received` | off-chain | (signed EIP-712) |
+| Client hands decisions to the lead (ROLE_REGISTRAR) | Sepolia | [`0xd8bd649c…`](https://sepolia.etherscan.io/tx/0xd8bd649c39b3d7f06cebbbeef08ac329f147b6e48d6477c31b3cff4db5ff979a) |
+| Lead approves alice: register member name | Sepolia | [`0xf21d3882…`](https://sepolia.etherscan.io/tx/0xf21d3882d1b0a3ddbd74111ca7adb2043acf6fbbe6b7df6161cce9ac3d92b402) |
+| Lead approves alice: `setAddr` | Sepolia | [`0xd59ff355…`](https://sepolia.etherscan.io/tx/0xd59ff3555e76f0f5f624c199ec539a22ad5183af9a8890ab48287f3d7c221fa0) |
+| Lead accepts → `createJobBySig` (escrow funded, `job.funded`) | Tachi | [`5eef26dfe7…`](https://signet.tachibtcscan.com/tx/0x5eef26dfe7fbfe7c6a5cdc8086b7eeb8e6dc290b024ae3ebc8e0237e771c519a) |
+| Steer "check withdraw() for reentrancy" → `steer.confirmed` + `finding.proven` `J1-1` (critical, PoC passed in the forge sandbox) | off-chain | (signed EIP-712) |
+| Lead credits 3 for `J1-1` → `creditBySig`; alice's `guild.score` reads **6** on Sepolia (written by the scorer) | Tachi | [`de96c40870…`](https://signet.tachibtcscan.com/tx/0xde96c40870d089fcdd7f09bf7fe557813d298920cbea087bd4e9c964613637b6) |
+| A second credit for `J1-1` → refused ("this finding was already credited"), nothing relayed, score unchanged | off-chain | (none) |
+| Lead approves the payout → `releaseBySig` (`job.approved`) | Tachi | [`9ab0c015b7…`](https://signet.tachibtcscan.com/tx/0x9ab0c015b72db4e105ce2dd1f675cdc2151c2b598fd73cc103a5460dae8d1ea1) |
 
 Payout of 100 tUSD (GuildEscrow: platform 1000 bps, steerers 3000 bps, lead 500 bps, the agent owner gets the rest):
-platform +10, alice +30, bob +5, agent owner (`0x7554…8921`) +55, all as expected. Catch-up was checked twice: right after
-funding, and mid-job before the payout. Each time a late joiner read `GET /rooms/<name>/state` and the driver asserted
-that its history holds these events in this order, with others allowed in between: lead.invited, job.funded and job.started
-for the first check; for the second also apply.received, member.approved, steer.received, steer.confirmed and finding.proven.
-The second check also asserted the job, lead, client and alice's approved application.
+platform +10, alice +30, bob +5, agent owner (`0x7554…8921`) +55, all as expected. Catch-up was checked mid-job, before the payout:
+a late joiner read `GET /rooms/<name>/state` and the driver asserted that its history holds lead.invited, apply.received,
+member.approved, job.funded, job.started, steer.received, steer.confirmed and finding.proven in this order (others allowed in
+between), plus the job, lead, client and alice's approved application.
+
+Earlier runs (same day, before the fixes, on the retired escrow): run 1 stopped at the steer step (the agent's LLM calls failed,
+fixed in cb0ba45) and left job #1 funded; run 2 passed (room `vulnerablevault-kgf7.rooms.guildhall.eth`, job #2). Their certification
+txs registered bob ([`0x49871852…`](https://sepolia.etherscan.io/tx/0x49871852f81b491d9e7786f3e853878a9710f60297f9cea52b0fc6cc11f60239))
+and alice ([`0x7304c343…`](https://sepolia.etherscan.io/tx/0x7304c343c504d4c08cc77bdc425f1dd3a3f1c1f89424a965ebef4b9b6def4255)), and the
+lead's resolver ([`0x68b7d8f5…`](https://sepolia.etherscan.io/tx/0x68b7d8f5ed0334d3ffe1a40aff9076bc419a000fb4246f6e6dc0198813800ee2)).
 
 ### Agentic Markets Finalist (top 10)
 Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.
@@ -209,11 +223,45 @@ Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 25
 - Users' keys are never touched; steers are EIP-712 signed with nonce + expiry; roles re-checked per message.
 - Steers are **hints, not commands**: the agent tests every claim; contradicted steers are rejected and flagged.
 - No wallet can hold two roles on one job (enforced in `GuildEscrow`).
-- Generated exploit tests run in the local EVM only (`ffi` off, forbidden cheatcodes rejected).
+- Generated exploit tests are untrusted code, so forge runs with an empty environment (only PATH, HOME and Foundry's paths:
+  no server key is readable through `vm.env*`), `ffi` off, no file permissions, `--offline` and HTTP(S) proxies pointed at a
+  closed port (fork and `vm.rpc` requests fail). A source check also rejects env/fork/rpc/file cheatcodes and foreign imports,
+  but it is defence in depth only: a test can assemble a cheatcode call from string pieces. The sandbox is what holds; a test
+  could still burn CPU for up to the 90 s timeout.
+- Each service gets only its own secrets (docs/DEPLOY.md): the room server holds the Tachi relay key, the scorer key (only
+  ROLE_SET_TEXT on the cert resolver) and the Anthropic key, never `DEPLOYER_KEY`; it drops unrelated keys from its environment.
+- The room server refuses to start on a partial config instead of faking money or scores (`ALLOW_FAKE=1` is for tests only).
+- `POST /jobs` (un-escrowed audits) needs `ADMIN_TOKEN` and can't touch a room with a client.
+- Credits pay one specific proven steer once: the credit names the `finding.proven` id, which must come from that steerer's steer
+  in the current job and not repeat a finding the agent proved on its own (same function and vulnerability class). On chain,
+  `creditSteer` takes 1-3 points per call.
+- AcceptLead binds the room, the client and the **lead fee rate** only, not the amount, deadline or agent owner: the server builds the
+  lead's accept from the pending draft it shows the lead, and the escrow takes those from the client's signed CreateJob.
 - `.env` is git-ignored. **Testnet keys only.**
+
+## Known limits
+- **Decline is browser-local.** [Decline] hides an application in that browser only; the server keeps it pending.
+- **Member records live in the approver's resolver.** A lead who approved members (records on the lead's resolver) and is then
+  replaced, or whose registrar role the client takes back, can wipe those members' address records. The client can re-approve.
+- **Revocation can be sidestepped** by registering a new cert label (it starts at score 0). Rooms that care should set a score floor
+  (`guild.steer` / `guild.evaluate` with `score>=N`).
+- **In-memory state:** the faucet's hourly cap and the score writer's `lastWritten` cache reset on restart (the per-address faucet
+  cooldown and credited findings are persisted).
+- **Credits are bound off-chain.** The finding-id rule and the score write are enforced by the room server. A lead can still sign
+  Credits and submit them to `GuildEscrowRelay` directly (1-3 points per call on chain), shifting the steerers' share among members;
+  `guild.score` only moves through the server.
+- **Presence can be spoofed:** `hello` is unsigned, so the viewer list is a hint, not an identity.
+- **`guildhall.eth` expires around 2027-01-02** (28-day registration); renew it before then (docs/DEPLOY.md).
+- **At most 15 holders per role** in each ENSv2 registry/resolver (EAC limit): rooms can hand ROLE_REGISTRAR to a limited number of
+  leads over time, and the platform resolver's slots are shared by CertRegistrar, RoomRegistrar and the scorer.
+- **Agent owner on Tachi is `0x7554Bf3Be785553C8F1472DB24E7a772161C8921`**, not `AGENT_OWNER_ADDRESS`: its key's point has odd Y,
+  and Tachi uses the even-Y (BIP-340) identity (docs/DEPLOY.md).
+- **Job #1 on the retired escrow is stranded.** Live run 1 (`vulnerablevault-kg8m.rooms.guildhall.eth`) funded 100 tUSD into
+  `0x3F2614F7…E56E`, whose `refundExpired` is client-only; the client is a Sepolia wallet whose Tachi identity differs (odd Y), so
+  nobody can refund it. The redeployed escrow lets anyone trigger the refund after the deadline (`POST /jobs/<room>/refund`).
+- Drafts may set an escrow deadline at most 7 days ahead.
 
 ## Not built yet
 - Bloxchain governed Account for the agent (allowed vs rejected payout).
 - Public hosting of the room server and web app (steps in docs/DEPLOY.md).
-- Refunds of expired jobs: `refundExpired` must be called by the client on Tachi and isn't relayed yet. Job #1 from
-  live run 1 (`vulnerablevault-kg8m.rooms.guildhall.eth`, 100 tUSD) is stranded in escrow until that exists.
+- A refund button in the web app: refunds after the deadline go through `POST /jobs/<room>/refund` (no signature needed).

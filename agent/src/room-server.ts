@@ -17,6 +17,11 @@
  *   GET  /certs/<address>         the certification recorded for a wallet, or 404
  *   GET  /rooms                   posted rooms for the home list: { name, target, client, lead, reward, status, jobId? }
  *   GET  /agents                  AgentRegistry entries on Tachi ([] when no registry is configured)
+ *   GET  /stats                   read-only landing numbers over posted rooms: { rooms, open, paidOut, steerers,
+ *                                 proven, credited, agents, lastRun? }; lastRun = the latest paid-out job with
+ *                                 the tx hashes its history/findings recorded (fundTx, creditTx, releaseTx; each
+ *                                 omitted when absent). agents: the registry count, cached 30 s; when the registry
+ *                                 is absent, unreadable or slower than 1 s, the last known count (0 at first).
  *   POST /faucet { address }      relays TestUSD.mint(address, FAUCET_CAP). Guarded, since it spends the relay
  *                                 key and shares its send queue with escrow txs: one mint in flight at a time
  *                                 (an escrow tx waits behind at most one mint), at most `perHour` mints, a
@@ -1008,6 +1013,68 @@ export function createRoomServer(deps: RoomServerDeps) {
 
   const lastAt = (r: RoomState) => r.history.at(-1)?.at ?? 0;
 
+  /**
+   * The registry's agent count for /stats. agents.list() reads the Tachi RPC with no timeout (the first
+   * call scans logs from AGENT_REGISTRY_FROM_HEIGHT), so it races AGENTS_WAIT_MS and falls back to the last
+   * known count (0 until one succeeds); a successful count is reused for AGENTS_TTL_MS.
+   */
+  const AGENTS_WAIT_MS = 1000;
+  const AGENTS_TTL_MS = 30_000;
+  let agentCount = { n: 0, at: -Infinity };
+  let agentRead: Promise<void> | undefined;
+  async function countAgents(): Promise<number> {
+    if (!deps.agents) return 0;
+    if (now() - agentCount.at < AGENTS_TTL_MS) return agentCount.n;
+    agentRead ??= deps.agents.list().then(
+      (l) => { agentCount = { n: l.length, at: now() }; },
+      (e) => { console.error("agent registry read failed:", e); },
+    ).finally(() => { agentRead = undefined; });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([agentRead, new Promise<void>((r) => { timer = setTimeout(r, AGENTS_WAIT_MS); })]);
+    clearTimeout(timer);
+    return agentCount.n;
+  }
+
+  async function getStats(res: ServerResponse) {
+    const posted = store.list().filter((r) => r.client);
+    const t = now();
+    const OPEN: RoomStatus[] = ["awaiting-lead", "in-progress", "open"];
+    const steerers = new Set<string>();
+    let paidOut = 0, proven = 0, credited = 0;
+    let last: { r: RoomState; e: RoomEvent } | undefined;
+    for (const r of posted) {
+      for (const e of r.history) {
+        if (e.type === "steer.received" && typeof e.by === "string") steerers.add(e.by);
+        if (e.type === "job.approved") {
+          paidOut++;
+          if (typeof e.at === "number" && (!last || e.at >= last.e.at)) last = { r, e };
+        }
+      }
+      for (const f of r.findings ?? []) {
+        if (f.via) steerers.add(f.via);
+        if (f.duplicateOf) continue; // a steer re-proving the agent's own finding: not a new proof, not creditable
+        proven++;
+        if (f.credited) credited++;
+      }
+    }
+    const agents = await countAgents();
+    const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
+    let lastRun: Record<string, string> | undefined;
+    if (last) {
+      const jobId = String(last.e.jobId ?? "");
+      const fundTx = str(last.r.history.find((e) => e.type === "job.funded" && String(e.jobId) === jobId)?.tx);
+      const creditTx = str(last.r.findings?.find((f) => f.jobId === jobId && f.credited)?.credited?.tx);
+      const releaseTx = str(last.e.tx);
+      lastRun = { room: last.r.name, jobId, ...(fundTx ? { fundTx } : {}), ...(creditTx ? { creditTx } : {}), ...(releaseTx ? { releaseTx } : {}) };
+    }
+    return json(res, 200, {
+      rooms: posted.length,
+      open: posted.filter((r) => OPEN.includes(roomStatus(r, t))).length,
+      paidOut, steerers: steerers.size, proven, credited, agents,
+      ...(lastRun ? { lastRun } : {}),
+    });
+  }
+
   const http = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
@@ -1030,6 +1097,7 @@ export function createRoomServer(deps: RoomServerDeps) {
         return json(res, 200, store.list().filter((r) => r.client).sort((a, b) => lastAt(b) - lastAt(a)).map((r) => roomCard(r, now())));
       }
       if (req.method === "GET" && url.pathname === "/agents") return await getAgents(res);
+      if (req.method === "GET" && url.pathname === "/stats") return await getStats(res);
       if (req.method === "GET" && url.pathname === "/playbook") return await getPlaybook(res);
       if (req.method === "POST" && url.pathname === "/faucet") return await postFaucet(req, res);
       const p = /^\/permit\/([^/]+)$/.exec(url.pathname);

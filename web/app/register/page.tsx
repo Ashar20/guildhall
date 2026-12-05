@@ -8,6 +8,7 @@ import { browserEnsClient } from "../../lib/ens-client";
 import { WrongChain } from "../../lib/signer";
 import { SEPOLIA_CHAIN_ID } from "../../lib/wagmi";
 import { config } from "../../lib/config";
+import styles from "./page.module.css";
 import { SKILLS, certNameOf, checkAvailable, labelError, postCert, registerTxs } from "../../lib/register";
 
 type Availability = "checking" | "available" | "taken" | "error";
@@ -87,48 +88,57 @@ export default function RegisterPage() {
 
   if (done) {
     return (
-      <main>
-        <h1>Register as a steerer</h1>
-        <p>You're {done.certName}, score 0</p>
-        {done.warning && <p role="alert">{done.warning}</p>}
+      <main className={styles.page}>
+        <header className="page-head"><h1>Register as a steerer</h1></header>
+        <div className={`card ${styles.done}`}>
+          <p className={styles.minted}>You're {done.certName}, score 0</p>
+          <p className={styles.next}>Open a room from the <a href="/tasks">task list</a> and request to steer.</p>
+          {done.warning && <p role="alert">{done.warning}</p>}
+        </div>
       </main>
     );
   }
 
   return (
-    <main>
-      <h1>Register as a steerer</h1>
-      <p>Mint a certification name under {certParent()}. Rooms read your skills and score from it.</p>
+    <main className={styles.page}>
+      <header className="page-head">
+        <h1>Register as a steerer</h1>
+        <p>Mint a certification name under {certParent()}. Rooms read your skills and score from it.</p>
+      </header>
       <ChainGuard>
         {address && (
-          <form onSubmit={(e) => { e.preventDefault(); void register(); }}>
-            <p><Identity address={address} /></p>
-            <p>
-              <label>
-                Name{" "}
+          <form className={`card form ${styles.form}`} onSubmit={(e) => { e.preventDefault(); void register(); }}>
+            <p className={styles.wallet}>Wallet <Identity address={address} /></p>
+            <div className="field">
+              <label htmlFor="register-name">Name</label>
+              <div className="input-group">
                 <input
+                  id="register-name"
                   value={label}
                   onChange={(e) => { setTouched(true); setLabel(e.target.value.trim()); }}
                   placeholder="alice"
                   autoComplete="off"
+                  aria-invalid={!!invalid || (!!certName && availability === "taken")}
                 />
-              </label>{" "}
-              .{certParent()}
-            </p>
-            {invalid && <p role="alert">{invalid}</p>}
-            {certName && availability === "taken" && <p role="alert">{certName} is taken</p>}
-            {certName && availability === "error" && <p role="alert">Could not check {certName}; try again.</p>}
+                <span className="input-suffix">.{certParent()}</span>
+              </div>
+              {invalid && <p role="alert">{invalid}</p>}
+              {certName && availability === "taken" && <p role="alert">{certName} is taken</p>}
+              {certName && availability === "error" && <p role="alert">Could not check {certName}; try again.</p>}
+            </div>
             <fieldset>
               <legend>Skills</legend>
-              {SKILLS.map((s) => (
-                <label key={s} style={{ marginRight: "1rem" }}>
-                  <input type="checkbox" checked={skills.includes(s)} onChange={() => toggle(s)} /> {s}
-                </label>
-              ))}
+              <div className="checks">
+                {SKILLS.map((s) => (
+                  <label key={s}>
+                    <input type="checkbox" checked={skills.includes(s)} onChange={() => toggle(s)} /> {s}
+                  </label>
+                ))}
+              </div>
             </fieldset>
-            <p>
+            <div className="button-row">
               <button type="submit" disabled={!canRegister}>{busy ? "Registering…" : "Register"}</button>
-            </p>
+            </div>
             {error && <p role="alert">{error}</p>}
           </form>
         )}

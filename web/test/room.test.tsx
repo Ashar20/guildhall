@@ -187,6 +187,27 @@ describe("viewerRole", () => {
 });
 
 describe("/[room] page", () => {
+  it("links back to the task list at /tasks", async () => {
+    viewer.address = DAVE;
+    render(<RoomPage />);
+    expect(await screen.findByRole("link", { name: /Open tasks/ })).toHaveAttribute("href", "/tasks");
+  });
+
+  it("presence names are separated by a comma that screen readers read", async () => {
+    viewer.address = DAVE;
+    render(<RoomPage />);
+    const here = await screen.findByLabelText("Here now");
+    await waitFor(() => expect(here.textContent).toMatch(/…[0-9a-f]{4}, \S/i));
+  });
+
+  it("the rules panel is a region named by its heading, before and after the rules load", async () => {
+    viewer.address = DAVE;
+    render(<RoomPage />);
+    expect(screen.getByRole("region", { name: "Rules" })).toBeInTheDocument();
+    expect(await screen.findByText(VAULT, { exact: false, selector: "dd" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Rules" })).toContainElement(screen.getByText(VAULT, { exact: false, selector: "dd" }));
+  });
+
   it("a visitor sees the rules, \"Register to steer\" and no steer box", async () => {
     viewer.address = DAVE;
     render(<RoomPage />);
@@ -197,7 +218,7 @@ describe("/[room] page", () => {
     expect(screen.queryByRole("button", { name: "Request to steer" })).toBeNull();
   });
 
-  it("renders the history before any live event (catch-up), proven findings in red, and the playbook", async () => {
+  it("renders the history before any live event (catch-up), proven findings marked as proven, and the playbook", async () => {
     viewer.address = DAVE;
     room.events = [ev({ type: "finding.proven", title: "Reentrancy in withdraw", severity: "high", via: "alice.certified.guildhall.eth" })];
     render(<RoomPage />);
@@ -239,7 +260,7 @@ describe("/[room] page", () => {
   });
 
   it("a client who is not the evaluator sees no [Approve payout], [Reject] or [Credit]; the lead does", async () => {
-    room.events = [ev({ type: "finding.proven", title: "Reentrancy", severity: "medium", via: "alice.certified.guildhall.eth" })];
+    room.events = [ev({ type: "finding.proven", id: "J7-1", title: "Reentrancy", severity: "medium", fn: "withdraw", via: "alice.certified.guildhall.eth" })];
     viewer.address = CLIENT;
     const { unmount } = render(<RoomPage />);
     await screen.findByRole("button", { name: "Pause" });
@@ -257,6 +278,7 @@ describe("/[room] page", () => {
     await waitFor(() => expect(sent("credit")).toHaveLength(1));
     const c = sent("credit")[0];
     expect(c.credit).toMatchObject({ jobId: 7n, steerer: ALICE, points: 2 });
+    expect(c.findingId).toBe("J7-1");
     expect(await recoverCredit(D, c.credit, c.sig)).toBe(BOB);
 
     fireEvent.click(screen.getByRole("button", { name: "Approve payout" }));
@@ -265,6 +287,35 @@ describe("/[room] page", () => {
     expect(r.release).toMatchObject({ jobId: 7n, approve: true });
     expect(await recoverRelease(D, r.release, r.sig)).toBe(BOB);
     expect(r.release.nonce).not.toBe(c.credit.nonce);
+  });
+
+  it("the lead's inbox: a steer the agent already proved shows \"already found by the agent\" without [Credit]; a credited finding leaves the list", async () => {
+    room.events = [
+      ev({ type: "finding.proven", id: "J7-1", title: "Reentrancy (agent)", severity: "high", fn: "withdraw" }),
+      ev({ type: "finding.proven", id: "J7-2", title: "Reentrancy again", severity: "high", fn: "withdraw", via: "alice.certified.guildhall.eth", duplicateOf: "J7-1" }),
+      ev({ type: "finding.proven", id: "J7-3", title: "Access control", severity: "medium", fn: "setFee", via: "alice.certified.guildhall.eth" }),
+      ev({ type: "steer.credited", certName: "alice.certified.guildhall.eth", steerer: ALICE, points: 2, findingId: "J7-3", tx: "0x01" }),
+      ev({ type: "finding.proven", id: "J7-4", title: "Rounding", severity: "low", fn: "share", via: "alice.certified.guildhall.eth" }),
+    ];
+    viewer.address = BOB;
+    render(<RoomPage />);
+    expect(await screen.findByText("already found by the agent")).toBeInTheDocument();
+    const credits = screen.getAllByRole("button", { name: /^Credit/ });
+    expect(credits).toHaveLength(1); // only J7-4: J7-1 is the agent's, J7-2 a duplicate, J7-3 credited
+    fireEvent.click(credits[0]!);
+    await waitFor(() => expect(sent("credit")).toHaveLength(1));
+    expect(sent("credit")[0].findingId).toBe("J7-4");
+  });
+
+  it("a closed job's status line matches the home list: Paid out, Rejected, Refunded", async () => {
+    for (const [type, words] of [["job.approved", "Paid out"], ["job.rejected", "Rejected"], ["job.refunded", "Refunded"]] as const) {
+      viewer.address = DAVE;
+      room.state = baseState({ jobId: undefined, history: [ev({ type: "job.started", jobId: "7", target: VAULT }), ev({ type, jobId: "7", tx: "0x01" })] });
+      room.events = [];
+      const { unmount } = render(<RoomPage />);
+      expect(await screen.findByText(words, { selector: "span" })).toBeInTheDocument();
+      unmount();
+    }
   });
 
   it("[Approve] mints the member name to the applicant, then sends member.added", async () => {

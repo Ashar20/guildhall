@@ -11,6 +11,7 @@ import { browserEnsClient } from "../lib/ens-client";
 import { randomNonce } from "../lib/post";
 import { useSigner } from "../lib/signer";
 import type { Application, RoomSnapshot } from "../lib/room-client";
+import styles from "./Inbox.module.css";
 import { MESSAGE_TTL_S, creditMsg, draftExpired, expiryIn, leadAccept, memberMintTxs, pointsFor, releaseMsg, sendTxs } from "../lib/room-actions";
 
 const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message;
@@ -108,27 +109,29 @@ export function Inbox(p: {
   const proven = evaluator && jobId ? uncredited(feed, jobId) : [];
 
   return (
-    <section>
-      <h2>Decisions</h2>
+    <section className={`card ${styles.inbox}`} aria-labelledby="decisions-title">
+      <h2 id="decisions-title" className={styles.title}>Decisions</h2>
       {live.pending && !draftExpired(live.pending) && (
         same(me, live.pending.leadAddress)
-          ? <p>You're invited to lead this task. <ChainGuard><button type="button" disabled={!!busy} onClick={() => void accept()}>Accept</button></ChainGuard></p>
-          : <p>Waiting for the lead to accept</p>
+          ? <div className={styles.invite}><p>You're invited to lead this task.</p><ChainGuard><button type="button" className="btn-primary" disabled={!!busy} onClick={() => void accept()}>Accept</button></ChainGuard></div>
+          : <p className={styles.muted}>Waiting for the lead to accept</p>
       )}
 
-      <h3>Requests to steer</h3>
-      {pendingApps.length === 0 ? <p>No pending requests.</p> : (
-        <ul>
+      <h3 className={styles.sub}>Requests to steer</h3>
+      {pendingApps.length === 0 ? <p className={styles.muted}>No pending requests.</p> : (
+        <ul className={styles.rows}>
           {pendingApps.map((a) => (
             <li key={a.certName}>
               <Applicant app={a} lessons={p.lessons} />{" "}
               {p.canApprove ? (
+                <div className="button-row">
                 <ChainGuard>
-                  <button type="button" disabled={!!busy} onClick={() => void approve(a)}>
+                  <button type="button" className="btn-primary" disabled={!!busy} onClick={() => void approve(a)}>
                     {busy?.startsWith(`approve:${a.certName}`) ? "Approving…" : minted.includes(a.certName) ? "Confirm membership" : "Approve"}
                   </button>{" "}
                   <button type="button" disabled={!!busy} onClick={() => setDeclined((d) => [...d, a.certName])}>Decline</button>
                 </ChainGuard>
+                </div>
               ) : <small>the client decides (or you, once they hand decisions to you)</small>}
             </li>
           ))}
@@ -137,18 +140,20 @@ export function Inbox(p: {
 
       {evaluator && jobId && (
         <>
-          <h3>Proven steers</h3>
-          {proven.length === 0 ? <p>Nothing to credit.</p> : <ul>{proven.map((pr) => <CreditRow key={pr.id} proven={pr} busy={!!busy} onCredit={(n) => void credit(pr, n)} />)}</ul>}
-          <h3>Payout</h3>
-          <ChainGuard>
-            <button type="button" disabled={!!busy} onClick={() => void release(true)}>Approve payout</button>{" "}
-            <button type="button" disabled={!!busy} onClick={() => void release(false)}>Reject</button>
-          </ChainGuard>
+          <h3 className={styles.sub}>Proven steers</h3>
+          {proven.length === 0 ? <p className={styles.muted}>Nothing to credit.</p> : <ul className={styles.rows}>{proven.map((pr) => <CreditRow key={pr.id} proven={pr} busy={!!busy} onCredit={(n) => void credit(pr, n)} />)}</ul>}
+          <h3 className={styles.sub}>Payout</h3>
+          <div className="button-row">
+            <ChainGuard>
+              <button type="button" className="btn-primary" disabled={!!busy} onClick={() => void release(true)}>Approve payout</button>{" "}
+              <button type="button" className="btn-danger" disabled={!!busy} onClick={() => void release(false)}>Reject</button>
+            </ChainGuard>
+          </div>
         </>
       )}
 
       {jobId && (
-        <p>
+        <p className={`button-row ${styles.control}`}>
           <ChainGuard>
             {live.paused
               ? <button type="button" disabled={!!busy} onClick={() => void control("resume")}>Resume</button>
@@ -171,11 +176,13 @@ function Applicant({ app, lessons }: { app: Application; lessons: LessonView[] }
   }, [app.certName, app.wallet]);
   const taught = lessons.filter((l) => l.taughtBy === app.certName).length;
   return (
-    <>
-      <Identity address={app.wallet} /> {app.certName}
-      {cert && <> · {cert.skills.join(", ") || "no skills"} · score {cert.score}</>}
-      {taught > 0 && <> · {taught} lesson{taught === 1 ? "" : "s"}</>}
-    </>
+    <div className={styles.applicant}>
+      <span className={styles.cert}><Identity address={app.wallet} /> {app.certName}</span>
+      <span className={styles.facts}>
+        {cert && <><span>{cert.skills.join(", ") || "no skills"}</span><span>score {cert.score}</span></>}
+        {taught > 0 && <span>{taught} lesson{taught === 1 ? "" : "s"}</span>}
+      </span>
+    </div>
   );
 }
 
@@ -183,17 +190,19 @@ function Applicant({ app, lessons }: { app: Application; lessons: LessonView[] }
 function CreditRow({ proven, busy, onCredit }: { proven: Proven; busy: boolean; onCredit: (points: number) => void }) {
   const [points, setPoints] = useState<number>(pointsFor(proven.severity));
   if (proven.duplicateOf) {
-    return <li>{proven.title} ({proven.severity}) by {proven.via}: <em>already found by the agent</em>, not creditable</li>;
+    return <li className={styles.dup}><span className={styles.finding}>{proven.title} ({proven.severity}) by {proven.via}</span>: <em>already found by the agent</em>, not creditable</li>;
   }
   return (
     <li>
-      {proven.title} ({proven.severity}) by {proven.via}{" "}
-      <span role="radiogroup" aria-label="Points">
-        {[1, 2, 3].map((n) => (
-          <label key={n}><input type="radio" name={`points-${proven.id}`} checked={points === n} onChange={() => setPoints(n)} />{n}</label>
-        ))}
-      </span>{" "}
-      <ChainGuard><button type="button" disabled={busy} onClick={() => onCredit(points)}>Credit {points}</button></ChainGuard>
+      <span className={styles.finding}>{proven.title} ({proven.severity}) by {proven.via}</span>{" "}
+      <span className={styles.credit}>
+        <span role="radiogroup" aria-label="Points" className={styles.points}>
+          {[1, 2, 3].map((n) => (
+            <label key={n}><input type="radio" name={`points-${proven.id}`} checked={points === n} onChange={() => setPoints(n)} />{n}</label>
+          ))}
+        </span>{" "}
+        <ChainGuard><button type="button" className="btn-primary" disabled={busy} onClick={() => onCredit(points)}>Credit {points}</button></ChainGuard>
+      </span>
     </li>
   );
 }

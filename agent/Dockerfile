@@ -1,10 +1,12 @@
 # Guildhall room server + audit agent (Node 22 + Foundry).
 # Build from the repo root (the agent needs packages/ and contracts/):
 #   docker build -f agent/Dockerfile -t guildhall-room .
-#   docker run --env-file .env -p 8787:8787 -v guildhall-data:/data guildhall-room
-# Secrets come from the environment at run time; nothing secret is baked into the image.
+#   docker run --env-file server.env -p 8787:8787 -v guildhall-data:/data guildhall-room
+# Secrets come from the environment at run time; nothing secret is baked into the image. Pass only the
+# room server's own variables (docs/DEPLOY.md), never DEPLOYER_KEY.
 # Runs as the unprivileged `node` user: the agent executes LLM-generated Foundry tests in the same
-# container that holds TACHI_RELAY_KEY, DEPLOYER_KEY and ANTHROPIC_API_KEY.
+# container that holds TACHI_RELAY_KEY, SCORER_KEY and ANTHROPIC_API_KEY. forge gets an empty
+# environment (PATH, HOME, FOUNDRY_DIR) and no network (agent/src/forge.ts).
 FROM node:22-bookworm-slim
 
 RUN apt-get update \

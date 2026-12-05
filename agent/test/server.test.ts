@@ -459,3 +459,85 @@ test("certName is normalized: a mixed-case cert name is the same member", async 
   assert.equal((await w.next("steer.received")).by, CERT);
   w.ws.close();
 });
+
+test("GET /stats on an empty store: every count is 0 and there is no lastRun", async () => {
+  store = createStore(path.join(await mkdtemp(path.join(tmpdir(), "srv-")), "rooms.json"));
+  await restart();
+  const res = await fetch(`http://127.0.0.1:${port}/stats`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(body, { rooms: 0, open: 0, paidOut: 0, steerers: 0, proven: 0, credited: 0, agents: 0 });
+});
+
+test("GET /stats counts posted rooms, proofs, credits, steerers and agents; lastRun is the latest paid-out room", async () => {
+  store = createStore(path.join(await mkdtemp(path.join(tmpdir(), "srv-")), "rooms.json"));
+  const PAID = "paid.rooms.guildhall.eth";
+  const OLD = "old.rooms.guildhall.eth";
+  const t = Date.now();
+  // A paid-out room whose approval event lost its timestamp: never picked over a timed one.
+  Object.assign(store.room("noat.rooms.guildhall.eth"), { client: client.address, target: TARGET });
+  store.room("noat.rooms.guildhall.eth").history.push({ type: "job.approved", jobId: "9", tx: "0xa9" } as never);
+  // An older paid-out room, so lastRun must pick the more recent one.
+  Object.assign(store.room(OLD), { client: client.address, target: TARGET });
+  store.push(OLD, { type: "job.funded", jobId: "1", tx: "0xf0", at: t - 5000 });
+  store.push(OLD, { type: "job.approved", jobId: "1", tx: "0xa0", at: t - 4000 });
+  // The paid-out room: funded, a steer proven and credited, released.
+  Object.assign(store.room(PAID), {
+    client: client.address, target: TARGET,
+    findings: [
+      { id: "J2-1", jobId: "2", title: "reentrancy", severity: "high", fn: "withdraw", key: "k", at: t - 2500, via: CERT, steerer: alice.address, credited: { points: 3, tx: "0xc1" } },
+      { id: "J2-2", jobId: "2", title: "reentrancy", severity: "high", fn: "withdraw", key: "k", at: t - 2400 },
+      // A steer that re-proved the agent's own finding: not a new proof.
+      { id: "J2-3", jobId: "2", title: "reentrancy", severity: "high", fn: "withdraw", key: "k", at: t - 2300, via: CERT, steerer: alice.address, duplicateOf: "J2-2" },
+    ],
+  });
+  store.push(PAID, { type: "job.funded", jobId: "2", tx: "0xf1", at: t - 3000 });
+  store.push(PAID, { type: "steer.received", by: CERT, text: "check withdraw", at: t - 2800 });
+  store.push(PAID, { type: "job.approved", jobId: "2", tx: "0xa1", at: t - 1000 });
+  // A room still waiting on its lead (open), and an ephemeral presence-only room (not posted: not counted).
+  Object.assign(store.room("live.rooms.guildhall.eth"), { client: client.address, target: TARGET, jobId: "3" });
+  store.room("lobby.rooms.guildhall.eth");
+  const entry = { agentId: 1n, owner: alice.address, node: `0x${"11".repeat(32)}` as const, ensName: "audit.agents.guildhall.eth", capability: "security-review", endpoint: "" };
+  await restart({ agents: { list: async () => [entry] } });
+
+  const body = await (await fetch(`http://127.0.0.1:${port}/stats`)).json();
+  assert.deepEqual(body, {
+    rooms: 4, open: 1, paidOut: 3, steerers: 1, proven: 2, credited: 1, agents: 1,
+    lastRun: { room: PAID, jobId: "2", fundTx: "0xf1", creditTx: "0xc1", releaseTx: "0xa1" },
+  });
+});
+
+test("GET /stats still answers when the agent registry is down (agents: 0)", async () => {
+  await restart({ agents: { list: async () => { throw new Error("down"); } } });
+  const res = await fetch(`http://127.0.0.1:${port}/stats`);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).agents, 0);
+});
+
+test("GET /stats answers within ~1 s when the agent registry never answers, with the room counts", async () => {
+  store = createStore(path.join(await mkdtemp(path.join(tmpdir(), "srv-")), "rooms.json"));
+  Object.assign(store.room("live.rooms.guildhall.eth"), { client: client.address, target: TARGET, jobId: "3" });
+  await restart({ agents: { list: () => new Promise(() => {}) } });
+  const started = Date.now();
+  const res = await fetch(`http://127.0.0.1:${port}/stats`, { signal: AbortSignal.timeout(3000) });
+  assert.ok(Date.now() - started < 2000, "within the web's 3 s abort, with room to spare");
+  const body = await res.json();
+  assert.equal(body.rooms, 1);
+  assert.equal(body.agents, 0);
+});
+
+test("GET /stats caches the agent count for 30 s, and falls back to the last known count when the registry stalls", async () => {
+  let clock = Date.now();
+  let calls = 0;
+  let stall = false;
+  const entry = { agentId: 1n, owner: alice.address, node: `0x${"11".repeat(32)}` as const, ensName: "audit.agents.guildhall.eth", capability: "security-review", endpoint: "" };
+  await restart({ now: () => clock, agents: { list: () => { calls++; return stall ? new Promise(() => {}) : Promise.resolve([entry, entry]); } } });
+  const stats = async () => (await (await fetch(`http://127.0.0.1:${port}/stats`, { signal: AbortSignal.timeout(3000) })).json()).agents;
+  assert.equal(await stats(), 2);
+  assert.equal(await stats(), 2);
+  assert.equal(calls, 1, "the second visit within 30 s costs no RPC");
+  clock += 30_001;
+  stall = true;
+  assert.equal(await stats(), 2, "a stalled registry falls back to the last known count");
+  assert.equal(calls, 2);
+});

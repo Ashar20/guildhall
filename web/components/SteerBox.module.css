@@ -1,0 +1,3 @@
+.box { gap: var(--s-4); }
+.box textarea { font: 400 var(--step-0) / 1.5 var(--font-body); min-height: 5.5rem; resize: vertical; }
+.waiting { margin: 0; color: var(--lichen); }

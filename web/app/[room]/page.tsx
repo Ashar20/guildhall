@@ -22,11 +22,12 @@ import { randomNonce, USD_DECIMALS } from "../../lib/post";
 import { useSigner } from "../../lib/signer";
 import { liveRoom, useRoom, type RoomSnapshot } from "../../lib/room-client";
 import { useViewer, viewerRole } from "../../lib/role";
+import styles from "./page.module.css";
 import { MESSAGE_TTL_S, draftExpired, expiryIn } from "../../lib/room-actions";
 
 const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message;
 
-/** Same words as the home list (app/page.tsx STATUS) for a closed job. */
+/** Same words as the task list (app/tasks/page.tsx STATUS) for a closed job. */
 const CLOSED: Record<string, string> = { "job.approved": "Paid out", "job.rejected": "Rejected", "job.refunded": "Refunded" };
 
 function status(r: RoomSnapshot, feed: ServerEvent[]): string {
@@ -88,43 +89,62 @@ export default function RoomPage() {
   }
 
   return (
-    <main>
-      <p><a href="/">← Open tasks</a></p>
-      <h1 style={{ wordBreak: "break-all" }}>{name}</h1>
-      <WalletBar />
-      <Rules rules={rules} />
-      {error && <p role="alert">Room server: {error}</p>}
-      {!live ? <p>Loading the room…</p> : (
-        <>
-          <p>
-            <RoleBadge role={role} /> · <span>{status(live, feed)}</span>
-            {live.reward !== undefined && <> · {formatUnits(live.reward, USD_DECIMALS)} tUSD</>}
-          </p>
-          {live.client && <p>Client <Identity address={live.client} />{live.evaluator && <> · Lead <Identity address={live.evaluator} /></>}</p>}
-          <Presence addresses={live.presence} />
+    <main className={styles.page}>
+      <header className={styles.head}>
+        <p className={styles.back}><a href="/tasks">Open tasks</a></p>
+        <h1 className={styles.title}>{name}</h1>
+        <div className={styles.wallet}><WalletBar /></div>
+      </header>
+      {error && <p role="alert" className={styles.serverError}>Room server: {error}</p>}
+      {!live ? (
+        <div className={styles.loading}>
+          <section aria-labelledby="rules-title" className={`card ${styles.panel}`}><Rules rules={rules} /></section>
+          <p role="status">Loading the room…</p>
+        </div>
+      ) : (
+        <div className={styles.layout}>
+          <aside className={styles.side} aria-label="About this room">
+            <section aria-label="Your place in the room" className={`card ${styles.panel}`}>
+              <p className={styles.standing}>
+                <RoleBadge role={role} />
+                <span className={styles.status}>{status(live, feed)}</span>
+                {live.reward !== undefined && <span className={styles.reward}>{formatUnits(live.reward, USD_DECIMALS)} tUSD</span>}
+              </p>
+              {live.client && (
+                <dl className={styles.people}>
+                  <div><dt>Client</dt><dd><Identity address={live.client} /></dd></div>
+                  {live.evaluator && <div><dt>Lead</dt><dd><Identity address={live.evaluator} /></dd></div>}
+                </dl>
+              )}
+              <Presence addresses={live.presence} />
+            </section>
+            <section aria-labelledby="rules-title" className={`card ${styles.panel}`}><Rules rules={rules} /></section>
+            {address && (role === "client" || role === "lead") && (
+              <Inbox live={live} feed={feed} me={address} canApprove={viewer.canApprove} lessons={allLessons} send={send} />
+            )}
+            {address && role === "client" && (
+              <LeadControls live={live} me={address} rules={rules} send={send} onRolesChanged={() => setRefresh((n) => n + 1)} />
+            )}
+          </aside>
 
-          {role === "visitor" && (viewer.certName
-            ? <p>{viewer.certName} doesn't meet this room's minimum to steer.</p>
-            : <p><a href="/register">Register to steer</a></p>)}
-          {role === "certified" && (
-            <p>
-              <ChainGuard><button type="button" disabled={applying} onClick={() => void requestToSteer()}>Request to steer</button></ChainGuard>
-              {applyError && <span role="alert"> {applyError}</span>}
-            </p>
-          )}
-          {role === "applicant" && <p>Waiting for approval</p>}
-          {role === "steerer" && viewer.certName && <SteerBox room={name} jobId={live.jobId} certName={viewer.certName} send={send} />}
-          {address && invitedLead && <CandidateAccept live={live} me={address} invited={invitedLead} send={send} />}
-          {address && (role === "client" || role === "lead") && (
-            <Inbox live={live} feed={feed} me={address} canApprove={viewer.canApprove} lessons={allLessons} send={send} />
-          )}
-          {address && role === "client" && (
-            <LeadControls live={live} me={address} rules={rules} send={send} onRolesChanged={() => setRefresh((n) => n + 1)} />
-          )}
+          <div className={styles.work}>
+            {role === "visitor" && (viewer.certName
+              ? <p className={styles.note}>{viewer.certName} doesn't meet this room's minimum to steer.</p>
+              : <p className={styles.note}><a className="btn btn-primary" href="/register">Register to steer</a></p>)}
+            {role === "certified" && (
+              <div className={`button-row ${styles.note}`}>
+                <ChainGuard><button type="button" className="btn-primary" disabled={applying} onClick={() => void requestToSteer()}>Request to steer</button></ChainGuard>
+                {applyError && <span role="alert">{applyError}</span>}
+              </div>
+            )}
+            {role === "applicant" && <p className={styles.note}>Waiting for approval</p>}
+            {role === "steerer" && viewer.certName && <SteerBox room={name} jobId={live.jobId} certName={viewer.certName} send={send} />}
+            {address && invitedLead && <CandidateAccept live={live} me={address} invited={invitedLead} send={send} />}
 
-          <Feed events={feed} />
-          <Playbook lessons={allLessons} />
-        </>
+            <Feed events={feed} />
+            <Playbook lessons={allLessons} />
+          </div>
+        </div>
       )}
     </main>
   );

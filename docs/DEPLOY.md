@@ -40,7 +40,13 @@ users' wallets sign) and salt `TACHI_SALT = keccak256("tachi-signet")`. The `"se
 
 Each step checks the receipt status. On a re-run, a contract counts as existing only if its
 `DOMAIN_SEPARATOR` matches the salted domain (TestUSD and the relay) or its wiring matches
-(`token`, `relay`, `platform`, `escrow`).
+(`token`, `relay`, `platform`, `escrow`). GuildEscrow and GuildEscrowRelay must also run the current
+build: the seed compares their runtime code with `contracts/out-tachi` (immutable slots masked). After a
+contract change the seed therefore redeploys cleanly: `relay.init` binds once, so a new escrow gets a new
+relay; AgentRegistry is bound to the escrow, so it is redeployed too and the agent re-registers. The old
+registry is remembered in `.env` as `AGENT_REGISTRATION_PREVIOUS` and its ENSIP-25 record on Sepolia is
+set to `""`. TestUSD is kept (balances survive). Update the web app's `NEXT_PUBLIC_*` addresses and
+restart the room server after a redeploy.
 
 > **Agent owner address on Tachi.** Tachi's `msg.sender` for a key is the Ethereum address of the
 > key's **even-Y** (BIP-340) form. `AGENT_OWNER_KEY`'s public point has odd Y, so on Tachi it acts
@@ -49,6 +55,25 @@ Each step checks the receipt status. On a re-run, a contract counts as existing 
 > `agentOwner`, is therefore `0x7554…8921`. The seed writes it to `.env` as
 > `AGENT_OWNER_TACHI_ADDRESS`. The same secret controls it: as a BIP-340 key on Tachi, or as
 > `n − key` for ECDSA.
+
+### The score writer: `npm run setup:scorer`
+
+```bash
+node --env-file=.env --import tsx scripts/setup-scorer.ts     # = npm run setup:scorer
+```
+
+The room server writes `guild.score` with its own wallet, `SCORER_KEY`, never with `DEPLOYER_KEY`. The
+script is idempotent. It generates `SCORER_KEY` / `SCORER_ADDRESS` into `.env` if missing (the key is
+never printed), tops the wallet up from the deployer to enough Sepolia ETH for about 20 `setText` txs
+(at least 0.001 ETH) when it is below half of that, and grants it `ROLE_SET_TEXT` on the platform
+PermissionedResolver, which serves the cert names. It revokes nothing. Last, it checks with
+`eth_estimateGas` that a `setText` from the scorer would succeed. The role is resolver-wide (ENSv2
+resolvers grant root roles): the scorer can set any text record on that resolver, but it can't mint or
+transfer names, set addresses or grant roles. It takes one of the resolver's 15 EAC slots.
+
+Live: scorer `0xf96dE244713BE772Ec4e29b751b7dc39FF3cf2d8`, funded with 0.001 ETH
+([`0xb480a1af…`](https://sepolia.etherscan.io/tx/0xb480a1af985283d3c15e682040bfd3dbf277e6a6bc502e0c41011025c137b4b6)),
+`ROLE_SET_TEXT` granted ([`0x450413ca…`](https://sepolia.etherscan.io/tx/0x450413ca466f126807b6b4811aa5f41171d21250e672905caae8a505262dc21b)).
 
 **Sepolia ENSv2.** The signer is `DEPLOYER_KEY`. Records go on the deployer's PermissionedResolver.
 
@@ -63,7 +88,7 @@ Each step checks the receipt status. On a re-run, a contract counts as existing 
 | `avatar` | `data:image/svg+xml;base64,…`. A small inline SVG. ENSIP-12 allows `data:` URIs, so the record has no external host that could go down. |
 | `class` | `Agent` |
 | `agent-context` (ENSIP-26) | Markdown describing the agent, how to hire it, and which records link the rest |
-| `agent-registration[0x00010000045443484914c04a16aa72757119cf9c88307a6eaebd94fa48f1][1]` (ENSIP-25) | `1` |
+| `agent-registration[0x00010000045443484914ab63876fbeeb1f855498ff15659f3912e3856552][1]` (ENSIP-25) | `1` |
 | `agent-endpoint[a2a]` (ENSIP-26) | **Not set yet.** It is written only when `PUBLIC_ROOM_SERVER_URL` is set (see step 4 below). |
 | data `accounts[1413695561]` (ENSIP-28) | `abi.encode(0x7554Bf3Be785553C8F1472DB24E7a772161C8921)`, the agent owner's Tachi account |
 | data `accounts-chains` | `abi.encode(uint256 1413695561)` |
@@ -75,7 +100,7 @@ value)` and read with `resolve(dnsName, data(node, key))`. Their chain id is dec
 
 ### ERC-7930 address of the AgentRegistry (ENSIP-25)
 
-`0x00010000045443484914c04a16aa72757119cf9c88307a6eaebd94fa48f1`
+`0x00010000045443484914ab63876fbeeb1f855498ff15659f3912e3856552`
 
 | Bytes | Field | Meaning |
 |---|---|---|
@@ -84,10 +109,10 @@ value)` and read with `resolve(dnsName, data(node, key))`. Their chain id is dec
 | `04` | ChainReferenceLength | 4 bytes |
 | `54434849` | ChainReference | chain id 0x54434849 = 1413695561, big-endian, leading zeros dropped (CAIP-350 eip155) |
 | `14` | AddressLength | 20 bytes |
-| `c04a16aa72757119cf9c88307a6eaebd94fa48f1` | Address | AgentRegistry on Tachi, lowercase |
+| `ab63876fbeeb1f855498ff15659f3912e3856552` | Address | AgentRegistry on Tachi, lowercase |
 
 The agent id is `1`, so the full key is
-`agent-registration[0x00010000045443484914c04a16aa72757119cf9c88307a6eaebd94fa48f1][1]`.
+`agent-registration[0x00010000045443484914ab63876fbeeb1f855498ff15659f3912e3856552][1]`.
 
 ## What is deployed
 
@@ -96,8 +121,19 @@ The agent id is `1`, so the full key is
 | Contract | Address | Deploy tx |
 |---|---|---|
 | TestUSD | `0xEb0B2ab920f8f63759EAcF65b2018C3163404E12` | `716045dee22cb8bdb5129dfa3bc4a3b439af7a53e9eb131ac070ae68955754c4` |
-| GuildEscrowRelay (EIP-712 verifyingContract) | `0xeBA980Ab437a29e214573bdC8382D72a825A74e5` | `ec9ac78bba809ef45e6997867acb179fb2fbbf5f3917eccb9d0a1b417f0b1771` |
-| GuildEscrow | `0x3F2614F7f469a5af607d55Dd4b41C602e4fFe56E` | `c53ac5afdc52a3ef933b28daea04bef84a5b64a47592e0e2943bb653b9c05bba` |
+| GuildEscrowRelay (EIP-712 verifyingContract) | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` | `6d07649bc0ccf747b6a2c50a11375089dea02951e4f6f953761f362829c4b773` |
+| GuildEscrow | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` | `734940568c6ffc7a61b4645f64a994d2bbc23f75d55b9403321572df1ddf03c7` |
+| `relay.init(escrow)` | | `0e29048fd4de683056d22284f852870a7a6628409324e8aa0576746a4ccff93b` |
+| AgentRegistry (logs from height 2087541) | `0xAb63876FbeEb1f855498Ff15659F3912E3856552` | `234b8ef3aede828837b778f381af2e60b53142b2546c5aadb2e914a064359e66` |
+| register agent #1 | | `8423a8793416c77215a7fd7d441bc5ca9fed2be612c70734ac46eb3335bc4ed9` |
+
+The escrow, relay and registry above were redeployed on 2026-12-05 (permissionless `refundExpired`,
+credit points 1-3); the seed spent 2,442 sats and a second run spent nothing. Retired (first deploy):
+
+| Contract | Address | Deploy tx |
+|---|---|---|
+| GuildEscrowRelay | `0xeBA980Ab437a29e214573bdC8382D72a825A74e5` | `ec9ac78bba809ef45e6997867acb179fb2fbbf5f3917eccb9d0a1b417f0b1771` |
+| GuildEscrow (job #1 stranded here, see README Known limits) | `0x3F2614F7f469a5af607d55Dd4b41C602e4fFe56E` | `c53ac5afdc52a3ef933b28daea04bef84a5b64a47592e0e2943bb653b9c05bba` |
 | `relay.init(escrow)` | | `7545bf045ee9c3277a0ea55c3e36df725b74b4b39bce9420dc15bf45afbbceef` |
 | AgentRegistry (logs from height 2086902) | `0xC04A16AA72757119CF9C88307A6EaeBd94fA48F1` | `efedabb0c4710f33bbeb872094d8a7a89a2b8ede1354313459870a8780bb083a` |
 | fund agent owner (2,000 sats) | | `a875ea0c9338f34e18dcecbb12d218418fdb0c862c61a82ffc7c42f0608618bf` |
@@ -120,6 +156,8 @@ Relay sender: `0xb24E634B1ad441A094765dEE1d340C17E112F95E`.
 | deploy `agents.guildhall.eth` UserRegistry | `0x2be1a8ab4759942884892538d72d90f33a1a47994f12b480116636eabebb6394` |
 | setSubregistry `agents.guildhall.eth` | `0xfc6ffdfb8848ae59cc8e3e2bb0f40fddfbed35e741d0a77c7f062386931879cf` |
 | mint `audit.agents.guildhall.eth` | `0x2cd78e7dc35cf355a833dfc5698987cb5706a88ea224c11bb82e6a25c983e680` |
+| set the new `agent-registration[…ab63876f…][1]` = `1` (redeploy) | `0x665aa5089add29b3ecfddace67c3240e4f13a2daedb5d658817ed9e83007c429` |
+| clear the retired `agent-registration[…c04a16aa…][1]` (redeploy) | `0x893532391b3a798488868bb71d516e6fc3c5904bf67840bcccb86dadf08093b7` |
 
 The full hashes for each record write are in the seed's output. Look them up on
 `https://sepolia.etherscan.io/address/0x1Bc5504BDE0e36Be991daBc88af776323f238cBE`.
@@ -135,30 +173,55 @@ The build runs from the repo root, because the image needs `packages/` and `cont
 
 ```bash
 docker build -f agent/Dockerfile -t guildhall-room .
-docker run --env-file .env -e PORT=8787 -p 8787:8787 -v guildhall-data:/data guildhall-room
+docker run --env-file server.env -e PORT=8787 -p 8787:8787 -v guildhall-data:/data guildhall-room
 ```
 
 What the image contains: Node 22, Foundry v1.5.1, forge-std v1.17.0 and a pre-built `contracts/`. The
 agent proves findings with `forge test`. The room store (`/data/rooms.json`) and the agent's playbook
 (`/data/playbook.json`) live on a volume, so a restart keeps rooms and lessons. No secret is baked
-into the image (`.dockerignore` excludes every `.env*` except `.env.example`). Pass the environment at run time.
+into the image (`.dockerignore` excludes every `.env*` except `.env.example`). Pass the environment at run time,
+and only the room server's own variables (below): build a `server.env` instead of passing the shared `.env`.
 The container runs as the unprivileged `node` user, because it executes LLM-generated Foundry tests
-next to the relay, deployer and Anthropic keys. A named volume picks up `/data`'s `node` ownership
+next to the relay, scorer and Anthropic keys. forge itself runs with an empty environment (see
+`agent/src/forge.ts`), so a generated test can't read those keys. A named volume picks up `/data`'s `node` ownership
 automatically. A bind-mounted host directory must be writable by uid 1000.
 
-**Environment for the room server** (set these as secrets on the host):
+**Environment for the room server** (set these as secrets on the host; nothing else):
 
 | Variable | Needed for |
 |---|---|
 | `ANTHROPIC_API_KEY`, `AGENT_MODEL` | the audit agent |
 | `SEPOLIA_RPC_URL`, `STEER_CHAIN_ID=11155111`, `CERT_PARENT`, `ROOMS_PARENT` | ENS reads |
-| `DEPLOYER_KEY` | writing `guild.score`. If it is missing, startup prints `scores: FAKE`. |
-| `TACHI_RPC_URL`, `TACHI_RELAY_KEY`, `ESCROW_RELAY_ADDRESS` | the real escrow relay. If any is missing, startup prints `escrow relay: FAKE`. |
+| `SCORER_KEY` | writing `guild.score` (`npm run setup:scorer`; only `ROLE_SET_TEXT`) |
+| `TACHI_RPC_URL`, `TACHI_RELAY_KEY`, `ESCROW_RELAY_ADDRESS` | the escrow relay (pays Tachi gas in sats) |
 | `AGENT_REGISTRY_ADDRESS`, `AGENT_REGISTRY_FROM_HEIGHT` | `GET /agents` |
-| `PORT` | listen port. Most hosts inject their own value. |
+| `ADMIN_TOKEN` (optional) | enables `POST /jobs` (un-escrowed admin audits); unset = disabled |
+| `STEER_INTERVAL_MS` (optional) | per-member steer rate limit, default 30000 |
+| `PORT`, `ROOM_STORE_FILE`, `PLAYBOOK_FILE`, `CONTRACTS_DIR` | listen port and paths (the image sets the paths) |
 
-At startup the server prints which relay and score writer are live. Check for
-`escrow relay: Tachi (…)` and `scores: guild.score on Sepolia`, not `FAKE`.
+The server **refuses to start** unless the relay, scorer, agent registry and Anthropic variables are all
+set; it used to fall back to in-memory fakes, which fake money and scores. `ALLOW_FAKE=1` allows that for
+tests and local development only. `DEPLOYER_KEY`, `PLATFORM_KEY`, `AGENT_OWNER_KEY` and `E2E_*` are never
+needed; if they are present the server deletes them from its environment and says so. At startup check for
+`escrow relay: Tachi (…)` and `scores: guild.score on Sepolia, written by 0xf96d…f2d8`.
+
+**Minimal environment per service**
+
+| Service | Secrets | Other variables |
+|---|---|---|
+| Room server | `TACHI_RELAY_KEY`, `SCORER_KEY`, `ANTHROPIC_API_KEY`, `ADMIN_TOKEN` (optional) | the table above |
+| Web app | none | `NEXT_PUBLIC_*` only (section 3) |
+| `npm run seed`, `deploy:*-registrar`, `setup:scorer` (run by the operator, not hosted) | `DEPLOYER_KEY`, `TACHI_RELAY_KEY`, `AGENT_OWNER_KEY` | RPC URLs, `PLATFORM_ADDRESS`, addresses |
+| `npm run e2e` (operator) | `E2E_CLIENT_KEY`, `E2E_LEAD_KEY`, `E2E_STEERER_KEY` (`--setup` also reads `DEPLOYER_KEY` to fund them) | `E2E_ROOM_SERVER`, RPC URLs |
+
+Locally, `npm run agent` loads the shared `.env`; the server then drops the keys it never uses. To keep
+them out of the process entirely, start it from a filtered file:
+`grep -E '^(ANTHROPIC_API_KEY|AGENT_MODEL|SEPOLIA_RPC_URL|STEER_CHAIN_ID|CERT_PARENT|ROOMS_PARENT|TACHI_RPC_URL|TACHI_RELAY_KEY|ESCROW_RELAY_ADDRESS|AGENT_REGISTRY_ADDRESS|AGENT_REGISTRY_FROM_HEIGHT|SCORER_KEY|ADMIN_TOKEN)=' .env > server.env`,
+then `cd agent && node --env-file=../server.env --import tsx src/server.ts`.
+
+**Refunds.** After a job's deadline anyone may call `POST /jobs/<room>/refund`; the server relays
+`GuildEscrow.refundExpired(jobId)` (permissionless on chain, the fee goes only to the job's client) and the
+room shows `Refunded`. Drafts may set the deadline at most 7 days ahead.
 
 **`wss://` is required.** The web app is served over https, and browsers block `ws://` from an https
 page (mixed content). Host the container behind TLS: Fly.io, Railway, Render, or any VM behind
@@ -175,10 +238,10 @@ browser-visible variables. Next inlines them at build time, so redeploy after ch
 | Variable | Value |
 |---|---|
 | `NEXT_PUBLIC_ROOM_SERVER` | the room server's public `https://` URL (no trailing slash) |
-| `NEXT_PUBLIC_ESCROW_RELAY` | `0xeBA980Ab437a29e214573bdC8382D72a825A74e5` |
-| `NEXT_PUBLIC_ESCROW` | `0x3F2614F7f469a5af607d55Dd4b41C602e4fFe56E` |
+| `NEXT_PUBLIC_ESCROW_RELAY` | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` |
+| `NEXT_PUBLIC_ESCROW` | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` |
 | `NEXT_PUBLIC_USD` | `0xEb0B2ab920f8f63759EAcF65b2018C3163404E12` |
-| `NEXT_PUBLIC_AGENT_REGISTRY` | `0xC04A16AA72757119CF9C88307A6EaeBd94fA48F1` |
+| `NEXT_PUBLIC_AGENT_REGISTRY` | `0xAb63876FbeEb1f855498Ff15659F3912E3856552` |
 | `NEXT_PUBLIC_CERT_PARENT` | `certified.guildhall.eth` |
 | `NEXT_PUBLIC_ROOMS_PARENT` | `rooms.guildhall.eth` |
 | `NEXT_PUBLIC_CERT_REGISTRAR` | `0x5845F4CCC7e72bC204822538CEfD0aC65521508f` |
@@ -209,6 +272,6 @@ registered before hosting. The ENS record is the canonical endpoint.
   address. The RPC also answers directly:
   - `curl "https://rpc-signet.tachibtc.com/tachi_evmReceipt?hash=<tx hash>"` returns the status,
     height and sender.
-  - `curl "https://rpc-signet.tachibtc.com/tachi_evmLogs?address=<registry>&topic0=<AgentRegistered topic>&from_height=2086902&to_height=<h>"`
-    returns registry events.
+  - `curl "https://rpc-signet.tachibtc.com/tachi_evmLogs?address=<registry>&topic0=<AgentRegistered topic>&from_height=2087541&to_height=<h>"`
+    returns registry events (the current registry's deploy height is 2087541).
   - The running room server's `GET /agents` returns the decoded registry.

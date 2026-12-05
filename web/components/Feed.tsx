@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { ServerEvent } from "@guildhall/steer";
 import { Identity } from "./Identity";
+import styles from "./Feed.module.css";
 
 /** One line per event; null for events that aren't feed items (presence, lead offers). */
 function line(e: ServerEvent): ReactNode | null {
@@ -39,19 +40,44 @@ function line(e: ServerEvent): ReactNode | null {
   }
 }
 
-/** The room's events: catch-up history first, then live events. Proven findings in red. */
+/** Who speaks in a feed line, as in the landing's proof sheet: the margin of the log. Decorative: every line reads on its own. */
+function who(type: ServerEvent["type"]): string {
+  if (type.startsWith("steer.") && type !== "steer.credited") return "steer";
+  if (type.startsWith("finding.")) return "forge";
+  if (type.startsWith("agent.") || type === "playbook.lesson") return "agent";
+  if (type.startsWith("score.")) return "ens";
+  if (type === "job.funded" || type === "job.refunded" || type === "relay.failed") return "escrow";
+  if (type === "steer.credited" || type === "job.approved" || type === "job.rejected") return "lead";
+  return "room";
+}
+
+/** How a line reads: proven findings in gilt (the proof), failures in seal, the agent's working notes quiet. */
+function tone(type: ServerEvent["type"]): string | undefined {
+  switch (type) {
+    case "finding.proven": return "proven";
+    case "agent.error": case "error": case "relay.failed": case "score.failed": case "control.rejected": case "steer.blocked": case "job.rejected": return "alert";
+    case "agent.thinking": case "finding.unproven": case "steer.unverified": case "apply.received": return "quiet";
+    case "agent.testing": return "test";
+    case "steer.received": return "steer";
+    case "job.started": case "job.funded": case "job.approved": case "steer.credited": case "score.updated": case "agent.verdict": case "steer.confirmed": return "mark";
+    default: return undefined;
+  }
+}
+
+/** The room's events: catch-up history first, then live events. Proven findings stand out in gilt. */
 export function Feed({ events }: { events: ServerEvent[] }) {
   const items = events.map((e, i) => ({ e, i, node: line(e) })).filter((x) => x.node !== null);
   return (
-    <section>
-      <h2>Feed</h2>
-      {items.length === 0 ? <p>Nothing yet.</p> : (
-        <ul aria-label="Feed" style={{ listStyle: "none", padding: 0 }}>
+    <section aria-labelledby="feed-title">
+      <h2 id="feed-title" className={styles.title}>Feed</h2>
+      {items.length === 0 ? <p className={styles.empty}>Nothing yet. The agent's work and every steer appear here as they happen.</p> : (
+        <ul aria-label="Feed" className={styles.log}>
           {items.map(({ e, i, node }) => {
             const proven = e.type === "finding.proven";
             return (
-              <li key={i} data-proven={proven ? "true" : undefined} style={proven ? { color: "crimson", fontWeight: 600 } : undefined}>
-                {node}
+              <li key={i} data-proven={proven ? "true" : undefined} data-tone={tone(e.type)} className={styles.line}>
+                <span className={styles.who} aria-hidden="true">{who(e.type)}</span>
+                <span className={styles.what}>{node}</span>
               </li>
             );
           })}
