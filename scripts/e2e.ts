@@ -1,0 +1,635 @@
+/**
+ * Live end-to-end against Sepolia + Tachi and a running room server (Task 14).
+ *
+ *   npm run e2e -- --setup   create E2E_CLIENT_KEY / E2E_LEAD_KEY / E2E_STEERER_KEY in .env if missing (never
+ *                            printed) and top each wallet up from DEPLOYER_KEY to E2E_FUND_ETH (default 0.0005)
+ *   npm run e2e              play client, lead and steerer through one job (fresh room every run)
+ *
+ * Env: E2E_ROOM_SERVER (default http://localhost:8789) overrides NEXT_PUBLIC_ROOM_SERVER for this process.
+ *
+ * Every transaction and room-server message is built by the web app's own code (web/lib: register.ts,
+ * post.ts, room-actions.ts, role.ts, wallet-signer.ts/steer-sign.ts, room-client.ts wire format) and
+ * @guildhall/ens / @guildhall/steer, so this sends exactly what the pages send. The only part written
+ * here is the socket plumbing useRoom (a React hook) does in the browser: GET state, then WS, hello.
+ *
+ * Each step prints OK/FAIL with tx hashes and the room-server events it saw; any FAIL exits 1.
+ */
+process.env.NEXT_PUBLIC_ROOM_SERVER = process.env.E2E_ROOM_SERVER ?? "http://localhost:8789";
+
+import { createWalletClient, formatEther, formatUnits, getAddress, http, parseAbi, parseEther, encodeFunctionData, decodeFunctionResult, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { sepolia } from "viem/chains";
+import { TachiClient } from "@tachibtc/tachi-sdk-ts";
+import { canApproveMembers, isMember, meets, nameOwner, readCertification } from "@guildhall/ens";
+import type { ClientMsg, ServerEvent } from "@guildhall/steer";
+import { config, serverUrl } from "../web/lib/config";
+import { browserEnsClient } from "../web/lib/ens-client";
+import { certNameOf, checkAvailable, labelError, postCert, registerTxs } from "../web/lib/register";
+import {
+  DEFAULT_DEADLINE_HOURS,
+  SPLIT,
+  USD_DECIMALS,
+  checkLead,
+  draftJob,
+  fetchAgents,
+  fetchCertName,
+  fetchPermit,
+  fetchTargets,
+  postDraft,
+  randomNonce,
+  requestFaucet,
+  requirement,
+  roomNameOf,
+  roomSlug,
+  roomTxs,
+} from "../web/lib/post";
+import { MESSAGE_TTL_S, creditMsg, expiryIn, handOffTx, leadAccept, memberMintTxs, pointsFor, releaseMsg, sendTxs } from "../web/lib/room-actions";
+import { canApprove, invalidateApprover, viewerRole, type ViewerEns } from "../web/lib/role";
+import { reviveBigInts, serializeBigInts, type RoomSnapshot } from "../web/lib/room-client";
+import { ServerError } from "../web/lib/server";
+import { walletSigner } from "../web/lib/wallet-signer";
+import { SEPOLIA_CHAIN_ID } from "../web/lib/wagmi";
+import { tokenAbi } from "../agent/src/tachi-relay";
+import { deployer, writeEnv } from "./lib/registrar-deploy";
+
+const env = process.env;
+const TARGET = "src/demo/VulnerableVault.sol";
+const STEER_TEXT = "check withdraw() for reentrancy";
+const REWARD = 100n * 10n ** BigInt(USD_DECIMALS); // 100 tUSD
+const LEAD_FEE_PCT = 5;
+const CREDIT_POINTS = 3;
+const KEYS = ["E2E_CLIENT_KEY", "E2E_LEAD_KEY", "E2E_STEERER_KEY"] as const;
+const SEPOLIA_TX = (h: string) => `https://sepolia.etherscan.io/tx/${h}`;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const same = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message ?? String(e);
+
+/** Everything worth recording (README, report). */
+const record: Record<string, unknown> = {};
+const sepoliaTxs: { what: string; hash: string }[] = [];
+const tachiTxs: { what: string; hash: string }[] = [];
+
+class Fail extends Error {}
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Fail(msg);
+}
+
+let stepNo = 0;
+async function step<T>(name: string, f: (log: (s: string) => void) => Promise<T>): Promise<T> {
+  const n = ++stepNo;
+  const t0 = Date.now();
+  const lines: string[] = [];
+  const log = (s: string) => {
+    lines.push(s);
+    console.log(`      ${s}`);
+  };
+  console.log(`[${n}] ${name}`);
+  try {
+    const out = await f(log);
+    console.log(`OK   [${n}] ${name} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+    return out;
+  } catch (e) {
+    console.log(`FAIL [${n}] ${name}: ${errText(e)}`);
+    throw e;
+  }
+}
+
+// ---- wallets ----
+
+function walletOf(name: (typeof KEYS)[number]): WalletClient & { account: ReturnType<typeof privateKeyToAccount> } {
+  const key = (env[name] ?? "").trim().replace(/^0x/, "");
+  if (!/^[0-9a-fA-F]{64}$/.test(key)) throw new Error(`${name} is missing or malformed: run npm run e2e -- --setup`);
+  const account = privateKeyToAccount(`0x${key}`);
+  return createWalletClient({ account, chain: sepolia, transport: http(env.NEXT_PUBLIC_SEPOLIA_RPC_URL ?? env.SEPOLIA_RPC_URL) }) as never;
+}
+
+/** Addresses the e2e wallets must never be (the escrow would revert with RoleConflict, or we'd mix funds). */
+function reserved(): Address[] {
+  return ["AGENT_OWNER_ADDRESS", "AGENT_OWNER_TACHI_ADDRESS", "PLATFORM_ADDRESS", "DEPLOYER_ADDRESS", "TACHI_RELAY_ADDRESS"]
+    .map((k) => env[k])
+    .filter((v): v is string => !!v)
+    .map((v) => getAddress(v));
+}
+
+async function setup() {
+  const missing = KEYS.filter((k) => !env[k]);
+  if (missing.length) {
+    const fresh = Object.fromEntries(missing.map((k) => [k, generatePrivateKey()]));
+    writeEnv(fresh);
+    Object.assign(env, fresh);
+    console.log(`generated ${missing.join(", ")} (written to .env, not printed)`);
+  }
+  const d = deployer();
+  const fund = parseEther(env.E2E_FUND_ETH ?? "0.0005");
+  const floor = parseEther("0.01");
+  const fees = await d.pub.estimateFeesPerGas();
+  console.log(`Sepolia maxFeePerGas ${formatUnits(fees.maxFeePerGas, 9)} gwei; top-up target ${formatEther(fund)} ETH each`);
+  for (const k of KEYS) {
+    const addr = walletOf(k).account.address;
+    assert(!reserved().some((r) => same(r, addr)), `${k} is a reserved address`);
+    const bal = await d.pub.getBalance({ address: addr });
+    if (bal >= fund) {
+      console.log(`${k} ${addr}: ${formatEther(bal)} ETH, no top-up`);
+      continue;
+    }
+    const mine = await d.pub.getBalance({ address: d.account.address });
+    if (mine - (fund - bal) < floor) throw new Error(`deployer would drop below 0.01 ETH (${formatEther(mine)}); not funding`);
+    const hash = await d.wallet.sendTransaction({ to: addr, value: fund - bal });
+    await d.pub.waitForTransactionReceipt({ hash });
+    console.log(`${k} ${addr}: funded ${formatEther(fund - bal)} ETH (${hash})`);
+  }
+  console.log(`deployer: ${formatEther(await d.pub.getBalance({ address: d.account.address }))} ETH left`);
+}
+
+// ---- room socket (what useRoom does in the browser) ----
+
+type Ev = ServerEvent & Record<string, unknown>;
+
+class RoomSocket {
+  events: Ev[] = [];
+  snapshot!: RoomSnapshot;
+  private ws!: WebSocket;
+  private waiters = new Set<() => void>();
+  constructor(readonly who: string, readonly room: string) {}
+
+  /** GET /rooms/<name>/state, then WS /rooms/<name>, then hello (as the room page does). */
+  async open(address?: Address) {
+    const res = await fetch(serverUrl(`/rooms/${this.room}/state`));
+    assert(res.ok, `${this.who}: state ${res.status}`);
+    this.snapshot = reviveBigInts<RoomSnapshot>(await res.json());
+    this.ws = new WebSocket(serverUrl(`/rooms/${this.room}`).replace(/^http/, "ws"));
+    this.ws.onmessage = (e) => {
+      try {
+        this.events.push(reviveBigInts<Ev>(JSON.parse(String(e.data))));
+      } catch {
+        return;
+      }
+      for (const w of this.waiters) w();
+    };
+    await new Promise<void>((resolve, reject) => {
+      this.ws.onopen = () => resolve();
+      this.ws.onerror = () => reject(new Error(`${this.who}: socket error`));
+    });
+    if (address) this.send({ type: "hello", address });
+    return this;
+  }
+
+  send(msg: ClientMsg) {
+    assert(this.ws.readyState === WebSocket.OPEN, `${this.who}: room socket not open`);
+    this.ws.send(serializeBigInts(msg));
+  }
+
+  get cursor() {
+    return this.events.length;
+  }
+
+  /**
+   * The first event from `from` on matching `pred`. Rejects on an event matching `fail` (errors sent
+   * to this socket, relay.failed, steer.blocked …) or after `timeoutMs`.
+   */
+  waitFor(label: string, from: number, pred: (e: Ev) => boolean, timeoutMs: number, fail: (e: Ev) => boolean = () => false): Promise<Ev> {
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        for (const e of this.events.slice(from)) {
+          if (fail(e)) return done(() => reject(new Fail(`${this.who} got ${e.type} while waiting for ${label}: ${JSON.stringify(e, (_k, v) => (typeof v === "bigint" ? `${v}n` : v))}`)));
+          if (pred(e)) return done(() => resolve(e));
+        }
+      };
+      const timer = setTimeout(() => done(() => reject(new Fail(`${this.who}: timed out after ${timeoutMs / 1000} s waiting for ${label}`))), timeoutMs);
+      const done = (f: () => void) => {
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        f();
+      };
+      this.waiters.add(check);
+      check();
+    });
+  }
+
+  close() {
+    this.ws?.close();
+  }
+}
+
+const isError = (e: Ev) => e.type === "error" || e.type === "relay.failed";
+const brief = (e: Ev) => {
+  const { type, at: _at, ...rest } = e;
+  const s = JSON.stringify(rest, (_k, v) => (typeof v === "bigint" ? `${v}n` : v));
+  return `${type} ${s.length > 160 ? `${s.slice(0, 157)}…` : s}`;
+};
+const seen = (s: RoomSocket, from: number, log: (x: string) => void) => {
+  for (const e of s.events.slice(from)) if (e.type !== "presence" && e.type !== "agent.thinking") log(`event: ${brief(e)}`);
+};
+
+// ---- Tachi reads ----
+
+const escrowViews = parseAbi([
+  "function platform() view returns (address)",
+  "function platformBps() view returns (uint16)",
+  "function steererBps() view returns (uint16)",
+]);
+
+function tachiReader() {
+  const client = new TachiClient({ baseUrl: env.TACHI_RPC_URL! });
+  async function view<T>(to: Address, abi: typeof tokenAbi | typeof escrowViews, functionName: string, args: readonly unknown[] = []): Promise<T> {
+    const data = encodeFunctionData({ abi, functionName, args } as never);
+    const r = await client.evmCall({ to, data });
+    if (r.status !== 1) throw new Error(`Tachi ${functionName} failed: ${r.error ?? r.return_data}`);
+    return decodeFunctionResult({ abi, functionName, data: r.return_data as Hex } as never) as T;
+  }
+  return {
+    balance: (who: Address) => view<bigint>(config.usd, tokenAbi, "balanceOf", [who]),
+    platform: () => view<Address>(config.escrow, escrowViews, "platform"),
+    bps: async () => ({ platform: Number(await view<number>(config.escrow, escrowViews, "platformBps")), steerers: Number(await view<number>(config.escrow, escrowViews, "steererBps")) }),
+  };
+}
+
+// ---- ENS helpers ----
+
+/** The lead's/steerer's label: `base` if free (or already ours), else `base-<4 hex of the wallet>`. */
+async function pickLabel(c: PublicClient, base: string, me: Address): Promise<{ label: string; registered: boolean }> {
+  for (const label of [base, `${base}-${me.slice(2, 6).toLowerCase()}`]) {
+    assert(labelError(label) === null, `bad label ${label}`);
+    const owner = await nameOwner(certNameOf(label), c);
+    if (owner && same(owner, me)) return { label, registered: true };
+    if (await checkAvailable(c, label)) return { label, registered: false };
+  }
+  throw new Fail(`no free label for ${base}`);
+}
+
+async function viewerEns(c: PublicClient, room: string, me: Address, skill: string): Promise<ViewerEns> {
+  const certName = await fetchCertName(me);
+  const certified = certName ? meets(await readCertification(c, certName, me), { skill, minScore: 0 }) : false;
+  const member = certName ? await isMember(c, room, certName, me) : false;
+  return { certName, certified, member, canApprove: await canApproveMembers(room, me, c) };
+}
+
+async function retry<T>(what: string, tries: number, delayMs: number, f: () => Promise<T>, log: (s: string) => void): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < tries; i++) {
+    try {
+      return await f();
+    } catch (e) {
+      last = e;
+      if (e instanceof Fail) throw e;
+      log(`${what}: attempt ${i + 1}/${tries} failed (${errText(e)})`);
+      if (i < tries - 1) await sleep(delayMs);
+    }
+  }
+  throw last;
+}
+
+// ---- the journey ----
+
+async function journey() {
+  const c = browserEnsClient();
+  const client = walletOf("E2E_CLIENT_KEY");
+  const lead = walletOf("E2E_LEAD_KEY");
+  const steerer = walletOf("E2E_STEERER_KEY");
+  const [C, L, S] = [client.account.address, lead.account.address, steerer.account.address];
+  const signer = { client: walletSigner(client), lead: walletSigner(lead), steerer: walletSigner(steerer) };
+  const skill = "security";
+  const tachi = tachiReader();
+  record.roomServer = config.roomServer;
+  record.wallets = { client: C, lead: L, steerer: S };
+
+  await step("preflight: wallets, room server, agent, target", async (log) => {
+    log(`room server ${config.roomServer}; client ${C}, lead ${L}, steerer ${S}`);
+    for (const a of [C, L, S]) assert(!reserved().some((r) => same(r, a)), `${a} is a reserved address (agent owner / platform / deployer)`);
+    for (const [k, a] of [["client", C], ["lead", L], ["steerer", S]] as const) {
+      const bal = await c.getBalance({ address: a });
+      log(`${k} ${formatEther(bal)} ETH`);
+      assert(bal > 0n, `${k} has no Sepolia ETH: run npm run e2e -- --setup`);
+    }
+    const targets = await fetchTargets();
+    assert(targets.includes(TARGET), `GET /targets lacks ${TARGET}: ${targets.join(", ")}`);
+  });
+
+  const agent = await step("GET /agents: the audit agent and its owner on Tachi", async (log) => {
+    const agents = await fetchAgents();
+    assert(agents.length > 0, "GET /agents is empty");
+    const a = agents[0]!;
+    log(`agent #${a.agentId} ${a.ensName} (${a.capability}) owner ${a.owner}`);
+    if (env.AGENT_OWNER_TACHI_ADDRESS) assert(same(a.owner, env.AGENT_OWNER_TACHI_ADDRESS), `agent owner ${a.owner} is not AGENT_OWNER_TACHI_ADDRESS`);
+    for (const x of [C, L, S]) assert(!same(x, a.owner), `${x} is the agent owner`);
+    record.agent = { id: String(a.agentId), ensName: a.ensName, owner: a.owner };
+    return a;
+  });
+
+  // 1. Certifications (register page: labelError → checkAvailable → registerTxs → postCert).
+  const certs: Record<"lead" | "steerer", string> = { lead: "", steerer: "" };
+  for (const [role, w, base] of [["lead", lead, "bob"], ["steerer", steerer, "alice"]] as const) {
+    await step(`register the ${role}'s certification (${base} or ${base}-<hex>) + POST /certs`, async (log) => {
+      const me = w.account.address;
+      const { label, registered } = await pickLabel(c, base, me);
+      const certName = certNameOf(label);
+      if (registered) log(`${certName} already belongs to this wallet (earlier run): no tx`);
+      else {
+        const hashes = await sendTxs(w, SEPOLIA_CHAIN_ID, registerTxs(label, me, [skill]), c);
+        for (const h of hashes) {
+          log(`CertRegistrar.register("${label}", "${skill}") ${SEPOLIA_TX(h)}`);
+          sepoliaTxs.push({ what: `${role} cert ${certName}`, hash: h });
+        }
+      }
+      await postCert(certName, me, 5, 3000);
+      const cert = await readCertification(c, certName, me);
+      assert(cert && cert.active && cert.skills.includes(skill), `${certName} is not an active ${skill} certification`);
+      log(`${certName} → ${me}, skills ${cert.skills.join(",")}, score ${cert.score}; room server recorded it (GET /certs: ${await fetchCertName(me)})`);
+      certs[role] = certName;
+    });
+  }
+  record.certs = certs;
+  const scoreBefore = (await readCertification(c, certs.steerer, S))!.score;
+
+  // 2. Post page: faucet, lead check, permit, signatures, two room txs, POST /jobs/draft.
+  await step("client gets test tUSD (POST /faucet)", async (log) => {
+    try {
+      const { tx, amount } = await requestFaucet(C);
+      log(`minted ${formatUnits(amount, USD_DECIMALS)} tUSD on Tachi, tx ${tx}`);
+      tachiTxs.push({ what: "faucet mint to client", hash: tx });
+    } catch (e) {
+      if (!(e instanceof ServerError && (e.status === 409 || e.status === 429))) throw e;
+      log(`faucet skipped: ${e.message}`);
+    }
+    const bal = await tachi.balance(C);
+    log(`client tUSD balance on Tachi: ${formatUnits(bal, USD_DECIMALS)}`);
+    assert(bal >= REWARD, "client holds less than the reward");
+  });
+
+  const leadOk = await step(`post form's lead check: ${certs.lead}`, async (log) => {
+    const r = await checkLead(c, { name: certs.lead, client: C, agentOwner: agent.owner, skill, minScore: 0 });
+    assert(r.ok, `checkLead: ${!r.ok && r.error}`);
+    log(`${r.certName} → ${r.address}`);
+    assert(same(r.address, L), "lead name resolves elsewhere");
+    return r;
+  });
+
+  const slug = roomSlug(TARGET, Date.now());
+  const room = roomNameOf(slug);
+  record.room = room;
+  const sockets: RoomSocket[] = [];
+  const open = async (who: string, address?: Address) => {
+    const s = await new RoomSocket(who, room).open(address);
+    sockets.push(s);
+    return s;
+  };
+
+  const draft = await step(`client signs CreateJob + permit for ${room} (lead ${LEAD_FEE_PCT}%)`, async (log) => {
+    const permit = await fetchPermit(C);
+    assert(!permit.pending, `client already has a pending draft in ${permit.pending}`);
+    assert(same(permit.token, config.usd), `server token ${permit.token} is not NEXT_PUBLIC_USD`);
+    assert(same(permit.spender, config.escrow), `server escrow ${permit.spender} is not NEXT_PUBLIC_ESCROW`);
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + DEFAULT_DEADLINE_HOURS * 3600);
+    const d = await draftJob(signer.client, {
+      room, client: C, agentOwner: agent.owner, lead: leadOk.address, amount: REWARD, leadBps: LEAD_FEE_PCT * 100, deadline, permit,
+    });
+    log(`CreateJob amount ${formatUnits(d.req.amount, USD_DECIMALS)} tUSD, leadBps ${d.req.leadBps}, permit nonce ${permit.nonce}, deadline ${deadline}`);
+    return d;
+  });
+
+  await step(`client creates ${room} (member registry + RoomRegistrar.open)`, async (log) => {
+    const txs = await roomTxs(slug, C, { target: TARGET, steer: requirement(skill, 0), split: SPLIT, escrow: config.escrow }, c);
+    const hashes = await sendTxs(client, SEPOLIA_CHAIN_ID, txs, c);
+    const what = ["member registry deploy", "RoomRegistrar.open"];
+    hashes.forEach((h, i) => {
+      log(`${what[i]} ${SEPOLIA_TX(h)}`);
+      sepoliaTxs.push({ what: `room ${what[i]}`, hash: h });
+    });
+    assert(same(await nameOwner(room, c), C), `${room} is not owned by the client`);
+  });
+
+  const cs = await open("client", C);
+  await step("POST /jobs/draft → lead.invited", async (log) => {
+    const from = cs.cursor;
+    await postDraft(room, draft, C);
+    await cs.waitFor("lead.invited", from, (e) => e.type === "lead.invited", 30_000, isError);
+    seen(cs, from, log);
+  });
+
+  // 3. Lead accepts (room page Inbox: [Accept] → lead.accept) → job.funded (createJobBySig on Tachi).
+  const ls = await open("lead", L);
+  const jobId = await step("lead accepts (lead.accept) → job.funded on Tachi → job.started", async (log) => {
+    const role = viewerRole(ls.snapshot, await viewerEns(c, room, L, skill), L);
+    assert(role === "lead", `lead's role is ${role}`);
+    assert(ls.snapshot.pending, "no pending draft in the room state");
+    const m = leadAccept(ls.snapshot);
+    const from = cs.cursor;
+    ls.send({ type: "lead.accept", leadSig: await signer.lead.signAcceptLead(m), leadNonce: m.nonce, leadExpiry: m.expiry });
+    const funded = await cs.waitFor("job.funded", from, (e) => e.type === "job.funded", 240_000, (e) => e.type === "relay.failed");
+    const started = await cs.waitFor("job.started", from, (e) => e.type === "job.started", 30_000);
+    seen(cs, from, log);
+    const lsErr = ls.events.find((e) => e.type === "error");
+    assert(!lsErr, `lead socket error: ${lsErr && brief(lsErr)}`);
+    log(`createJobBySig tx ${funded.tx} → job ${funded.jobId}${funded.reconciled ? " (reconciled)" : ""}`);
+    tachiTxs.push({ what: `createJobBySig (job ${funded.jobId})`, hash: String(funded.tx) });
+    assert(started.jobId === funded.jobId && started.target === TARGET, "job.started does not match");
+    record.jobId = funded.jobId;
+    return String(funded.jobId);
+  });
+
+  // Late joiner #1: what a reload right after funding sees.
+  await step("late joiner right after funding: catch-up history in order", async (log) => {
+    const late = await open("late-joiner-1");
+    const types = late.snapshot.history.map((e) => e.type);
+    log(`history: ${types.filter((t) => t !== "agent.thinking").join(" → ")}`);
+    assertOrder(types, ["lead.invited", "job.funded", "job.started"]);
+    late.close();
+  });
+
+  const balancesBefore = await step("Tachi balances before payout", async (log) => {
+    const platform = await tachi.platform();
+    const who = { platform, steerer: S, lead: L, agentOwner: agent.owner as Address };
+    const out: Record<string, bigint> = {};
+    for (const [k, a] of Object.entries(who)) {
+      out[k] = await tachi.balance(a);
+      log(`${k} ${a}: ${formatUnits(out[k]!, USD_DECIMALS)} tUSD`);
+    }
+    return { who, out };
+  });
+
+  // 4. Steerer applies (room page: [Request to steer] → apply).
+  const ss = await open("steerer", S);
+  await step("steerer applies (apply) → apply.received", async (log) => {
+    const role = viewerRole(ss.snapshot, await viewerEns(c, room, S, skill), S);
+    assert(role === "certified", `steerer's role before applying is ${role}`);
+    const message = { room, certName: certs.steerer, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) };
+    const from = cs.cursor;
+    const sfrom = ss.cursor;
+    ss.send({ type: "apply", apply: { message, signature: await signer.steerer.signApply(message) } });
+    await Promise.race([
+      cs.waitFor("apply.received", from, (e) => e.type === "apply.received" && e.certName === certs.steerer, 60_000),
+      ss.waitFor("apply.received", sfrom, () => false, 60_000, (e) => e.type === "error"),
+    ]);
+    seen(cs, from, log);
+  });
+
+  // 5. Client hands off (LeadControls: [Hand decisions to <lead>] = grant ROLE_REGISTRAR).
+  await step("client hands decisions to the lead (ROLE_REGISTRAR on the member registry)", async (log) => {
+    const hashes = await sendTxs(client, SEPOLIA_CHAIN_ID, [await handOffTx(room, L, c)], c);
+    log(`grantRoles ${SEPOLIA_TX(hashes[0]!)}`);
+    sepoliaTxs.push({ what: "hand-off (grant ROLE_REGISTRAR to lead)", hash: hashes[0]! });
+    invalidateApprover(room, L);
+    assert(await retry("canApprove", 5, 3000, async () => {
+      invalidateApprover(room, L);
+      if (!(await canApprove(room, L))) throw new Error("not yet");
+      return true;
+    }, log), "lead cannot approve");
+    log("lead holds the registrar role");
+  });
+
+  // 6. Lead approves (Inbox: [Approve] → member mint txs → member.added).
+  await step(`lead approves ${certs.steerer} (member mint txs + member.added) → member.approved`, async (log) => {
+    const txs = await memberMintTxs(room, certs.steerer, S, L, c);
+    const hashes = await sendTxs(lead, SEPOLIA_CHAIN_ID, txs, c);
+    const what = txs.length === 3 ? ["deploy lead's resolver", "register member name", "setAddr"] : ["register member name", "setAddr"];
+    hashes.forEach((h, i) => {
+      log(`${what[i]} ${SEPOLIA_TX(h)}`);
+      sepoliaTxs.push({ what: `member mint: ${what[i]}`, hash: h });
+    });
+    const from = cs.cursor;
+    await retry("member.added", 5, 4000, async () => {
+      const lfrom = ls.cursor;
+      ls.send({ type: "member.added", certName: certs.steerer });
+      await Promise.race([
+        cs.waitFor("member.approved", from, (e) => e.type === "member.approved" && e.certName === certs.steerer, 30_000),
+        ls.waitFor("member.approved", lfrom, () => false, 30_000, (e) => e.type === "error").catch((e) => { throw new Error(errText(e)); }),
+      ]);
+    }, log);
+    seen(cs, from, log);
+    const role = viewerRole(ss.snapshot, await viewerEns(c, room, S, skill), S);
+    assert(role === "steerer", `steerer's role after approval is ${role}`);
+    record.member = `${certs.steerer.split(".")[0]}.${room}`;
+    log(`member name ${record.member} resolves to the steerer; role = steerer`);
+  });
+
+  // 7. Steer (SteerBox: signSteer → steer) → steer.confirmed + finding.proven (LLM + forge PoC).
+  const finding = await step(`steerer steers "${STEER_TEXT}" → steer.confirmed + finding.proven`, async (log) => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const from = cs.cursor;
+      const steer = await signer.steerer.signSteer(room, BigInt(jobId), STEER_TEXT, randomNonce(), certs.steerer);
+      ss.send({ type: "steer", steer });
+      await cs.waitFor("steer.received", from, (e) => e.type === "steer.received" && e.by === certs.steerer, 30_000, (e) => e.type === "steer.blocked");
+      const verdict = await cs.waitFor(
+        "steer verdict",
+        from,
+        (e) => (e.type === "steer.confirmed" || e.type === "steer.contradicted" || e.type === "steer.unverified") && e.by === certs.steerer,
+        15 * 60_000,
+        (e) => e.type === "agent.error",
+      ).catch((e) => {
+        // agent.error: the LLM call or PoC run crashed (environmental). Retry the steer.
+        if (attempt === 3) throw e;
+        log(`attempt ${attempt}: ${errText(e)}`);
+        return null;
+      });
+      if (!verdict) continue;
+      log(`attempt ${attempt}: ${verdict.type}: ${String(verdict.claim)} (${String(verdict.explanation)})`);
+      if (verdict.type === "steer.confirmed") {
+        const f = await cs.waitFor("finding.proven via steer", from, (e) => e.type === "finding.proven" && e.via === certs.steerer, 60_000);
+        await cs.waitFor("playbook.lesson", from, (e) => e.type === "playbook.lesson" && e.from === certs.steerer, 60_000).catch(() => log("no playbook.lesson event (non-fatal)"));
+        seen(cs, from, log);
+        return f;
+      }
+      seen(cs, from, log);
+      log("the agent did not confirm the steer (LLM/PoC); retrying the same steer");
+    }
+    throw new Fail("the steer was not confirmed after 3 attempts");
+  });
+  record.finding = { title: finding.title, severity: finding.severity };
+
+  // Late joiner #2: a reload mid-job, before the payout.
+  await step("late joiner mid-job (before payout): catch-up history in order", async (log) => {
+    const late = await open("late-joiner-2");
+    const types = late.snapshot.history.map((e) => e.type);
+    log(`history (agent.thinking omitted): ${types.filter((t) => t !== "agent.thinking").join(" → ")}`);
+    assertOrder(types, ["lead.invited", "job.funded", "job.started", "apply.received", "member.approved", "steer.received", "steer.confirmed", "finding.proven"]);
+    const live = late.snapshot;
+    assert(live.jobId === jobId && same(live.evaluator, L) && same(live.client, C), "catch-up state: wrong job/lead/client");
+    assert(live.applications.some((a) => a.certName === certs.steerer && a.status === "approved"), "catch-up state: steerer not approved");
+    log(`state: job ${live.jobId}, lead ${live.evaluator}, ${live.applications.length} application(s), steerer approved`);
+    late.close();
+  });
+
+  // 8. Lead credits 3 (Inbox: credit buttons) → steer.credited → guild.score on Sepolia.
+  await step(`lead credits ${CREDIT_POINTS} → steer.credited → score.updated → guild.score = ${scoreBefore + CREDIT_POINTS} on Sepolia`, async (log) => {
+    log(`finding "${finding.title}" severity ${finding.severity} (the inbox suggests ${pointsFor(String(finding.severity))} points)`);
+    const m = creditMsg(jobId, S, CREDIT_POINTS);
+    const from = cs.cursor;
+    ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m) });
+    const credited = await cs.waitFor("steer.credited", from, (e) => e.type === "steer.credited", 240_000, isError);
+    tachiTxs.push({ what: `creditBySig (${CREDIT_POINTS} points to ${certs.steerer})`, hash: String(credited.tx) });
+    const scored = await cs.waitFor("score.updated", from, (e) => e.type === "score.updated" || e.type === "score.failed", 240_000);
+    seen(cs, from, log);
+    assert(scored.type === "score.updated", `score write failed: ${brief(scored)}`);
+    assert(scored.score === scoreBefore + CREDIT_POINTS, `score.updated says ${scored.score}`);
+    const read = await retry("guild.score", 12, 5000, async () => {
+      const cert = await readCertification(c, certs.steerer, S);
+      if (cert?.score !== scoreBefore + CREDIT_POINTS) throw new Error(`guild.score reads ${cert?.score}`);
+      return cert.score;
+    }, log);
+    log(`creditBySig tx ${credited.tx}; ${certs.steerer} guild.score reads "${read}" on Sepolia`);
+    record.score = read;
+  });
+
+  // 9. Lead approves the payout (Inbox: [Approve payout] → release) → job.approved; balances vs split.
+  await step("lead approves the payout (release) → job.approved; Tachi balances match the split", async (log) => {
+    const m = releaseMsg(jobId, true);
+    const from = cs.cursor;
+    ls.send({ type: "release", release: m, sig: await signer.lead.signRelease(m) });
+    const approved = await cs.waitFor("job.approved", from, (e) => e.type === "job.approved" || e.type === "job.rejected", 240_000, isError);
+    seen(cs, from, log);
+    assert(approved.type === "job.approved", "job was rejected");
+    tachiTxs.push({ what: `releaseBySig approve (job ${jobId})`, hash: String(approved.tx) });
+
+    // GuildEscrow._approve: platform = amount*platformBps/BPS, lead = amount*leadBps/BPS,
+    // steerers = amount*steererBps/BPS split by points (one steerer: all of it), agent owner = the rest.
+    const bps = await tachi.bps();
+    const BPS = 10_000n;
+    const toPlatform = (REWARD * BigInt(bps.platform)) / BPS;
+    const toLead = (REWARD * BigInt(LEAD_FEE_PCT * 100)) / BPS;
+    const pool = (REWARD * BigInt(bps.steerers)) / BPS;
+    const toSteerer = (pool * BigInt(CREDIT_POINTS)) / BigInt(CREDIT_POINTS); // pointsOf / totalPoints, one steerer
+    const expected: Record<string, bigint> = { platform: toPlatform, steerer: toSteerer, lead: toLead, agentOwner: REWARD - toPlatform - toSteerer - toLead };
+    log(`escrow bps: platform ${bps.platform}, steerers ${bps.steerers}; lead ${LEAD_FEE_PCT * 100} (room split "${SPLIT}")`);
+    const rows: Record<string, unknown>[] = [];
+    let ok = true;
+    for (const [k, a] of Object.entries(balancesBefore.who)) {
+      const after = await retry(`balance ${k}`, 3, 3000, () => tachi.balance(a), log);
+      const delta = after - balancesBefore.out[k]!;
+      const match = delta === expected[k];
+      ok &&= match;
+      rows.push({ who: k, address: a, before: formatUnits(balancesBefore.out[k]!, USD_DECIMALS), after: formatUnits(after, USD_DECIMALS), delta: formatUnits(delta, USD_DECIMALS), expected: formatUnits(expected[k]!, USD_DECIMALS), match });
+      log(`${k.padEnd(10)} ${a}: +${formatUnits(delta, USD_DECIMALS)} tUSD (expected +${formatUnits(expected[k]!, USD_DECIMALS)}) ${match ? "OK" : "MISMATCH"}`);
+    }
+    record.balances = rows;
+    assert(ok, "balances do not match the split");
+  });
+
+  for (const s of sockets) s.close();
+}
+
+function assertOrder(types: string[], want: string[]) {
+  let i = -1;
+  for (const t of want) {
+    const j = types.indexOf(t, i + 1);
+    assert(j > i, `catch-up history lacks ${t} after position ${i} (history: ${types.join(",")})`);
+    i = j;
+  }
+}
+
+async function main() {
+  if (process.argv.includes("--setup")) return setup();
+  const t0 = Date.now();
+  try {
+    await journey();
+    console.log(`\nE2E PASSED in ${((Date.now() - t0) / 60_000).toFixed(1)} min`);
+  } catch (e) {
+    console.log(`\nE2E FAILED: ${errText(e)}`);
+    process.exitCode = 1;
+  } finally {
+    console.log("\nRECORD " + JSON.stringify({ ...record, sepoliaTxs, tachiTxs }, (_k, v) => (typeof v === "bigint" ? String(v) : v), 2));
+    setTimeout(() => process.exit(), 500).unref();
+  }
+}
+
+await main();

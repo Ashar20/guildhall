@@ -180,3 +180,4 @@ export function cached<T>(ttlMs: number, fn: (key: string) => Promise<T>) {
 
 // ENSv2 write side (calldata builders, addresses, roles) and registry reads.
 export * from "./v2.js";
+export * from "./erc7930.js";

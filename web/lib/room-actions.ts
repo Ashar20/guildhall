@@ -3,7 +3,7 @@
  * escrow messages for the room server. Every escrow message gets a fresh random 256-bit nonce
  * (the relay's timeout reconciliation depends on it).
  */
-import type { Address, PublicClient, WalletClient } from "viem";
+import type { Address, Hex, PublicClient, WalletClient } from "viem";
 import { namehash, normalize } from "viem/ens";
 import {
   deployResolverCalldata,
@@ -19,7 +19,7 @@ import {
 } from "@guildhall/ens";
 import type { AcceptLead, Credit, Release, SetEvaluator } from "@guildhall/steer";
 import { randomNonce } from "./post";
-import { WrongChain } from "./signer";
+import { WrongChain } from "./wallet-signer";
 import { SEPOLIA_CHAIN_ID } from "./wagmi";
 import type { RoomSnapshot } from "./room-client";
 
@@ -72,16 +72,22 @@ export async function memberMintTxs(room: string, certName: string, applicant: A
 export const handOffTx = async (room: string, lead: Address, c: PublicClient) => grantRegistrarCalldata(await registryOf(room, c), lead);
 export const takeBackTx = async (room: string, lead: Address, c: PublicClient) => revokeRegistrarCalldata(await registryOf(room, c), lead);
 
-/** Sends txs one by one from the wallet, waiting for each receipt. Off Sepolia it throws WrongChain before sending. */
-export async function sendTxs(wallet: WalletClient | undefined, chainId: number | undefined, txs: Call[], c: PublicClient, onStep?: (i: number) => void) {
+/**
+ * Sends txs one by one from the wallet, waiting for each receipt; resolves with their hashes. Off
+ * Sepolia it throws WrongChain before sending.
+ */
+export async function sendTxs(wallet: WalletClient | undefined, chainId: number | undefined, txs: Call[], c: PublicClient, onStep?: (i: number) => void): Promise<Hex[]> {
   if (chainId !== SEPOLIA_CHAIN_ID) throw new WrongChain(chainId);
   if (!wallet?.account) throw new Error("Wallet not connected");
+  const hashes: Hex[] = [];
   for (const [i, tx] of txs.entries()) {
     onStep?.(i);
     const hash = await wallet.sendTransaction({ account: wallet.account, chain: wallet.chain, to: tx.to, data: tx.data });
     const receipt = await c.waitForTransactionReceipt({ hash });
     if (receipt.status !== "success") throw new Error(`Transaction reverted (${hash})`);
+    hashes.push(hash);
   }
+  return hashes;
 }
 
 // ---- escrow messages ----

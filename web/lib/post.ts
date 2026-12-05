@@ -13,7 +13,7 @@ import {
 import type { CreateJobReq, PermitSig } from "@guildhall/steer";
 import { config } from "./config";
 import { ServerError, getJson, postJson } from "./server";
-import type { useSigner } from "./signer";
+import type { WalletSigner } from "./wallet-signer";
 
 /** Platform 1000 bps, steerers 3000 bps; the lead's fee comes out of the owner's share. */
 export const SPLIT = "owner=60,steerers=30,platform=10";
@@ -108,14 +108,13 @@ export type PermitContext = { token: Address; spender: Address; nonce: bigint; p
 /** Shown instead of posting while the client has an unfunded draft (its permit would share the token nonce). */
 export const PENDING_DRAFT_ERROR = "You already have a task waiting for its lead to accept. Wait for it to be funded or to expire first.";
 export type Draft = { req: CreateJobReq; clientSig: Hex; permit: PermitSig };
-type Signer = ReturnType<typeof useSigner>;
 
 /**
  * The client's CreateJob (to GuildEscrowRelay) and TestUSD permit (to GuildEscrow, over the token's
  * current nonce). Both expire at the job deadline: the lead must accept before then.
  */
 export async function draftJob(
-  signer: Pick<Signer, "signCreateJob" | "signPermit">,
+  signer: Pick<WalletSigner, "signCreateJob" | "signPermit">,
   d: { room: string; client: Address; agentOwner: Address; lead: Address; amount: bigint; leadBps: number; deadline: bigint; permit: PermitContext },
 ): Promise<Draft> {
   const req: CreateJobReq = {
