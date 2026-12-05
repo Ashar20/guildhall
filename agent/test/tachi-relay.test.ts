@@ -5,6 +5,7 @@ import {
   encodeAbiParameters,
   encodeEventTopics,
   encodeFunctionResult,
+  getAddress,
   type Address,
   type Hex,
 } from "viem";
@@ -62,6 +63,8 @@ function stubTachi(o: {
       case "usedNonce": return state.used.has(`${String(args[0]).toLowerCase()}|${args[1]}`);
       case "escrow": return ESCROW;
       case "token": return TOKEN;
+      case "nonces": return 7n;
+      case "balanceOf": return 5n;
       case "jobCount": return BigInt(state.jobs.length);
       case "roomOf": return state.jobs.find((j) => j.id === args[0])?.room ?? `0x${"00".repeat(32)}`;
       case "jobs": {
@@ -288,4 +291,11 @@ test("a failed send does not block the queue", async () => {
   const [a, b] = await Promise.allSettled([relay.mint(alice.address, 1n), relay.mint(lead.address, 2n)]);
   assert.equal(a.status, "rejected");
   assert.equal(b.status, "fulfilled");
+});
+
+test("permitContext: token and spender (the escrow) from the relay, nonce from TestUSD.nonces(owner)", async () => {
+  const { t } = stubTachi();
+  const r = tachiRelay({ client: t, key: KEY, relay: RELAY, ...fast });
+  assert.deepEqual(await r.permitContext(client.address), { token: getAddress(TOKEN), spender: getAddress(ESCROW), nonce: 7n });
+  assert.equal(await r.tokenBalance(client.address), 5n);
 });

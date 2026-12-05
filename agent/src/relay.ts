@@ -61,7 +61,16 @@ export interface EscrowRelay {
   release(r: Release, sig: Hex): Promise<{ tx: string }>;
   /** TestUSD faucet (platform key). */
   mint(to: Address, amount: bigint): Promise<{ tx: string }>;
+  /** What a client needs to sign a TestUSD permit for createJobBySig: the token, the spender (GuildEscrow) and token.nonces(owner). */
+  permitContext(owner: Address): Promise<PermitContext>;
+  /** TestUSD.balanceOf(owner) (a view; the faucet skips wallets that already hold FAUCET_CAP). */
+  tokenBalance(owner: Address): Promise<bigint>;
 }
+
+export type PermitContext = { token: Address; spender: Address; nonce: bigint };
+
+/** TestUSD.FAUCET_CAP: 1,000 tUSD (6 decimals), the most one mint may give. */
+export const FAUCET_CAP = 1_000_000_000n;
 
 export type FakeRelayCall =
   | { action: "createJob"; p: PendingJob; leadSig: Hex; leadNonce: bigint; leadExpiry: bigint }
@@ -85,6 +94,12 @@ export function fakeRelay(opts: { fail?: RelayReason } = {}) {
 
   const relay = {
     fail: opts.fail as RelayReason | undefined,
+    token: "0x00000000000000000000000000000000000fa4e2" as Address,
+    escrow: "0x00000000000000000000000000000000000fa4e3" as Address,
+    /** owner (lowercase) -> TestUSD.nonces(owner) */
+    permitNonces: new Map<string, bigint>(),
+    /** owner (lowercase) -> TestUSD balance; mint adds to it */
+    balances: new Map<string, bigint>(),
     calls,
     jobs,
     /** Creates the job as if someone else had submitted p's signed call (or any other request) first. */
@@ -120,7 +135,16 @@ export function fakeRelay(opts: { fail?: RelayReason } = {}) {
     async mint(to: Address, amount: bigint) {
       calls.push({ action: "mint", to, amount });
       check();
+      relay.balances.set(to.toLowerCase(), (relay.balances.get(to.toLowerCase()) ?? 0n) + amount);
       return { tx: tx() };
+    },
+    async permitContext(owner: Address) {
+      if (relay.fail === "rpc") throw new RelayError("rpc");
+      return { token: relay.token, spender: relay.escrow, nonce: relay.permitNonces.get(owner.toLowerCase()) ?? 0n };
+    },
+    async tokenBalance(owner: Address) {
+      if (relay.fail === "rpc") throw new RelayError("rpc");
+      return relay.balances.get(owner.toLowerCase()) ?? 0n;
     },
   };
   function check() {

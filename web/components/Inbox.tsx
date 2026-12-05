@@ -1,0 +1,193 @@
+"use client";
+import { useEffect, useState } from "react";
+import type { Address } from "viem";
+import { useAccount, useWalletClient } from "wagmi";
+import { readCertification, type Certification } from "@guildhall/ens";
+import type { ClientMsg, ServerEvent } from "@guildhall/steer";
+import { ChainGuard } from "./ChainGuard";
+import { Identity } from "./Identity";
+import type { LessonView } from "./Playbook";
+import { browserEnsClient } from "../lib/ens-client";
+import { randomNonce } from "../lib/post";
+import { useSigner } from "../lib/signer";
+import type { Application, RoomSnapshot } from "../lib/room-client";
+import { MESSAGE_TTL_S, creditMsg, draftExpired, expiryIn, leadAccept, memberMintTxs, pointsFor, releaseMsg, sendTxs } from "../lib/room-actions";
+
+const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message;
+const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+
+type Proven = { key: number; title: string; severity: string; via: string };
+
+/** Proven findings from a steer that no steer.credited has paid yet (credits match findings in order, per steerer). */
+function uncredited(feed: ServerEvent[]): Proven[] {
+  const open: Proven[] = [];
+  feed.forEach((e, i) => {
+    if (e.type === "finding.proven" && e.via) open.push({ key: i, title: e.title, severity: e.severity, via: e.via });
+    if (e.type === "steer.credited") {
+      const j = open.findIndex((p) => p.via === e.certName);
+      if (j >= 0) open.splice(j, 1);
+    }
+  });
+  return open;
+}
+
+/**
+ * The decision inbox for the client and the lead: the invited lead's [Accept], applications
+ * ([Approve]/[Decline] for whoever holds the registrar role), proven steers to credit and the payout
+ * (evaluator only), and pause/resume.
+ */
+export function Inbox(p: {
+  live: RoomSnapshot;
+  feed: ServerEvent[];
+  me: Address;
+  canApprove: boolean;
+  lessons: LessonView[];
+  send: (m: ClientMsg) => void;
+}) {
+  const { live, feed, me, send } = p;
+  const signer = useSigner();
+  const { chainId } = useAccount();
+  const { data: wallet } = useWalletClient();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [declined, setDeclined] = useState<string[]>([]);
+  const [minted, setMinted] = useState<string[]>([]);
+
+  const evaluator = same(me, live.evaluator);
+  const jobId = live.jobId;
+
+  async function run(label: string, f: () => Promise<void>) {
+    setBusy(label);
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const accept = () => run("accept", async () => {
+    const m = leadAccept(live);
+    const leadSig = await signer.signAcceptLead(m);
+    send({ type: "lead.accept", leadSig, leadNonce: m.nonce, leadExpiry: m.expiry });
+  });
+
+  const approve = (a: Application) => run(`approve:${a.certName}`, async () => {
+    if (!minted.includes(a.certName)) {
+      const c = browserEnsClient();
+      await sendTxs(wallet, chainId, await memberMintTxs(live.name, a.certName, a.wallet, me, c), c, (i) => setBusy(`approve:${a.certName}:${i + 1}`));
+      setMinted((m) => [...m, a.certName]);
+    }
+    // The server re-reads ENS; if its RPC lags, the row offers [Confirm membership] to resend.
+    send({ type: "member.added", certName: a.certName });
+  });
+
+  const credit = (pr: Proven, points: number) => run(`credit:${pr.key}`, async () => {
+    const steerer = live.applications.findLast((a) => a.status === "approved" && a.certName === pr.via)?.wallet;
+    if (!steerer || !jobId) throw new Error(`${pr.via} is not an approved member of this room`);
+    const m = creditMsg(jobId, steerer, points);
+    send({ type: "credit", credit: m, sig: await signer.signCredit(m) });
+  });
+
+  const release = (ok: boolean) => run(ok ? "approve-payout" : "reject", async () => {
+    const m = releaseMsg(jobId!, ok);
+    send({ type: "release", release: m, sig: await signer.signRelease(m) });
+  });
+
+  const control = (action: "pause" | "resume") => run(action, async () => {
+    const m = { room: live.name, action, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) };
+    send({ type: "control", control: { message: m, signature: await signer.signControl(m) } });
+  });
+
+  const pendingApps = live.applications.filter((a) => a.status === "pending" && !declined.includes(a.certName));
+  const proven = evaluator && jobId ? uncredited(feed) : [];
+
+  return (
+    <section>
+      <h2>Decisions</h2>
+      {live.pending && !draftExpired(live.pending) && (
+        same(me, live.pending.leadAddress)
+          ? <p>You're invited to lead this task. <ChainGuard><button type="button" disabled={!!busy} onClick={() => void accept()}>Accept</button></ChainGuard></p>
+          : <p>Waiting for the lead to accept</p>
+      )}
+
+      <h3>Requests to steer</h3>
+      {pendingApps.length === 0 ? <p>No pending requests.</p> : (
+        <ul>
+          {pendingApps.map((a) => (
+            <li key={a.certName}>
+              <Applicant app={a} lessons={p.lessons} />{" "}
+              {p.canApprove ? (
+                <ChainGuard>
+                  <button type="button" disabled={!!busy} onClick={() => void approve(a)}>
+                    {busy?.startsWith(`approve:${a.certName}`) ? "Approving…" : minted.includes(a.certName) ? "Confirm membership" : "Approve"}
+                  </button>{" "}
+                  <button type="button" disabled={!!busy} onClick={() => setDeclined((d) => [...d, a.certName])}>Decline</button>
+                </ChainGuard>
+              ) : <small>the client decides (or you, once they hand decisions to you)</small>}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {evaluator && jobId && (
+        <>
+          <h3>Proven steers</h3>
+          {proven.length === 0 ? <p>Nothing to credit.</p> : <ul>{proven.map((pr) => <CreditRow key={pr.key} proven={pr} busy={!!busy} onCredit={(n) => void credit(pr, n)} />)}</ul>}
+          <h3>Payout</h3>
+          <ChainGuard>
+            <button type="button" disabled={!!busy} onClick={() => void release(true)}>Approve payout</button>{" "}
+            <button type="button" disabled={!!busy} onClick={() => void release(false)}>Reject</button>
+          </ChainGuard>
+        </>
+      )}
+
+      {jobId && (
+        <p>
+          <ChainGuard>
+            {live.paused
+              ? <button type="button" disabled={!!busy} onClick={() => void control("resume")}>Resume</button>
+              : <button type="button" disabled={!!busy} onClick={() => void control("pause")}>Pause</button>}
+          </ChainGuard>
+        </p>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
+
+/** An applicant as the decision-maker sees them: name, certification, skills, score and lessons taught. */
+function Applicant({ app, lessons }: { app: Application; lessons: LessonView[] }) {
+  const [cert, setCert] = useState<Certification | null>(null);
+  useEffect(() => {
+    let live = true;
+    readCertification(browserEnsClient(), app.certName, app.wallet).then((c) => { if (live) setCert(c); }, () => {});
+    return () => { live = false; };
+  }, [app.certName, app.wallet]);
+  const taught = lessons.filter((l) => l.taughtBy === app.certName).length;
+  return (
+    <>
+      <Identity address={app.wallet} /> {app.certName}
+      {cert && <> · {cert.skills.join(", ") || "no skills"} · score {cert.score}</>}
+      {taught > 0 && <> · {taught} lesson{taught === 1 ? "" : "s"}</>}
+    </>
+  );
+}
+
+/** Credit 1 (low), 2 (medium) or 3 (high/critical), preselected from the finding's severity. */
+function CreditRow({ proven, busy, onCredit }: { proven: Proven; busy: boolean; onCredit: (points: number) => void }) {
+  const [points, setPoints] = useState<number>(pointsFor(proven.severity));
+  return (
+    <li>
+      {proven.title} ({proven.severity}) by {proven.via}{" "}
+      <span role="radiogroup" aria-label="Points">
+        {[1, 2, 3].map((n) => (
+          <label key={n}><input type="radio" name={`points-${proven.key}`} checked={points === n} onChange={() => setPoints(n)} />{n}</label>
+        ))}
+      </span>{" "}
+      <ChainGuard><button type="button" disabled={busy} onClick={() => onCredit(points)}>Credit {points}</button></ChainGuard>
+    </li>
+  );
+}

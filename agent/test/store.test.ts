@@ -73,3 +73,24 @@ test("load names the file on invalid JSON or bigint", async () => {
   await writeFile(f, JSON.stringify([{ name: "a", x: { $bigint: "zz" } }]));
   await assert.rejects(createStore(f).load(), (e: Error) => e.message.includes(f));
 });
+
+test("certs persist by address (case-insensitive) across a restart", async () => {
+  const f = await file();
+  const s = createStore(f);
+  const addr = "0x00000000000000000000000000000000000000Aa" as const;
+  s.setCert({ certName: "alice.certified.guildhall.eth", address: addr, at: 3 });
+  assert.equal(s.certOf("0x00000000000000000000000000000000000000aa")?.certName, "alice.certified.guildhall.eth");
+  await s.save();
+  const s2 = createStore(f);
+  await s2.load();
+  assert.deepEqual(s2.certOf(addr), { certName: "alice.certified.guildhall.eth", address: addr, at: 3 });
+  assert.equal(s2.certOf("0x00000000000000000000000000000000000000bb"), undefined);
+});
+
+test("load still reads the old rooms-only array format", async () => {
+  const f = await file();
+  await writeFile(f, JSON.stringify([{ name: "a", paused: true, history: [], applications: [] }]));
+  const s = createStore(f);
+  await s.load();
+  assert.equal(s.room("a").paused, true);
+});

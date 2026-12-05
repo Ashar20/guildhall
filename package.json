@@ -8,7 +8,9 @@
     "agent": "tsc -b && npm run dev -w agent",
     "contracts:test": "cd contracts && forge test -vv",
     "test": "npm test --workspaces --if-present",
-    "spike:ens": "node --env-file=.env --import tsx scripts/spike/ens-v2.ts"
+    "spike:ens": "node --env-file=.env --import tsx scripts/spike/ens-v2.ts",
+    "deploy:cert-registrar": "node --env-file=.env --import tsx scripts/deploy-cert-registrar.ts",
+    "deploy:room-registrar": "node --env-file=.env --import tsx scripts/deploy-room-registrar.ts"
   },
   "devDependencies": {
     "typescript": "^5.6.0",

@@ -90,6 +90,8 @@ export function verifyControl(s: SignedControl, o: VerifyOpts): Promise<RoomMsgC
  *   credit       the lead's Credit; the steerer must be an approved member (their certName gets the points)
  *   release      the lead's Release (approve or reject)
  *   lead.change  the client's SetEvaluator plus the new lead's AcceptLead
+ *   lead.offer   a candidate lead's AcceptLead for the funded job (the room's leadBps), kept in state
+ *                as `leadOffers` until the client sends lead.change with it
  */
 export type ClientMsg =
   | { type: "hello"; address: Address }
@@ -100,7 +102,8 @@ export type ClientMsg =
   | { type: "lead.accept"; leadSig: Hex; leadNonce: bigint; leadExpiry: bigint }
   | { type: "credit"; credit: Credit; sig: Hex }
   | { type: "release"; release: Release; sig: Hex }
-  | { type: "lead.change"; setEvaluator: SetEvaluator; sig: Hex; accept: AcceptLead; leadSig: Hex };
+  | { type: "lead.change"; setEvaluator: SetEvaluator; sig: Hex; accept: AcceptLead; leadSig: Hex }
+  | { type: "lead.offer"; accept: AcceptLead; leadSig: Hex };
 
 type E<T extends string, P = {}> = { type: T; at: number } & P;
 
@@ -134,5 +137,7 @@ export type ServerEvent =
   | E<"score.failed", { certName: string; points: number; reason: string }>
   | E<"job.approved" | "job.rejected", { jobId: string; tx: string }>
   | E<"lead.changed", { lead: Address; tx: string }>
+  /** Sent live only (the offer itself is in state.leadOffers for catch-up). */
+  | E<"lead.offered", { lead: Address; accept: AcceptLead; leadSig: Hex }>
   /** reason "unavailable" (no relay configured) goes to the sender only. */
   | E<"relay.failed", { action: "createJob" | "credit" | "release" | "setEvaluator"; reason: "rpc" | "reverted" | "timeout" | "unavailable"; tx?: string }>;

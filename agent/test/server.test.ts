@@ -271,3 +271,58 @@ test("a WS request target of \"//\" closes with 1008 and the server keeps servin
   assert.equal(frame.readUInt16BE(2), 1008);
   assert.equal((await fetch(`http://127.0.0.1:${port}/targets`)).status, 200);
 });
+
+// ---- certs ----
+
+const post = (body: unknown) =>
+  fetch(`http://127.0.0.1:${port}/certs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+test("POST /certs verifies the cert in ENS, stores it, and GET /certs/:address returns it", async () => {
+  assert.equal((await fetch(`http://127.0.0.1:${port}/certs/${alice.address}`)).status, 404);
+  const res = await post({ certName: CERT, address: alice.address });
+  assert.equal(res.status, 201);
+  const body = (await res.json()) as { certName: string; skills: string[]; score: number };
+  assert.equal(body.certName, CERT);
+  assert.deepEqual(body.skills, ["security"]);
+  assert.equal(store.certOf(alice.address)?.certName, CERT);
+  const got = await fetch(`http://127.0.0.1:${port}/certs/${alice.address.toLowerCase()}`);
+  assert.equal(got.status, 200);
+  const cert = (await got.json()) as { certName: string; address: string };
+  assert.equal(cert.certName, CERT);
+  assert.equal(cert.address, alice.address);
+});
+
+test("POST /certs refuses a cert that does not resolve to the address", async () => {
+  const res = await post({ certName: CERT, address: rando.address });
+  assert.equal(res.status, 403);
+  assert.equal(store.certOf(rando.address), undefined);
+});
+
+test("POST /certs refuses names outside CERT_PARENT and bad input", async () => {
+  ens.addr.set("alice.evil.eth", alice.address);
+  ens.addr.set("x.alice.certified.guildhall.eth", alice.address);
+  assert.equal((await post({ certName: "alice.evil.eth", address: alice.address })).status, 400);
+  assert.equal((await post({ certName: "x.alice.certified.guildhall.eth", address: alice.address })).status, 400);
+  assert.equal((await post({ certName: CERT, address: "0x12" })).status, 400);
+  assert.equal((await post({ address: alice.address })).status, 400);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/certs/nope`)).status, 400);
+  assert.equal(store.certOf(alice.address), undefined);
+});
+
+test("GET /agents lists the registry's agents; without a registry it is an empty list", async () => {
+  const empty = await fetch(`http://127.0.0.1:${port}/agents`);
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), []);
+
+  await srv.close();
+  const agentOwner = "0x1E8b6b1B7eF16efd257c1699584DB657bd462ff5" as Address;
+  const entry = { agentId: 1n, owner: agentOwner, node: `0x${"11".repeat(32)}`, ensName: "audit.agents.guildhall.eth", capability: "security-review", endpoint: "https://x.test" };
+  let down = false;
+  srv = createRoomServer({ ens: ens.c, store, agent, agents: { list: async () => { if (down) throw new Error("tachi down"); return [entry]; } } });
+  port = await srv.listen(0);
+  const res = await fetch(`http://127.0.0.1:${port}/agents`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), [{ ...entry, agentId: "1n" }]);
+  down = true;
+  assert.equal((await fetch(`http://127.0.0.1:${port}/agents`)).status, 502);
+});

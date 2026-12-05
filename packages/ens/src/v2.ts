@@ -121,6 +121,24 @@ export const ethRegistrarAbi = parseAbi([
   "function commit(bytes32 commitment)",
   "function register(string label, address owner, bytes32 secret, address subregistry, address resolver, uint64 duration, address paymentToken, bytes32 referrer) returns (uint256)",
 ]);
+/** contracts/src/CertRegistrar.sol: steerer self-registration under certified.guildhall.eth. */
+export const certRegistrarAbi = parseAbi([
+  "function register(string label, string skills)",
+  "function validLabel(string label) pure returns (bool)",
+  "event Registered(string label, address indexed owner, string skills)",
+  "error InvalidLabel(string label)",
+  "error LabelTaken(string label)",
+]);
+/** contracts/src/RoomRegistrar.sol: a client opens <slug>.rooms.guildhall.eth with its member registry and guild.* rules. */
+export const roomRegistrarAbi = parseAbi([
+  "function open(string slug, address memberRegistry, string[] keys, string[] values)",
+  "event Opened(string slug, address indexed client, address memberRegistry)",
+  "error InvalidLabel(string label)",
+  "error LabelTaken(string label)",
+  "error BadKey(string key)",
+  "error LengthMismatch()",
+  "error NoMemberRegistry()",
+]);
 const helperAbi = parseAbi(["function findParentRegistry(bytes name) view returns (address)"]);
 
 // ---- factory proxies -----------------------------------------------------------------------------
@@ -152,6 +170,20 @@ export function deployResolverCalldata(owner: Address, grants: Grant[] = [{ acco
     to: ENS_V2.factory,
     data: encodeFunctionData({ abi: factoryAbi, functionName: "deployProxy", args: [ENS_V2.resolverImpl, resolverSalt(owner), init] }),
   };
+}
+
+/** Where `deployer`'s factory proxy with `salt` lands (deployed or not). */
+export function predictProxy(deployer: Address, proxySalt: bigint, client: PublicClient = ensClient()): Promise<Address> {
+  return client.readContract({ address: ENS_V2.factory, abi: factoryAbi, functionName: "predictProxyAddress", args: [deployer, proxySalt] });
+}
+
+/**
+ * A room's member registry, deployed by the room's client: client = admin + registrar (every role and
+ * its admin; it is the client's own registry), so the client mints member names and can grant or
+ * revoke ROLE_REGISTRAR for a lead. Address = predictProxy(client, userRegistrySalt(room)).
+ */
+export function memberRegistryCalldata(room: string, client: Address): Call {
+  return deploySubregistryCalldata(room, [{ account: client, roles: ALL_ROLES }]);
 }
 
 // ---- registry ------------------------------------------------------------------------------------
@@ -202,6 +234,22 @@ export function revokeRegistrarCalldata(registry: Address, account: Address): Ca
   return { to: registry, data: encodeFunctionData({ abi: registryAbi, functionName: "revokeRootRoles", args: [ROLE_REGISTRAR, account] }) };
 }
 
+/** Grant resolver-wide roles (e.g. ROLE_SET_TEXT | ROLE_SET_ADDRESS) to `account`. Caller needs their admin roles. */
+export function grantResolverRolesCalldata(resolver: Address, roles: bigint, account: Address): Call {
+  return { to: resolver, data: encodeFunctionData({ abi: resolverAbi, functionName: "grantRootRoles", args: [roles, account] }) };
+}
+
+/** CertRegistrar.register: mints `label` under the cert parent to the sender, skills comma-separated. */
+export function certRegisterCalldata(registrar: Address, label: string, skills: string): Call {
+  return { to: registrar, data: encodeFunctionData({ abi: certRegistrarAbi, functionName: "register", args: [label, skills] }) };
+}
+
+/** RoomRegistrar.open: mints `slug` under the rooms parent to the sender, subregistry = `memberRegistry`, and writes `records` (guild.* keys only). */
+export function roomOpenCalldata(registrar: Address, slug: string, memberRegistry: Address, records: [key: string, value: string][]): Call {
+  const args = [slug, memberRegistry, records.map(([k]) => k), records.map(([, v]) => v)] as const;
+  return { to: registrar, data: encodeFunctionData({ abi: roomRegistrarAbi, functionName: "open", args }) };
+}
+
 // ---- reads ---------------------------------------------------------------------------------------
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
@@ -225,6 +273,28 @@ export async function nameResolver(name: string, client: PublicClient = ensClien
   if (missing) return null;
   const resolver = await client.readContract({ address: registry, abi: registryAbi, functionName: "getResolver", args: [label] });
   return resolver.toLowerCase() === ZERO_ADDRESS ? null : resolver;
+}
+
+/**
+ * A room's member registry: the subregistry its entry points at (RoomRegistrar sets it to the
+ * client's UserRegistry), or null if the room or its subregistry is missing.
+ */
+export async function memberRegistryOf(room: string, client: PublicClient = ensClient()): Promise<Address | null> {
+  const { registry, label, missing } = await entryOf(room, client);
+  if (missing) return null;
+  const sub = await client.readContract({ address: registry, abi: registryAbi, functionName: "getSubregistry", args: [label] });
+  return sub.toLowerCase() === ZERO_ADDRESS ? null : sub;
+}
+
+/**
+ * Who may approve applicants (mint member names): any holder of ROLE_REGISTRAR on the room's member
+ * registry. The client always (ALL_ROLES at deploy); the lead after a hand-off (grantRegistrarCalldata).
+ * Read live; callers cache it ≤ 30 s.
+ */
+export async function canApproveMembers(room: string, account: Address, client: PublicClient = ensClient()): Promise<boolean> {
+  const registry = await memberRegistryOf(room, client);
+  if (!registry) return false;
+  return client.readContract({ address: registry, abi: registryAbi, functionName: "hasRootRoles", args: [ROLE_REGISTRAR, account] });
 }
 
 const textAbi = parseAbi(["function text(bytes32 node, string key) view returns (string)"]);

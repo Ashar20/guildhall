@@ -1,0 +1,123 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { decodeFunctionData } from "viem";
+import { certRegistrarAbi } from "@guildhall/ens";
+
+const WALLET = "0x00000000000000000000000000000000000000aa" as const;
+const REGISTRAR = "0x00000000000000000000000000000000000000c7";
+
+const sendTransaction = vi.fn(async (_tx: unknown) => "0xhash" as const);
+const waitForTransactionReceipt = vi.fn(async (_a: unknown) => ({ status: "success" }));
+let owner: string | null = null;
+
+vi.mock("wagmi", async (orig) => ({
+  ...(await orig<typeof import("wagmi")>()),
+  useAccount: () => ({ address: WALLET, chainId: 11155111, isConnected: true }),
+  useSwitchChain: () => ({ switchChain: vi.fn() }),
+  useConnect: () => ({ connect: vi.fn(), connectors: [] }),
+  useWalletClient: () => ({ data: { account: { address: WALLET }, chain: { id: 11155111 }, sendTransaction } }),
+}));
+vi.mock("@guildhall/ens", async (orig) => ({
+  ...(await orig<typeof import("@guildhall/ens")>()),
+  primaryProfile: async () => ({ name: "alice.eth", avatar: null }),
+  nameOwner: async () => owner,
+}));
+vi.mock("../lib/ens-client", () => ({ browserEnsClient: () => ({ waitForTransactionReceipt }) }));
+
+import { checkAvailable, labelError, registerTxs } from "../lib/register";
+import RegisterPage from "../app/register/page";
+
+const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({ ok: true }) }));
+
+beforeEach(() => {
+  process.env.NEXT_PUBLIC_ROOM_SERVER = "http://srv.test";
+  process.env.NEXT_PUBLIC_ESCROW_RELAY = "0x00000000000000000000000000000000000000e1";
+  process.env.NEXT_PUBLIC_USD = "0x00000000000000000000000000000000000000d1";
+  process.env.NEXT_PUBLIC_AGENT_REGISTRY = "0x00000000000000000000000000000000000000a1";
+  process.env.NEXT_PUBLIC_CERT_PARENT = "certified.guildhall.eth";
+  process.env.NEXT_PUBLIC_ROOMS_PARENT = "rooms.guildhall.eth";
+  process.env.NEXT_PUBLIC_CERT_REGISTRAR = REGISTRAR;
+  process.env.NEXT_PUBLIC_ROOM_REGISTRAR = "0x00000000000000000000000000000000000000c8";
+  process.env.NEXT_PUBLIC_ESCROW = "0x00000000000000000000000000000000000000e2";
+  owner = null;
+  sendTransaction.mockClear();
+  waitForTransactionReceipt.mockClear();
+  fetchMock.mockClear();
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+describe("labelError", () => {
+  it("rejects short, uppercase and odd characters; accepts a-z 0-9 - of 3-32", () => {
+    expect(labelError("Al")).not.toBeNull();
+    expect(labelError("al")).not.toBeNull();
+    expect(labelError("Alice")).not.toBeNull();
+    expect(labelError("al.ice")).not.toBeNull();
+    expect(labelError("a".repeat(33))).not.toBeNull();
+    expect(labelError("ab--c")).not.toBeNull(); // ENSIP-15: no "--" at positions 3-4
+    expect(labelError("a--bc")).toBeNull();
+    expect(labelError("alice")).toBeNull();
+    expect(labelError("a-1")).toBeNull();
+    expect(labelError("a".repeat(32))).toBeNull();
+  });
+});
+
+describe("checkAvailable", () => {
+  it("is true when the cert name has no owner, false when it does", async () => {
+    const c = {} as never;
+    expect(await checkAvailable(c, "alice")).toBe(true);
+    owner = "0x00000000000000000000000000000000000000bb";
+    expect(await checkAvailable(c, "alice")).toBe(false);
+  });
+});
+
+describe("registerTxs", () => {
+  it("is one CertRegistrar.register(label, skills) call to the configured registrar", () => {
+    const txs = registerTxs("alice", WALLET, ["security", "gas"]);
+    expect(txs).toHaveLength(1);
+    expect(txs[0]!.to).toBe(REGISTRAR);
+    const { functionName, args } = decodeFunctionData({ abi: certRegistrarAbi, data: txs[0]!.data });
+    expect(functionName).toBe("register");
+    expect(args).toEqual(["alice", "security,gas"]);
+  });
+});
+
+describe("/register page", () => {
+  it("a taken label shows it is taken, disables Register and sends no tx", async () => {
+    owner = "0x00000000000000000000000000000000000000bb";
+    render(<RegisterPage />);
+    expect(await screen.findByText("alice.certified.guildhall.eth is taken")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("security"));
+    const btn = screen.getByRole("button", { name: "Register" });
+    expect(btn).toBeDisabled();
+    fireEvent.click(btn);
+    expect(sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("registers: sends the tx, posts /certs, shows the cert name and score 0", async () => {
+    render(<RegisterPage />);
+    const input = (await screen.findByDisplayValue("alice")) as HTMLInputElement; // prefilled from alice.eth
+    expect(input.value).toBe("alice");
+    fireEvent.click(screen.getByLabelText("security"));
+    const btn = screen.getByRole("button", { name: "Register" });
+    await waitFor(() => expect(btn).toBeEnabled());
+    fireEvent.click(btn);
+
+    expect(await screen.findByText("You're alice.certified.guildhall.eth, score 0")).toBeInTheDocument();
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+    const tx = sendTransaction.mock.calls[0]![0] as { to: string; data: `0x${string}` };
+    expect(tx.to).toBe(REGISTRAR);
+    expect(decodeFunctionData({ abi: certRegistrarAbi, data: tx.data }).args).toEqual(["alice", "security"]);
+    expect(waitForTransactionReceipt).toHaveBeenCalledWith({ hash: "0xhash" });
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("http://srv.test/certs");
+    expect(JSON.parse(String(init!.body))).toEqual({ certName: "alice.certified.guildhall.eth", address: WALLET });
+  });
+
+  it("an invalid label shows the rule and disables Register", async () => {
+    render(<RegisterPage />);
+    const input = await screen.findByDisplayValue("alice");
+    fireEvent.change(input, { target: { value: "Al" } });
+    expect(await screen.findByText(/3.32 characters/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Register" })).toBeDisabled();
+  });
+});

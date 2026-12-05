@@ -76,7 +76,7 @@ export const escrowAbi = parseAbi([
   "function jobs(uint256 jobId) view returns (address client, address agentOwner, address evaluator, uint96 amount, uint64 deadline, uint8 status, uint32 totalPoints, uint16 leadBps)",
   "event JobCreated(uint256 indexed jobId, address indexed client, address indexed agentOwner, address evaluator, uint256 amount, bytes32 roomNode)",
 ]);
-export const tokenAbi = parseAbi(["function mint(address to, uint256 amount)"]);
+export const tokenAbi = parseAbi(["function mint(address to, uint256 amount)", "function nonces(address owner) view returns (uint256)", "function balanceOf(address owner) view returns (uint256)"]);
 
 /** min(ceil(gasUsed × 1.2), Tachi's per-tx cap). */
 export const gasLimitFor = (gasUsed: bigint): bigint => {
@@ -126,7 +126,7 @@ export function tachiRelay(opts: TachiRelayOptions) {
 
   // ---- reads ----
 
-  async function view<T>(to: Address, abi: typeof relayAbi | typeof escrowAbi, functionName: string, args: readonly unknown[] = []): Promise<T> {
+  async function view<T>(to: Address, abi: typeof relayAbi | typeof escrowAbi | typeof tokenAbi, functionName: string, args: readonly unknown[] = []): Promise<T> {
     const data = encodeFunctionData({ abi, functionName, args } as never);
     const r = await rpc(`evmCall ${functionName}`, () => client.evmCall({ from: sender, to, data }));
     if (r.status !== 1) throw new RelayError("rpc", undefined, `${functionName} view failed: ${r.error ?? r.return_data}`);
@@ -135,6 +135,8 @@ export function tachiRelay(opts: TachiRelayOptions) {
   const usedNonce = (who: Address, nonce: bigint) => view<boolean>(relay, relayAbi, "usedNonce", [who, nonce]);
   let escrowAddr: Address | undefined;
   const escrow = async () => (escrowAddr ??= await view<Address>(relay, relayAbi, "escrow"));
+  let tokenAddr: Address | undefined;
+  const token = async () => (tokenAddr ??= await view<Address>(relay, relayAbi, "token"));
 
   // ---- writes ----
 
@@ -291,9 +293,15 @@ export function tachiRelay(opts: TachiRelayOptions) {
       return reconciled("release", () => send("releaseBySig", relay, data), () => recoverRelease(domain, r, sig), r.nonce, effect);
     },
     async mint(to: Address, amount: bigint) {
-      const token = await view<Address>(relay, relayAbi, "token");
-      const { tx } = await send("mint", token, encodeFunctionData({ abi: tokenAbi, functionName: "mint", args: [to, amount] }));
+      const { tx } = await send("mint", await token(), encodeFunctionData({ abi: tokenAbi, functionName: "mint", args: [to, amount] }));
       return { tx };
+    },
+    async permitContext(owner: Address) {
+      const [t, spender] = await Promise.all([token(), escrow()]);
+      return { token: t, spender, nonce: await view<bigint>(t, tokenAbi, "nonces", [owner]) };
+    },
+    async tokenBalance(owner: Address) {
+      return view<bigint>(await token(), tokenAbi, "balanceOf", [owner]);
     },
   };
   return impl satisfies EscrowRelay;

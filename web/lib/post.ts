@@ -1,0 +1,148 @@
+import { bytesToBigInt, getAddress, type Address, type Hex, type PublicClient } from "viem";
+import { namehash, normalize } from "viem/ens";
+import {
+  ROOM_KEYS,
+  meets,
+  memberRegistryCalldata,
+  predictProxy,
+  readCertification,
+  roomOpenCalldata,
+  userRegistrySalt,
+  type Call,
+} from "@guildhall/ens";
+import type { CreateJobReq, PermitSig } from "@guildhall/steer";
+import { config } from "./config";
+import { ServerError, getJson, postJson } from "./server";
+import type { useSigner } from "./signer";
+
+/** Platform 1000 bps, steerers 3000 bps; the lead's fee comes out of the owner's share. */
+export const SPLIT = "owner=60,steerers=30,platform=10";
+export const LEAD_FEE_PCT = { default: 5, max: 10 };
+export const DEFAULT_DEADLINE_HOURS = 24;
+/** TestUSD decimals. */
+export const USD_DECIMALS = 6;
+
+/** "src/demo/VulnerableVault.sol" at `now` (ms) -> "vulnerablevault-k3f9": the file name plus 4 base-36 digits of the time. */
+export function roomSlug(target: string, now: number): string {
+  const file = (target.split("/").pop() ?? "").replace(/\.sol$/i, "").toLowerCase();
+  // Runs of anything else become one "-", so the slug never has "--" (labelError).
+  const base = file.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 27).replace(/-+$/, "") || "room";
+  const suffix = Math.floor(now / 1000).toString(36).slice(-4).padStart(4, "0");
+  return `${base}-${suffix}`;
+}
+
+export const roomNameOf = (slug: string) => `${slug}.${config.roomsParent}`;
+
+/** "certified:security" or "certified:security+score>=5" (parseRequirement's format). */
+export const requirement = (skill: string, minScore: number) => `certified:${skill}${minScore > 0 ? `+score>=${minScore}` : ""}`;
+
+export type RoomRulesInput = { target: string; steer: string; split: string; escrow: Address; evaluate?: string };
+
+/**
+ * The two Sepolia txs, in order, both sent by the client's wallet:
+ *  1. deploy the room's member registry (client = admin + registrar) through VerifiableFactory;
+ *  2. RoomRegistrar.open(slug, memberRegistry, guild.* records), which mints <slug>.<roomsParent> to the client.
+ * Tx 2 names the registry's predicted address (deterministic per client and room), so both are built up front.
+ */
+export async function roomTxs(slug: string, client: Address, rules: RoomRulesInput, c: PublicClient): Promise<Call[]> {
+  const room = roomNameOf(slug);
+  const members = await predictProxy(client, userRegistrySalt(room), c);
+  const records: [string, string][] = [
+    [ROOM_KEYS.view, "public"],
+    [ROOM_KEYS.join, "invite"],
+    [ROOM_KEYS.steer, rules.steer],
+    [ROOM_KEYS.evaluate, rules.evaluate ?? rules.steer],
+    [ROOM_KEYS.split, rules.split],
+    [ROOM_KEYS.target, rules.target],
+    [ROOM_KEYS.escrow, rules.escrow],
+  ];
+  return [memberRegistryCalldata(room, client), roomOpenCalldata(config.roomRegistrar, slug, members, records)];
+}
+
+export type LeadCheck = { ok: true; address: Address; certName: string } | { ok: false; error: string };
+
+/** The certification the room server recorded for a wallet (POST /certs), or null. */
+export async function fetchCertName(address: Address): Promise<string | null> {
+  try {
+    return (await getJson<{ certName: string }>(`/certs/${address}`)).certName;
+  } catch (e) {
+    if (e instanceof ServerError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+/**
+ * The lead: an ENS name that resolves to a wallet other than the client's and the agent owner's, whose
+ * certification (the name itself if it is a cert name, else the one the room server recorded for that
+ * wallet) is active and meets the room's skill and score floor.
+ */
+export async function checkLead(
+  c: PublicClient,
+  q: { name: string; client: Address; agentOwner?: Address; skill: string; minScore: number },
+  certNameFor: (a: Address) => Promise<string | null> = fetchCertName,
+): Promise<LeadCheck> {
+  let name: string;
+  try {
+    name = normalize(q.name);
+  } catch {
+    return { ok: false, error: "Not a valid ENS name" };
+  }
+  const resolved = await c.getEnsAddress({ name }).catch(() => null);
+  if (!resolved) return { ok: false, error: `${name} doesn't resolve to an address` };
+  const address = getAddress(resolved);
+  if (address === getAddress(q.client)) return { ok: false, error: "The lead can't be you" };
+  if (q.agentOwner && address === getAddress(q.agentOwner)) return { ok: false, error: "The lead can't be the agent's owner" };
+  const certName = name.endsWith(`.${config.certParent}`) ? name : await certNameFor(address);
+  const cert = certName ? await readCertification(c, certName, address) : null;
+  if (!certName || !meets(cert, { skill: q.skill, minScore: q.minScore })) {
+    return { ok: false, error: `${name} needs an active ${q.skill} certification${q.minScore > 0 ? ` with score ≥ ${q.minScore}` : ""}` };
+  }
+  return { ok: true, address, certName };
+}
+
+/** Escrow nonces: one space per signer, shared by every message type, so each signature gets a fresh random 256-bit nonce. */
+export const randomNonce = (): bigint => bytesToBigInt(crypto.getRandomValues(new Uint8Array(32)));
+
+/** From GET /permit/:address. `pending`: the room where this client already has a draft waiting for its lead, or null. */
+export type PermitContext = { token: Address; spender: Address; nonce: bigint; pending?: string | null };
+/** Shown instead of posting while the client has an unfunded draft (its permit would share the token nonce). */
+export const PENDING_DRAFT_ERROR = "You already have a task waiting for its lead to accept. Wait for it to be funded or to expire first.";
+export type Draft = { req: CreateJobReq; clientSig: Hex; permit: PermitSig };
+type Signer = ReturnType<typeof useSigner>;
+
+/**
+ * The client's CreateJob (to GuildEscrowRelay) and TestUSD permit (to GuildEscrow, over the token's
+ * current nonce). Both expire at the job deadline: the lead must accept before then.
+ */
+export async function draftJob(
+  signer: Pick<Signer, "signCreateJob" | "signPermit">,
+  d: { room: string; client: Address; agentOwner: Address; lead: Address; amount: bigint; leadBps: number; deadline: bigint; permit: PermitContext },
+): Promise<Draft> {
+  const req: CreateJobReq = {
+    agentOwner: d.agentOwner,
+    evaluator: d.lead,
+    amount: d.amount,
+    deadline: d.deadline,
+    roomNode: namehash(normalize(d.room)),
+    leadBps: d.leadBps,
+    nonce: randomNonce(),
+    expiry: d.deadline,
+  };
+  const clientSig = await signer.signCreateJob(req);
+  const permit = await signer.signPermit({ owner: d.client, spender: d.permit.spender, value: d.amount, nonce: d.permit.nonce, deadline: d.deadline });
+  return { req, clientSig, permit };
+}
+
+// ---- room server ----
+
+export type AgentEntry = { agentId: bigint; owner: Address; ensName: string; capability: string; endpoint: string };
+export type RoomStatus = "awaiting-lead" | "expired" | "in-progress" | "approved" | "rejected" | "open";
+export type RoomCard = { name: string; target?: string; client: Address; lead?: Address; reward?: bigint; status: RoomStatus; jobId?: string };
+
+export const fetchTargets = () => getJson<string[]>("/targets");
+export const fetchAgents = () => getJson<AgentEntry[]>("/agents");
+export const fetchRooms = () => getJson<RoomCard[]>("/rooms");
+export const fetchPermit = (owner: Address) => getJson<PermitContext>(`/permit/${owner}`);
+export const requestFaucet = (address: Address) => postJson<{ tx: string; amount: bigint }>("/faucet", { address });
+/** The server checks in ENS that the client owns the room; retried while its RPC catches up with the open tx. */
+export const postDraft = (room: string, draft: Draft, client: Address) => postJson("/jobs/draft", { room, ...draft, client }, { tries: 3 });

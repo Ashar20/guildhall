@@ -29,6 +29,9 @@ describe("useRoom", () => {
     for (const k of ["ESCROW_RELAY", "USD", "AGENT_REGISTRY"]) process.env[`NEXT_PUBLIC_${k}`] = "0x00000000000000000000000000000000000000e1";
     process.env.NEXT_PUBLIC_CERT_PARENT = "c.eth";
     process.env.NEXT_PUBLIC_ROOMS_PARENT = "r.eth";
+    process.env.NEXT_PUBLIC_CERT_REGISTRAR = "0x00000000000000000000000000000000000000c7";
+    process.env.NEXT_PUBLIC_ROOM_REGISTRAR = "0x00000000000000000000000000000000000000c8";
+    process.env.NEXT_PUBLIC_ESCROW = "0x00000000000000000000000000000000000000e2";
     vi.stubGlobal("WebSocket", FakeWS);
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ history: [], job: { id: "5n" } }) })));
   });

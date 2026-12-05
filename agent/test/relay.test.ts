@@ -23,6 +23,7 @@ import { createStore, type Store } from "../src/store.js";
 import { createRoomServer, type AgentRunner } from "../src/room-server.js";
 import { fakeRelay, type FakeRelay } from "../src/relay.js";
 import { fakeScores, type FakeScores } from "../src/scores.js";
+import type { Lesson } from "../src/playbook.js";
 
 const ROOM = "demo.rooms.guildhall.eth";
 const NODE = namehash(ROOM);
@@ -38,7 +39,8 @@ const lead = privateKeyToAccount(`0x${"0b".repeat(32)}`);
 const carol = privateKeyToAccount(`0x${"0e".repeat(32)}`); // replacement lead
 const alice = privateKeyToAccount(`0x${"0a".repeat(32)}`); // steerer
 const rando = privateKeyToAccount(`0x${"0d".repeat(32)}`);
-const agentOwner = privateKeyToAccount(`0x${"0f".repeat(32)}`).address;
+const agentOwnerKey = privateKeyToAccount(`0x${"0f".repeat(32)}`);
+const agentOwner = agentOwnerKey.address;
 
 const wire = (o: unknown) => JSON.stringify(o, (_k, v) => (typeof v === "bigint" ? `${v}n` : v));
 const secs = (ttl: number) => BigInt(Math.floor(Date.now() / 1000) + ttl);
@@ -51,8 +53,9 @@ function fakeEns() {
   // ENSv2 ownership: the rooms registry holds <slug>.rooms.guildhall.eth; findOwner(label) is its holder.
   const owners = new Map<string, Address>([["demo", client.address]]);
   const reg = { down: false };
+  const addrs = new Map<string, Address>();
   const c = {
-    getEnsAddress: async () => null,
+    getEnsAddress: async ({ name }: { name: string }) => addrs.get(name) ?? null,
     getEnsText: async ({ name, key }: { name: string; key: string }) => text.get(`${name}|${key}`) ?? null,
     readContract: async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
       if (reg.down) throw new Error("sepolia rpc down");
@@ -61,7 +64,7 @@ function fakeEns() {
       throw new Error(`fakeEns: unexpected ${functionName}`);
     },
   } as unknown as PublicClient;
-  return { c, text, owners, reg };
+  return { c, text, owners, reg, addrs };
 }
 
 type Ev = { type: string; [k: string]: unknown };
@@ -132,9 +135,9 @@ const agent: AgentRunner = {
   addLesson: async () => { throw new Error("not used"); },
 };
 
-async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean } = {}) {
+async function start(deps: { relay?: FakeRelay | undefined; escrow?: boolean; faucet?: { cooldownMs?: number; perHour?: number }; now?: () => number; playbook?: () => Promise<Lesson[]> } = {}) {
   srv = createRoomServer({
-    ens: ens.c, store, agent, scores,
+    ens: ens.c, store, agent, scores, faucet: deps.faucet, now: deps.now, playbook: deps.playbook,
     relay: "relay" in deps ? deps.relay : relay,
     escrow: deps.escrow === false ? undefined : { relay: RELAY, salt: TACHI_SALT, chainId: 11155111 },
   });
@@ -431,4 +434,339 @@ test("state persists pending, client and evaluator across a store reload", async
   assert.equal(r.evaluator, lead.address);
   assert.equal(r.pending?.req.amount, 100n * 10n ** 18n);
   assert.equal(r.target, TARGET);
+});
+
+// ---- Task 11: home list, faucet, permit context ----
+
+test("GET /rooms lists posted rooms with target, client, lead, reward and status", async () => {
+  const empty = await fetch(`http://127.0.0.1:${port}/rooms`);
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), []); // the store's room without a client is not a posted room
+
+  const w = await connect(port);
+  assert.equal((await post(await draft())).status, 202);
+  await w.next("lead.invited");
+  type Card = { name: string; target: string; client: string; lead: string; reward: string; status: string; jobId?: string };
+  const list = async () => (await (await fetch(`http://127.0.0.1:${port}/rooms`)).json()) as Card[];
+  assert.deepEqual(await list(), [
+    { name: ROOM, target: TARGET, client: client.address, lead: lead.address, reward: `${100n * 10n ** 18n}n`, status: "awaiting-lead" },
+  ]);
+
+  w.send(await accept(lead));
+  await w.next("job.funded");
+  const [funded] = await list();
+  assert.equal(funded!.status, "in-progress");
+  assert.equal(funded!.jobId, "1");
+  assert.equal(funded!.reward, `${100n * 10n ** 18n}n`, "the reward outlives the pending draft");
+
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  assert.equal((await list())[0]!.status, "approved");
+  w.ws.close();
+});
+
+const faucet = (body: unknown) => fetch(`http://127.0.0.1:${port}/faucet`, { method: "POST", body: JSON.stringify(body) });
+
+test("POST /faucet mints FAUCET_CAP (1,000 tUSD) to the address through the relay", async () => {
+  const res = await faucet({ address: alice.address.toLowerCase() });
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { tx: string; amount: string };
+  assert.match(body.tx, /^0x[0-9a-f]{64}$/);
+  assert.equal(body.amount, "1000000000n");
+  assert.deepEqual(relay.calls.at(-1), { action: "mint", to: alice.address, amount: 1_000_000_000n });
+});
+
+test("POST /faucet: bad address 400, relay failure 502, no relay 503", async () => {
+  assert.equal((await faucet({ address: "0x1234" })).status, 400);
+  assert.equal((await faucet({})).status, 400);
+  relay.fail = "reverted";
+  const failed = await faucet({ address: alice.address });
+  assert.equal(failed.status, 502);
+  assert.match(((await failed.json()) as { error: string }).error, /reverted/);
+  relay.fail = undefined;
+  await srv.close();
+  await start({ relay: undefined });
+  assert.equal((await faucet({ address: alice.address })).status, 503);
+});
+
+test("GET /permit/:address gives the token, the spender (GuildEscrow) and the owner's permit nonce", async () => {
+  relay.permitNonces.set(client.address.toLowerCase(), 3n);
+  const res = await fetch(`http://127.0.0.1:${port}/permit/${client.address}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { token: relay.token, spender: relay.escrow, nonce: "3n", pending: null });
+  assert.equal((await fetch(`http://127.0.0.1:${port}/permit/nope`)).status, 400);
+  await srv.close();
+  await start({ escrow: false });
+  assert.equal((await fetch(`http://127.0.0.1:${port}/permit/${client.address}`)).status, 503);
+});
+
+// ---- Task 11 fix round: faucet guards, one unfunded draft per client ----
+
+const mints = () => relay.calls.filter((c) => c.action === "mint").length;
+
+test("faucet: an address is refused for the cooldown, and the cooldown survives a restart", async () => {
+  assert.equal((await faucet({ address: alice.address })).status, 200);
+  const again = await faucet({ address: alice.address.toLowerCase() });
+  assert.equal(again.status, 429);
+  assert.match(((await again.json()) as { error: string }).error, /funded recently/);
+  await srv.close(); // saves the store
+  store = createStore(storeFile);
+  await store.load();
+  await start();
+  assert.equal((await faucet({ address: alice.address })).status, 429);
+  assert.equal(mints(), 1);
+});
+
+test("faucet: one mint in flight at a time (escrow txs never queue behind more than one mint)", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const orig = relay.mint.bind(relay);
+  relay.mint = async (to, amount) => { await gate; return orig(to, amount); };
+  const first = faucet({ address: alice.address });
+  await new Promise((r) => setTimeout(r, 50));
+  const second = await faucet({ address: rando.address });
+  assert.equal(second.status, 429);
+  assert.match(((await second.json()) as { error: string }).error, /busy/);
+  release();
+  assert.equal((await first).status, 200);
+  assert.equal((await faucet({ address: rando.address })).status, 200, "free again once the first mint is done");
+});
+
+test("faucet: at most perHour mints overall", async () => {
+  await srv.close();
+  await start({ faucet: { perHour: 2, cooldownMs: 0 } });
+  assert.equal((await faucet({ address: alice.address })).status, 200);
+  assert.equal((await faucet({ address: rando.address })).status, 200);
+  const third = await faucet({ address: carol.address });
+  assert.equal(third.status, 429);
+  assert.match(((await third.json()) as { error: string }).error, /hourly limit/);
+  assert.equal(mints(), 2);
+});
+
+test("faucet: no mint to a wallet that already holds FAUCET_CAP; a failed balance read mints nothing", async () => {
+  relay.balances.set(alice.address.toLowerCase(), 1_000_000_000n);
+  const res = await faucet({ address: alice.address });
+  assert.equal(res.status, 409);
+  assert.match(((await res.json()) as { error: string }).error, /already holds/);
+  relay.fail = "rpc";
+  assert.equal((await faucet({ address: rando.address })).status, 502);
+  relay.fail = undefined;
+  assert.equal(mints(), 0);
+  assert.equal((await faucet({ address: rando.address })).status, 200, "a refused or failed request starts no cooldown");
+});
+
+test("a client with an unfunded draft can't draft another room (409), and GET /permit says where it waits", async () => {
+  const OTHER = "other.rooms.guildhall.eth";
+  ens.owners.set("other", client.address);
+  ens.text.set(`${OTHER}|guild.target`, TARGET);
+  assert.equal((await post(await draft())).status, 202);
+
+  const second = await post({ ...(await draft({ roomNode: namehash(OTHER) })), room: OTHER });
+  assert.equal(second.status, 409);
+  assert.match(((await second.json()) as { error: string }).error, /already have a task waiting/);
+  assert.equal(store.room(OTHER).pending, undefined);
+
+  const permit = (await (await fetch(`http://127.0.0.1:${port}/permit/${client.address}`)).json()) as { pending: string | null };
+  assert.equal(permit.pending, ROOM);
+  assert.equal((await post(await draft())).status, 202, "re-drafting the same room replaces the draft");
+
+  // once funded, the client may post elsewhere
+  const w = await connect(port);
+  w.send(await accept(lead));
+  await w.next("job.funded");
+  assert.equal((await post({ ...(await draft({ roomNode: namehash(OTHER) })), room: OTHER })).status, 202);
+  w.ws.close();
+});
+
+// ---- Task 11 fix round 2: expired drafts don't block; concurrent drafts ----
+
+const OTHER = "other.rooms.guildhall.eth";
+function otherRoom() {
+  ens.owners.set("other", client.address);
+  ens.text.set(`${OTHER}|guild.target`, TARGET);
+}
+const permitPending = async () => ((await (await fetch(`http://127.0.0.1:${port}/permit/${client.address}`)).json()) as { pending: string | null }).pending;
+
+test("a draft past its expiry no longer blocks a draft in another room, nor shows as pending", async () => {
+  otherRoom();
+  let clock = Date.now();
+  await srv.close();
+  await start({ now: () => clock });
+  assert.equal((await post(await draft({ expiry: secs(5) }))).status, 202);
+  assert.equal(await permitPending(), ROOM);
+  assert.equal((await post({ ...(await draft({ roomNode: namehash(OTHER) })), room: OTHER })).status, 409);
+
+  clock += 10_000; // the first draft's request has expired: it can never be funded
+  assert.equal(await permitPending(), null);
+  assert.equal((await post({ ...(await draft({ roomNode: namehash(OTHER) })), room: OTHER })).status, 202);
+  assert.equal(await permitPending(), OTHER);
+});
+
+test("two concurrent drafts from one client for different rooms: exactly one is stored", async () => {
+  otherRoom();
+  const [a, b] = await Promise.all([post(await draft()), post({ ...(await draft({ roomNode: namehash(OTHER) })), room: OTHER })]);
+  assert.deepEqual([a.status, b.status].sort(), [202, 409]);
+  assert.equal([store.room(ROOM).pending, store.room(OTHER).pending].filter(Boolean).length, 1);
+});
+
+// ---- Task 12: room page support ----
+
+test("GET /rooms shows a draft past its expiry as expired, not waiting for the lead", async () => {
+  let clock = Date.now();
+  await srv.close();
+  await start({ now: () => clock });
+  assert.equal((await post(await draft({ expiry: secs(5) }))).status, 202);
+  const status = async () => ((await (await fetch(`http://127.0.0.1:${port}/rooms`)).json()) as { status: string }[])[0]!.status;
+  assert.equal(await status(), "awaiting-lead");
+  clock += 10_000;
+  assert.equal(await status(), "expired");
+});
+
+test("lead.accept on an expired draft is refused before anything is relayed", async () => {
+  let clock = Date.now();
+  await srv.close();
+  await start({ now: () => clock });
+  const w = await connect(port);
+  assert.equal((await post(await draft({ expiry: secs(5) }))).status, 202);
+  clock += 10_000;
+  w.send(await accept(lead));
+  const err = await w.next("error");
+  assert.match(String(err.message), /expired before the lead accepted/);
+  assert.equal(relay.calls.length, 0);
+  w.ws.close();
+});
+
+test("GET /playbook lists lessons with who taught each one", async () => {
+  await srv.close();
+  const lessons: Lesson[] = [{ id: 1, rule: "check reentrancy", learnedFrom: CERT, jobId: "1", pocFile: "J1_s1", status: "probation", hits: 0 }];
+  await start({ playbook: async () => lessons });
+  const res = await fetch(`http://127.0.0.1:${port}/playbook`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), [{ id: 1, rule: "check reentrancy", taughtBy: CERT, jobId: "1", status: "probation", hits: 0 }]);
+});
+
+test("GET /rooms/<room>/state carries the job's leadBps after funding", async () => {
+  const w = await connect(port);
+  await fund(w);
+  const s = (await (await fetch(`http://127.0.0.1:${port}/rooms/${ROOM}/state`)).json()) as { leadBps?: number };
+  assert.equal(s.leadBps, 500);
+  w.ws.close();
+});
+
+/** Give `who` an active security certification (ENS) recorded by the server (POST /certs). */
+function certify(who: PrivateKeyAccount, label: string, skills = "security") {
+  const certName = `${label}.certified.guildhall.eth`;
+  ens.addrs.set(certName, who.address);
+  ens.text.set(`${certName}|guild.skills`, skills);
+  ens.text.set(`${certName}|guild.score`, "0");
+  store.setCert({ certName, address: who.address, at: 0 });
+}
+
+async function offer(who: PrivateKeyAccount, over: Partial<{ roomNode: Hex; client: Address; leadBps: number }> = {}) {
+  const a = { roomNode: NODE, client: client.address, leadBps: 500, nonce: ++nonce, expiry: secs(3600), ...over };
+  return { type: "lead.offer", accept: a, leadSig: await signAcceptLead(who, D, a) };
+}
+
+test("lead.offer: a candidate's signed AcceptLead is kept for the client; bad offers are refused; lead.changed clears them", async () => {
+  certify(carol, "carol");
+  certify(client, "client");
+  certify(lead, "bob");
+  const w = await connect(port);
+  await fund(w);
+  w.send(await offer(carol, { leadBps: 900 }));
+  assert.match(String((await w.next("error")).message), /lead fee/);
+  w.send(await offer(carol, { roomNode: namehash("other.rooms.guildhall.eth") }));
+  await w.next("error");
+  w.send(await offer(client));
+  assert.match(String((await w.next("error")).message), /client/);
+  w.send(await offer(lead));
+  await w.next("error");
+  assert.deepEqual(store.room(ROOM).leadOffers ?? [], []);
+
+  const o = await offer(carol);
+  w.send(o);
+  const offered = await w.next("lead.offered");
+  assert.equal(offered.lead, carol.address);
+  assert.equal(offered.leadSig, o.leadSig);
+  assert.equal(store.room(ROOM).leadOffers?.length, 1);
+  assert.equal(store.room(ROOM).history.some((e) => e.type === "lead.offered"), false, "offers are state, not history");
+
+  // the client completes the change with the stored offer
+  const setEvaluator = { jobId: 1n, evaluator: carol.address, nonce: ++nonce, expiry: secs(300) };
+  w.send({ type: "lead.change", setEvaluator, sig: await signSetEvaluator(client, D, setEvaluator), accept: o.accept, leadSig: o.leadSig });
+  await w.next("lead.changed");
+  assert.deepEqual(store.room(ROOM).leadOffers, []);
+  w.ws.close();
+});
+
+test("lead.offer: an uncertified signer, a certification in the wrong skill, and the agent owner are refused", async () => {
+  const w = await connect(port);
+  await fund(w);
+  w.send(await offer(rando)); // no certification recorded
+  assert.match(String((await w.next("error")).message), /certification/);
+  certify(rando, "rando", "gas");
+  w.send(await offer(rando)); // certified, but not in the room's skill
+  assert.match(String((await w.next("error")).message), /certification/);
+  certify(agentOwnerKey, "owner");
+  w.send(await offer(agentOwnerKey));
+  assert.match(String((await w.next("error")).message), /agent owner/);
+  assert.deepEqual(store.room(ROOM).leadOffers ?? [], []);
+  w.ws.close();
+});
+
+test("lead.offer: a full list refuses a newcomer without evicting anyone; a signer replaces its own offer", async () => {
+  certify(carol, "carol");
+  certify(rando, "rando");
+  const w = await connect(port);
+  await fund(w);
+  const first = await offer(carol);
+  w.send(first);
+  await w.next("lead.offered");
+  const again = await offer(carol);
+  w.send(again);
+  await w.next("lead.offered");
+  const r = store.room(ROOM);
+  assert.equal(r.leadOffers?.length, 1, "latest offer per signer");
+  assert.equal(r.leadOffers![0]!.leadSig, again.leadSig);
+
+  // fill the list with 14 other unexpired offers (15 in all)
+  const filler = (i: number) => ({ lead: `0x${(i + 1).toString(16).padStart(40, "0")}` as Address, accept: again.accept, leadSig: again.leadSig, at: 0 });
+  r.leadOffers!.push(...Array.from({ length: 14 }, (_, i) => filler(i)));
+  w.send(await offer(rando));
+  assert.match(String((await w.next("error")).message), /full/);
+  assert.equal(r.leadOffers!.length, 15);
+  assert.ok(r.leadOffers!.some((o) => o.lead === carol.address), "the real candidate is not evicted");
+
+  // the same signer can still replace its own offer when the list is full
+  const third = await offer(carol);
+  w.send(third);
+  await w.next("lead.offered");
+  assert.equal(r.leadOffers!.length, 15);
+  assert.equal(r.leadOffers!.find((o) => o.lead === carol.address)!.leadSig, third.leadSig);
+  w.ws.close();
+});
+
+test("lead.offer: rate-limited per socket", async () => {
+  certify(carol, "carol");
+  const w = await connect(port);
+  await fund(w);
+  for (let i = 0; i < 10; i++) {
+    w.send(await offer(carol));
+    await w.next("lead.offered");
+  }
+  w.send(await offer(carol));
+  assert.match(String((await w.next("error")).message), /too many/);
+  w.ws.close();
+});
+
+test("lead.offer clears when the job is approved", async () => {
+  certify(carol, "carol");
+  const w = await connect(port);
+  await fund(w);
+  w.send(await offer(carol));
+  await w.next("lead.offered");
+  w.send(await release(lead, true));
+  await w.next("job.approved");
+  assert.deepEqual(store.room(ROOM).leadOffers, []);
+  w.ws.close();
 });

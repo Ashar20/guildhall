@@ -7,6 +7,8 @@
  * Scores: DEPLOYER_KEY + SEPOLIA_RPC_URL → ensScores, else fakeScores.
  * The fakes keep local runs working before the contracts are deployed; startup says which is live.
  * Without ESCROW_RELAY_ADDRESS drafts get 503 and escrow flows reply relay.failed { unavailable }.
+ * Agents: TACHI_RPC_URL + AGENT_REGISTRY_ADDRESS + AGENT_REGISTRY_FROM_HEIGHT → AgentRegistered logs,
+ * else GET /agents is an empty list.
  */
 import { createWalletClient, getAddress, http, isAddress, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -19,6 +21,7 @@ import { createRoomServer } from "./room-server.js";
 import { fakeRelay, type EscrowRelay } from "./relay.js";
 import { tachiRelay } from "./tachi-relay.js";
 import { ensScores, fakeScores, type ScoreWriter } from "./scores.js";
+import { agentDirectory, tachiLogSource, type AgentDirectory } from "./agents.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const CHAIN_ID = Number(process.env.STEER_CHAIN_ID ?? 11155111); // Sepolia: where identities live
@@ -62,8 +65,21 @@ if (scoresMissing.length === 0) {
   console.warn(`scores: FAKE, in-memory, guild.score is not written (missing ${scoresMissing.join(", ")})`);
 }
 
+let agents: AgentDirectory | undefined;
+const agentsMissing = missing("TACHI_RPC_URL", "AGENT_REGISTRY_ADDRESS", "AGENT_REGISTRY_FROM_HEIGHT");
+if (agentsMissing.length === 0) {
+  const registry = env.AGENT_REGISTRY_ADDRESS!;
+  if (!isAddress(registry)) throw new Error(`AGENT_REGISTRY_ADDRESS is not an address: ${registry}`);
+  const fromHeight = Number(env.AGENT_REGISTRY_FROM_HEIGHT);
+  if (!Number.isInteger(fromHeight) || fromHeight < 1) throw new Error("AGENT_REGISTRY_FROM_HEIGHT must be a positive integer (the registry's deploy height)");
+  agents = agentDirectory({ source: tachiLogSource(env.TACHI_RPC_URL!), registry: getAddress(registry), fromHeight });
+  console.log(`agents: AgentRegistry ${getAddress(registry)} on Tachi, logs from height ${fromHeight}`);
+} else {
+  console.warn(`agents: none, GET /agents returns [] (missing ${agentsMissing.join(", ")})`);
+}
+
 const store = createStore(ROOM_STORE_FILE);
 await store.load();
-const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, relay, scores });
+const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, relay, scores, agents });
 const port = await server.listen(PORT);
 console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

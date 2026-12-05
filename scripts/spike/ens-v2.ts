@@ -41,7 +41,6 @@ import {
   ALL_ROLES,
   ENS_V2,
   MAX_EXPIRY,
-  OWNER_ROLES,
   ROLE_REGISTRAR,
   ethRegistrarAbi,
   factoryAbi,
@@ -50,7 +49,6 @@ import {
   userRegistrySalt,
   deployResolverCalldata,
   deploySubregistryCalldata,
-  setSubregistryCalldata,
   registerSubnameCalldata,
   grantRegistrarCalldata,
   revokeRegistrarCalldata,
@@ -58,6 +56,7 @@ import {
   setAddrCalldata,
   type Call,
 } from "../../packages/ens/src/v2.js";
+import { ensureSubregistry } from "../lib/registrar-deploy.js";
 
 const env = (k: string) => {
   const v = process.env[k];
@@ -208,19 +207,10 @@ async function main() {
 
   const okB = await step("b", `UserRegistry for ${CERT} + setSubregistry`, async () => {
     if (!ok0) throw new Error("depends on (0)");
-    if ((await read<Address>(rootRegistry, "findOwner", ["certified"])) === zeroAddress) {
-      await send(deployer, registerSubnameCalldata(rootRegistry, "certified", deployer.address, resolver, { roles: OWNER_ROLES }), `mint ${CERT}`);
-    } else skip(`mint ${CERT}`);
-    certRegistry = await predict(userRegistrySalt(CERT));
-    if (await hasCode(certRegistry)) skip(`deploy ${CERT} UserRegistry`);
-    else await send(deployer, deploySubregistryCalldata(CERT, [{ account: deployer.address, roles: ALL_ROLES }]), `deploy ${CERT} UserRegistry`);
+    // Same code path as scripts/deploy-room-registrar.ts uses for rooms.guildhall.eth.
+    certRegistry = await ensureSubregistry(pub as never, (what, call) => send(deployer, call, what), deployer.address, CERT, resolver);
     const holder = await ENS_V2.rootRegistryOf(CERT, pub as never);
     if (!isAddressEqual(holder, rootRegistry)) throw new Error(`rootRegistryOf(${CERT}) = ${holder}, expected ${rootRegistry}`);
-    const cur = await read<Address>(rootRegistry, "getSubregistry", ["certified"]);
-    if (isAddressEqual(cur, certRegistry)) skip("setSubregistry");
-    else await send(deployer, setSubregistryCalldata(CERT, certRegistry, holder), `setSubregistry ${CERT}`);
-    const after = await read<Address>(rootRegistry, "getSubregistry", ["certified"]);
-    if (!isAddressEqual(after, certRegistry)) throw new Error(`getSubregistry = ${after}`);
     return `registry ${certRegistry}`;
   });
 
