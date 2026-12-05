@@ -4,7 +4,7 @@ import { decodeFunctionData, getAddress, type Address, type Hex } from "viem";
 import { namehash } from "viem/ens";
 import { privateKeyToAccount } from "viem/accounts";
 import { ENS_V2, ROLE_REGISTRAR, dnsEncode, factoryAbi, registryAbi, resolverAbi } from "@guildhall/ens";
-import { TACHI_SALT, escrowDomain, hashFeedbackUri, recoverCredit, recoverFeedback, recoverRelease, registryDomain, type ServerEvent } from "@guildhall/steer";
+import { verifyPass, verifySessionSteer, TACHI_SALT, escrowDomain, hashFeedbackUri, recoverCredit, recoverFeedback, recoverRelease, registryDomain, type ServerEvent } from "@guildhall/steer";
 import type { RoomSnapshot } from "../lib/room-client";
 
 const clientKey = privateKeyToAccount(`0x${"0c".repeat(32)}`);
@@ -44,7 +44,9 @@ vi.mock("wagmi", async (orig) => ({
 vi.mock("@guildhall/ens", async (orig) => ({
   ...(await orig<typeof import("@guildhall/ens")>()),
   primaryProfile: async (_c: unknown, a: Address) => ({ name: a === BOB ? "bob.eth" : null, avatar: null }),
+  listDevices: async (_c: unknown, _k: Address, certName: string) => [...(deviceNames[certName] ?? [])],
 }));
+const deviceNames: Record<string, string[]> = {};
 
 // ---- Sepolia, as the browser sees it ----
 const chain = {
@@ -121,6 +123,7 @@ const search = { value: "" };
 import { NO_ENS, resetViewerCache, viewerRole } from "../lib/role";
 import { serializeBigInts } from "../lib/room-client";
 import RoomPage from "../app/[room]/page";
+import { stubPasskeys } from "./fake-passkey";
 
 const ev = (e: Record<string, unknown>) => ({ at: 1, ...e }) as unknown as ServerEvent;
 
@@ -167,6 +170,9 @@ beforeEach(() => {
   };
   chain.registrars = new Set([CLIENT.toLowerCase()]);
   chain.deployed = new Set();
+  delete process.env.NEXT_PUBLIC_DEVICE_KEEPER;
+  for (const k of Object.keys(deviceNames)) delete deviceNames[k];
+  localStorage.clear();
   room.state = baseState();
   room.events = [];
   search.value = "";
@@ -634,5 +640,190 @@ describe("rate the agent (AgentRegistry feedback)", () => {
     const form = await screen.findByRole("region", { name: "Rate the agent" });
     expect(screen.getByRole("list", { name: "Feed" }).textContent).toMatch(/Relay failed \(feedback: timeout\)/);
     expect(within(form).getByRole("button", { name: "Sign and send rating" })).toBeInTheDocument();
+  });
+});
+
+describe("steering from a device", () => {
+  const ALICE_CERT = "alice.certified.guildhall.eth";
+  const DEVICE = `laptop.${ALICE_CERT}`;
+  const KEEPER: Address = "0x00000000000000000000000000000000000000d9";
+  const DEVICE_KEY = `0x${"07".repeat(32)}` as const;
+
+  it("with a device keeper but no devices, the wallet steers as before", async () => {
+    process.env.NEXT_PUBLIC_DEVICE_KEEPER = KEEPER;
+    viewer.address = ALICE;
+    render(<RoomPage />);
+    fireEvent.change(await screen.findByLabelText("Steer"), { target: { value: "check the withdraw order" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send steer" }));
+    await waitFor(() => expect(sent("steer")).toHaveLength(1));
+    expect(sent("steer")[0].steer.session).toBeUndefined();
+    expect(signTypedData).toHaveBeenCalled();
+  });
+
+  it("devices but no credential in this browser: tells you to add this device, no start button, no steer box", async () => {
+    process.env.NEXT_PUBLIC_DEVICE_KEEPER = KEEPER;
+    deviceNames[ALICE_CERT] = [DEVICE];
+    viewer.address = ALICE;
+    render(<RoomPage />);
+    expect(await screen.findByText(/Add this device on the/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Devices page" })).toHaveAttribute("href", "/devices");
+    expect(screen.queryByRole("button", { name: "Start steering on this device" })).toBeNull();
+    expect(screen.queryByLabelText("Steer")).toBeNull();
+  });
+
+  it("a held credential: [Start steering on this device] sends a pass, the box unlocks on device.active, steers carry the session", async () => {
+    process.env.NEXT_PUBLIC_DEVICE_KEEPER = KEEPER;
+    deviceNames[ALICE_CERT] = [DEVICE];
+    const fake = stubPasskeys({ privateKey: DEVICE_KEY, rpId: "localhost", origin: "http://localhost:3000", synced: true });
+    localStorage.setItem(`guildhall.device.${DEVICE}`, fake.credentialId);
+    viewer.address = ALICE;
+    const { rerender } = render(<RoomPage />);
+    expect(screen.queryByLabelText("Steer")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Start steering on this device" }));
+    await waitFor(() => expect(sent("device.pass")).toHaveLength(1));
+    const { pass, assertion } = sent("device.pass")[0];
+    expect(pass).toMatchObject({ certName: ALICE_CERT, room: ROOM, jobId: 7n, device: DEVICE });
+    expect(typeof pass.expiry).toBe("bigint");
+    const now = Math.floor(Date.now() / 1000);
+    expect(pass.expiry > BigInt(now + 3 * 3600) && pass.expiry <= BigInt(now + 4 * 3600)).toBe(true);
+    // the wire form of bigints is what the server's asPass reads
+    expect(JSON.parse(serializeBigInts({ pass })).pass).toMatchObject({ jobId: "7n", expiry: `${pass.expiry}n` });
+    expect(verifyPass(pass, assertion, { devicePubkey: fake.publicKey, rpId: "localhost", origins: ["http://localhost:3000"] })).toEqual({ ok: true });
+    expect(signTypedData).not.toHaveBeenCalled();
+    // not unlocked until the server says so
+    expect(screen.queryByLabelText("Steer")).toBeNull();
+
+    room.events = [ev({ type: "device.active", by: ALICE_CERT, device: DEVICE, synced: true })];
+    rerender(<RoomPage />);
+    fireEvent.change(await screen.findByLabelText("Steer"), { target: { value: "withdraw() calls out first" } });
+    expect(screen.getByText(/Signed by .* \(synced passkey\)/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Send steer" }));
+    await waitFor(() => expect(sent("steer")).toHaveLength(1));
+    const { steer } = sent("steer")[0];
+    expect(steer).toMatchObject({ certName: ALICE_CERT, text: "withdraw() calls out first" });
+    expect(steer.session.sessionKey).toBe(pass.sessionKey);
+    expect(verifySessionSteer(steer, { chainId: 11155111, room: ROOM, seenNonce: () => false })).toEqual({ ok: true, sessionKey: pass.sessionKey });
+    expect(signTypedData).not.toHaveBeenCalled();
+    expect(JSON.parse(serializeBigInts(sent("steer")[0])).steer.message.jobId).toBe("7n");
+  });
+
+  it("device.blocked after a pass shows the reason and keeps the box locked", async () => {
+    process.env.NEXT_PUBLIC_DEVICE_KEEPER = KEEPER;
+    deviceNames[ALICE_CERT] = [DEVICE];
+    const fake = stubPasskeys({ privateKey: DEVICE_KEY, rpId: "localhost", origin: "http://localhost:3000", synced: false });
+    localStorage.setItem(`guildhall.device.${DEVICE}`, fake.credentialId);
+    viewer.address = ALICE;
+    const { rerender } = render(<RoomPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Start steering on this device" }));
+    await waitFor(() => expect(sent("device.pass")).toHaveLength(1));
+    room.events = [ev({ type: "device.blocked", reason: "no active job" })];
+    rerender(<RoomPage />);
+    expect(await screen.findByText("no active job")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Steer")).toBeNull();
+  });
+
+  it("a server without device support (device.blocked: not enabled) falls back to the wallet steer box", async () => {
+    process.env.NEXT_PUBLIC_DEVICE_KEEPER = KEEPER;
+    deviceNames[ALICE_CERT] = [DEVICE];
+    const fake = stubPasskeys({ privateKey: DEVICE_KEY, rpId: "localhost", origin: "http://localhost:3000", synced: false });
+    localStorage.setItem(`guildhall.device.${DEVICE}`, fake.credentialId);
+    viewer.address = ALICE;
+    const { rerender } = render(<RoomPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Start steering on this device" }));
+    await waitFor(() => expect(sent("device.pass")).toHaveLength(1));
+    room.events = [ev({ type: "device.blocked", reason: "device steering is not enabled on this server" })];
+    rerender(<RoomPage />);
+    fireEvent.change(await screen.findByLabelText("Steer"), { target: { value: "wallet fallback" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send steer" }));
+    await waitFor(() => expect(sent("steer")).toHaveLength(1));
+    expect(sent("steer")[0].steer.session).toBeUndefined();
+    expect(signTypedData).toHaveBeenCalled();
+  });
+
+  it("an older device.active (before this pass) does not unlock the box", async () => {
+    process.env.NEXT_PUBLIC_DEVICE_KEEPER = KEEPER;
+    deviceNames[ALICE_CERT] = [DEVICE];
+    const fake = stubPasskeys({ privateKey: DEVICE_KEY, rpId: "localhost", origin: "http://localhost:3000", synced: false });
+    localStorage.setItem(`guildhall.device.${DEVICE}`, fake.credentialId);
+    room.events = [ev({ type: "device.active", by: ALICE_CERT, device: DEVICE, synced: false })];
+    viewer.address = ALICE;
+    render(<RoomPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Start steering on this device" }));
+    await waitFor(() => expect(sent("device.pass")).toHaveLength(1));
+    expect(screen.queryByLabelText("Steer")).toBeNull();
+  });
+
+  async function unlocked() {
+    process.env.NEXT_PUBLIC_DEVICE_KEEPER = KEEPER;
+    deviceNames[ALICE_CERT] = [DEVICE];
+    const fake = stubPasskeys({ privateKey: DEVICE_KEY, rpId: "localhost", origin: "http://localhost:3000", synced: false });
+    localStorage.setItem(`guildhall.device.${DEVICE}`, fake.credentialId);
+    viewer.address = ALICE;
+    const view = render(<RoomPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Start steering on this device" }));
+    await waitFor(() => expect(sent("device.pass")).toHaveLength(1));
+    room.events = [ev({ type: "device.active", by: ALICE_CERT, device: DEVICE, synced: false })];
+    view.rerender(<RoomPage />);
+    await screen.findByLabelText("Steer");
+    return view;
+  }
+
+  it("the box returns to Start once the pass has expired", async () => {
+    const view = await unlocked();
+    const expiry = sent("device.pass")[0].pass.expiry as bigint;
+    vi.useFakeTimers({ toFake: ["Date"], now: Number(expiry) * 1000 + 1000 });
+    try {
+      view.rerender(<RoomPage />);
+      expect(screen.queryByLabelText("Steer")).toBeNull();
+      expect(screen.getByRole("button", { name: "Start steering on this device" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["this session was replaced: start steering on this device", "this pass expired: start steering on this device", "device revoked: laptop.alice.certified.guildhall.eth is no longer a device of alice.certified.guildhall.eth"])(
+    "a blocked steer (%s) after the session started puts Start back, and a new pass unlocks again", async (reason) => {
+      const view = await unlocked();
+      room.events = [...room.events, ev({ type: "steer.blocked", reason })];
+      view.rerender(<RoomPage />);
+      expect(screen.queryByLabelText("Steer")).toBeNull();
+      fireEvent.click(await screen.findByRole("button", { name: "Start steering on this device" }));
+      await waitFor(() => expect(sent("device.pass")).toHaveLength(2));
+      room.events = [...room.events, ev({ type: "device.active", by: ALICE_CERT, device: DEVICE, synced: false })];
+      view.rerender(<RoomPage />);
+      expect(await screen.findByLabelText("Steer")).toBeInTheDocument();
+    });
+
+  it("an unrelated blocked steer (rate limit) keeps the box open", async () => {
+    const view = await unlocked();
+    room.events = [...room.events, ev({ type: "steer.blocked", reason: "one steer per 30 s" })];
+    view.rerender(<RoomPage />);
+    expect(screen.getByLabelText("Steer")).toBeInTheDocument();
+  });
+
+  it("the feed announces device.active with the device and the passkey kind", async () => {
+    viewer.address = DAVE;
+    room.events = [
+      ev({ type: "device.active", by: ALICE_CERT, device: DEVICE, synced: true }),
+      ev({ type: "device.active", by: "bob.certified.guildhall.eth", device: "phone.bob.certified.guildhall.eth", synced: false }),
+    ];
+    render(<RoomPage />);
+    const feed = await screen.findByRole("list", { name: "Feed" });
+    const items = within(feed).getAllByRole("listitem").map((li) => li.textContent);
+    expect(items.some((t) => t?.endsWith(`${ALICE_CERT} is now steering from ${DEVICE} (synced passkey)`))).toBe(true);
+    expect(items.some((t) => t?.endsWith("bob.certified.guildhall.eth is now steering from phone.bob.certified.guildhall.eth"))).toBe(true);
+  });
+
+  it("the feed shows \"from <device>\" and the passkey kind on a device steer", async () => {
+    viewer.address = DAVE;
+    room.events = [
+      ev({ type: "steer.received", by: ALICE_CERT, text: "look at withdraw", device: DEVICE, synced: true }),
+      ev({ type: "steer.received", by: "bob.certified.guildhall.eth", text: "wallet steer" }),
+    ];
+    render(<RoomPage />);
+    const feed = await screen.findByRole("list", { name: "Feed" });
+    const items = within(feed).getAllByRole("listitem").map((li) => li.textContent);
+    expect(items.some((t) => t?.endsWith(`${ALICE_CERT}: “look at withdraw” · from ${DEVICE} · synced passkey`))).toBe(true);
+    expect(items.some((t) => t?.endsWith("bob.certified.guildhall.eth: “wallet steer”") && !t.includes("from "))).toBe(true);
   });
 });

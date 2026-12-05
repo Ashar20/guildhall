@@ -2,7 +2,8 @@
  * Live end-to-end against Sepolia + Tachi and a running room server (Task 14).
  *
  *   npm run e2e -- --setup   create E2E_CLIENT_KEY / E2E_LEAD_KEY / E2E_STEERER_KEY in .env if missing (never
- *                            printed) and top each wallet up from DEPLOYER_KEY to E2E_FUND_ETH (default 0.0005)
+ *                            printed) and top each wallet up from DEPLOYER_KEY to E2E_FUND_ETH (default 0.0005; the steerer
+ *                            gets E2E_DEVICE_FUND_ETH, default 0.001, when E2E_DEVICE=1)
  *   npm run e2e              play client, lead and steerer through one job (fresh room every run)
  *
  * Env: E2E_ROOM_SERVER (default http://localhost:8789) overrides NEXT_PUBLIC_ROOM_SERVER for this process.
@@ -20,6 +21,14 @@
  * E2E_OUTCOME = approve (default) | reject (the lead rejects: no credit steps, fee to the lead, rest refunded);
  * E2E_STARS = "<client>,<lead>" ratings, 1-5 each (default 5,4).
  *
+ * E2E_DEVICE=1 adds the steer-device run: the steerer registers a software passkey as an ENS device
+ * (e2e<hex>.<cert>), a wallet steer is refused, a pass starts a session and the steer is signed by the
+ * session key; before the payout the device is removed and a session steer must be refused ("device
+ * revoked") after the room server's 60 s re-check. Needs DEVICE_KEEPER_ADDRESS (or NEXT_PUBLIC_DEVICE_KEEPER)
+ * and PASSKEY_RP_ID / PASSKEY_ORIGINS matching the room server (defaults localhost, http://localhost:3000;
+ * the first origin is used). Leftover e2e* devices of the steerer's cert are removed at the start. Without
+ * the flag the run fails early if the steerer's cert still has devices (its wallet steers would be refused).
+ *
  * With the hired agent's key in the agent key store (AGENT_KEYS_FILE) it also checks the records the agent
  * writes itself in ENS (guild.jobs after release, guild.rating after the ratings) and shows an ENS write by
  * that key being refused on chain (setText on its own resolver). Without the key those steps are skipped.
@@ -32,8 +41,8 @@ import { createWalletClient, decodeErrorResult, formatEther, formatUnits, getAdd
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import { TachiClient } from "@tachibtc/tachi-sdk-ts";
-import { TACHI_CHAIN_ID, acceptsToken, canApproveMembers, isMember, meets, nameOwner, nameResolver, readAgentProfile, readCertification, readTextFrom, resolverAbi, setAddrCalldata, setTextCalldata, AGENT_KEYS } from "@guildhall/ens";
-import type { ClientMsg, ServerEvent } from "@guildhall/steer";
+import { TACHI_CHAIN_ID, acceptsToken, canApproveMembers, isMember, meets, nameOwner, nameResolver, readAgentProfile, readCertification, readTextFrom, resolverAbi, setAddrCalldata, setTextCalldata, AGENT_KEYS, addDeviceCalldata, removeDeviceCalldata, listDevices, readDevice } from "@guildhall/ens";
+import { buildSteer, passChallenge, scriptedAuthenticator, signSessionSteer, type ClientMsg, type DevicePass, type ServerEvent } from "@guildhall/steer";
 import { config, serverUrl } from "../web/lib/config";
 import { browserEnsClient } from "../web/lib/ens-client";
 import { certNameOf, checkAvailable, labelError, postCert, registerTxs } from "../web/lib/register";
@@ -111,6 +120,9 @@ const record: Record<string, unknown> = {};
 const sepoliaTxs: { what: string; hash: string }[] = [];
 const tachiTxs: { what: string; hash: string }[] = [];
 
+/** Best-effort undo steps, run once after the journey (pass or fail). */
+const cleanups: (() => Promise<void>)[] = [];
+
 class Fail extends Error {}
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Fail(msg);
@@ -162,11 +174,14 @@ async function setup() {
     console.log(`generated ${missing.join(", ")} (written to .env, not printed)`);
   }
   const d = deployer();
-  const fund = parseEther(env.E2E_FUND_ETH ?? "0.0005");
+  const baseFund = parseEther(env.E2E_FUND_ETH ?? "0.0005");
+  // The steerer's first device add deploys a registry proxy (heavy), and a device run adds, removes and cleans up.
+  const deviceFund = parseEther(env.E2E_DEVICE_FUND_ETH ?? "0.001");
   const floor = parseEther("0.01");
   const fees = await d.pub.estimateFeesPerGas();
-  console.log(`Sepolia maxFeePerGas ${formatUnits(fees.maxFeePerGas, 9)} gwei; top-up target ${formatEther(fund)} ETH each`);
+  console.log(`Sepolia maxFeePerGas ${formatUnits(fees.maxFeePerGas, 9)} gwei; top-up target ${formatEther(baseFund)} ETH each (steerer ${env.E2E_DEVICE === "1" ? formatEther(deviceFund) : formatEther(baseFund)})`);
   for (const k of KEYS) {
+    const fund = k === "E2E_STEERER_KEY" && env.E2E_DEVICE === "1" && deviceFund > baseFund ? deviceFund : baseFund;
     const addr = walletOf(k).account.address;
     assert(!reserved().some((r) => same(r, addr)), `${k} is a reserved address`);
     const bal = await d.pub.getBalance({ address: addr });
@@ -346,6 +361,33 @@ async function journey() {
   record.outcome = outcome;
   record.stars = stars;
   record.roomServer = config.roomServer;
+
+  // Opt-in device run (E2E_DEVICE=1): the steerer steers from a software passkey registered in ENS. Both
+  // keys are generated here, per run, and never printed. Off: nothing below runs and the e2e is unchanged.
+  const deviceRun = env.E2E_DEVICE === "1";
+  const device = deviceRun ? await (async () => {
+    const keeper = (env.DEVICE_KEEPER_ADDRESS ?? env.NEXT_PUBLIC_DEVICE_KEEPER)?.trim() as Address | undefined;
+    if (!keeper) throw new Error("E2E_DEVICE=1 needs DEVICE_KEEPER_ADDRESS (npm run deploy:device-keeper)");
+    // The room server's own defaults (agent/src/config.ts deviceConfig), first origin.
+    const rpId = env.PASSKEY_RP_ID?.trim() || "localhost";
+    const origin = (env.PASSKEY_ORIGINS ?? "").split(",").map((o) => o.trim()).filter(Boolean)[0] ?? "http://localhost:3000";
+    const sessionKey = generatePrivateKey();
+    // The session key's public half: signSessionSteer reports it with every signature.
+    const probe = signSessionSteer(sessionKey, { message: buildSteer("probe", 0n, "probe", 0n), text: "probe", signature: "0x", certName: "probe" }, SEPOLIA_CHAIN_ID);
+    return {
+      keeper,
+      rpId,
+      label: `e2e${generatePrivateKey().slice(2, 6)}`,
+      name: "",
+      authenticator: scriptedAuthenticator(generatePrivateKey(), { rpId, origin }),
+      sessionKey,
+      sessionPublic: probe.session.sessionKey,
+    };
+  })() : undefined;
+  const sessionSteer = (jobId: string, certName: string, text: string) => {
+    const message = buildSteer(room, BigInt(jobId), text, randomNonce());
+    return signSessionSteer(device!.sessionKey, { message, text, signature: "0x", certName }, SEPOLIA_CHAIN_ID);
+  };
   record.wallets = { client: C, lead: L, steerer: S };
 
   await step("preflight: wallets, room server, agent, target", async (log) => {
@@ -425,6 +467,25 @@ async function journey() {
     });
   }
   record.certs = certs;
+  const keeperAddr = (env.DEVICE_KEEPER_ADDRESS ?? env.NEXT_PUBLIC_DEVICE_KEEPER)?.trim() as Address | undefined;
+  if (keeperAddr) {
+    await step(device ? "device: remove leftover e2e* devices of the steerer's cert" : "preflight: the steerer's cert has no devices", async (log) => {
+      const certLabel = certs.steerer.split(".")[0]!;
+      const names = await listDevices(c, keeperAddr, certs.steerer);
+      const mine = names.filter((n) => n.split(".")[0]!.startsWith("e2e"));
+      if (device) {
+        for (const n of mine) {
+          const hashes = await sendTxs(steerer, SEPOLIA_CHAIN_ID, [removeDeviceCalldata(keeperAddr, certLabel, n.split(".")[0]!)], c);
+          log(`removed leftover ${n}: ${SEPOLIA_TX(hashes[0]!)}`);
+          sepoliaTxs.push({ what: `removeDevice (leftover) ${n}`, hash: hashes[0]! });
+        }
+        if (!mine.length) log("no leftovers");
+      } else {
+        assert(!names.length, `${certs.steerer} has devices (${names.join(", ")}), so its wallet steers are refused: run E2E_DEVICE=1 once to clean up e2e devices, or remove them on /devices`);
+        log("no devices");
+      }
+    });
+  }
   const scoreBefore = (await readCertification(c, certs.steerer, S))!.score;
 
   // 2. Post page: faucet, lead check, permit, signatures, two room txs, POST /jobs/draft.
@@ -564,6 +625,38 @@ async function journey() {
     return { who, out };
   });
 
+  // Device run, before the job starts (a device belongs to the cert, not the job: doing this after job.started
+  // gave the agent time to find the bug on its own, which makes the steer not creditable).
+  if (device) {
+    const certLabel = certs.steerer.split(".")[0]!;
+    device.name = `${device.label}.${certs.steerer}`;
+    cleanups.push(async () => {
+      if (!(await listDevices(c, device.keeper, certs.steerer)).includes(device.name)) return;
+      const hashes = await sendTxs(steerer, SEPOLIA_CHAIN_ID, [removeDeviceCalldata(device.keeper, certLabel, device.label)], c);
+      console.log(`cleanup: removed ${device.name} ${SEPOLIA_TX(hashes[0]!)}`);
+      sepoliaTxs.push({ what: `removeDevice (cleanup) ${device.name}`, hash: hashes[0]! });
+    });
+    await step(`device: steerer adds ${device.name} (addDevice) → listDevices shows it`, async (log) => {
+      // The first addDevice deploys a registry proxy and writes three records: ~2.7M gas live (Sepolia, 2026-12-06).
+      const { maxFeePerGas } = await c.estimateFeesPerGas();
+      const need = 4_000_000n * maxFeePerGas;
+      assert((await c.getBalance({ address: S })) >= need, `the steerer has under ${formatEther(need)} ETH (4M gas at the current fee) for addDevice; run \`E2E_DEVICE=1 npm run e2e -- --setup\` to top it up`);
+      const call = addDeviceCalldata(device.keeper, certLabel, device.label, device.authenticator.publicKey, device.rpId, false);
+      const hashes = await sendTxs(steerer, SEPOLIA_CHAIN_ID, [call], c);
+      log(`DeviceKeeper.addDevice("${certLabel}", "${device.label}") ${SEPOLIA_TX(hashes[0]!)}`);
+      sepoliaTxs.push({ what: `addDevice ${device.name}`, hash: hashes[0]! });
+      const listed = await retry("listDevices", 8, 3000, async () => {
+        const names = await listDevices(c, device.keeper, certs.steerer);
+        if (!names.includes(device.name)) throw new Error(`listDevices: ${names.join(", ") || "none"}`);
+        return names;
+      }, log);
+      const rec = await readDevice(c, device.keeper, device.name, certs.steerer);
+      assert(rec.exists && same(rec.owner, S) && same(rec.certOwner, S), `${device.name} is not held by the steerer`);
+      assert(rec.pubkey?.toLowerCase() === device.authenticator.publicKey.toLowerCase() && rec.rpId === device.rpId && !rec.synced, "device records differ from what was registered");
+      log(`devices of ${certs.steerer}: ${listed.join(", ")}; records read back (pubkey, rpId ${rec.rpId}, synced 0)`);
+    });
+  }
+
   // 4. Lead accepts (room page Inbox: [Accept] → lead.accept) → job.funded (createJobBySig on Tachi).
   const jobId = await step("lead accepts (lead.accept) → job.funded on Tachi → job.started", async (log) => {
     const role = viewerRole(ls.snapshot, await viewerEns(c, room, L, skill), L);
@@ -585,7 +678,34 @@ async function journey() {
     return String(funded.jobId);
   });
 
-  // 5. Steer (SteerBox: signSteer → steer) → steer.confirmed + finding.proven (LLM + forge PoC).
+  // 4b. Device run: the steerer registers a device in ENS, a wallet steer is refused, a pass starts a session.
+  if (device) {
+    await step("device: a wallet-signed steer is now refused (steers from a device)", async (log) => {
+      const from = ss.cursor;
+      ss.send({ type: "steer", steer: await signer.steerer.signSteer(room, BigInt(jobId), STEER_TEXT, randomNonce(), certs.steerer) });
+      const blocked = await ss.waitFor("steer.blocked (the wallet steer must be refused, not accepted)", from, (e) => e.type === "steer.blocked", 30_000, (e) => e.type === "steer.received" || e.type === "device.blocked");
+      log(`steer.blocked: "${String(blocked.reason)}"`);
+      assert(/steers from a device/.test(String(blocked.reason)), `wallet steer refused for the wrong reason: ${String(blocked.reason)}`);
+    });
+
+    await step("device: the passkey signs a pass (device.pass) → device.active", async (log) => {
+      const pass: DevicePass = {
+        certName: certs.steerer, room, jobId: BigInt(jobId), device: device.name,
+        sessionKey: device.sessionPublic, expiry: BigInt(Math.floor(Date.now() / 1000) + 3600),
+      };
+      const from = cs.cursor;
+      const sfrom = ss.cursor;
+      ss.send({ type: "device.pass", pass, assertion: device.authenticator.assert(passChallenge(pass)) });
+      const active = await Promise.race([
+        cs.waitFor("device.active", from, (e) => e.type === "device.active" && e.by === certs.steerer, 30_000),
+        ss.waitFor("device.active", sfrom, () => false, 30_000, (e) => e.type === "device.blocked"),
+      ]);
+      log(`device.active: ${brief(active)}`);
+      assert(active.device === device.name && active.synced === false, `device.active names ${String(active.device)} synced ${String(active.synced)}`);
+    });
+  }
+
+  // 5. Steer (SteerBox: signSteer → steer; with E2E_DEVICE=1 the session key signs it) → steer.confirmed + finding.proven (LLM + forge PoC).
   const finding = await step(`steerer steers "${STEER_TEXT}" → steer.confirmed + finding.proven (creditable)`, async (log) => {
     let lastSteer = 0;
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -593,13 +713,17 @@ async function journey() {
       if (wait > 0) await sleep(wait);
       lastSteer = Date.now();
       const from = cs.cursor;
-      const steer = await signer.steerer.signSteer(room, BigInt(jobId), STEER_TEXT, randomNonce(), certs.steerer);
+      const steer = device ? sessionSteer(jobId, certs.steerer, STEER_TEXT) : await signer.steerer.signSteer(room, BigInt(jobId), STEER_TEXT, randomNonce(), certs.steerer);
       const sfrom = ss.cursor;
       ss.send({ type: "steer", steer });
-      await Promise.race([
+      const received = await Promise.race([
         cs.waitFor("steer.received", from, (e) => e.type === "steer.received" && e.by === certs.steerer, 30_000),
         ss.waitFor("steer.received", sfrom, () => false, 30_000, (e) => e.type === "steer.blocked"),
       ]);
+      if (device) {
+        assert(received.device === device.name && received.synced === false, `steer.received carries device ${String(received.device)} synced ${String(received.synced)}, expected ${device.name}`);
+        log(`steer.received.device = ${device.name}`);
+      }
       const verdict = await cs.waitFor(
         "steer verdict",
         from,
@@ -687,6 +811,31 @@ async function journey() {
       log(`no steer.credited, guild.score still ${cert.score}`);
     });
 
+  }
+
+  // 7b. Device run: the steerer removes the device; within 60 s the room drops its session. This runs before the
+  //     payout: releasing the job closes it and drops every device session of the room, so a later steer would
+  //     only say "start steering on this device", not "device revoked".
+  if (device) {
+    await step(`device: steerer removes ${device.name} (removeDevice), waits for the 60 s re-check → a session steer is blocked (device revoked)`, async (log) => {
+      const certLabel = certs.steerer.split(".")[0]!;
+      const hashes = await sendTxs(steerer, SEPOLIA_CHAIN_ID, [removeDeviceCalldata(device.keeper, certLabel, device.label)], c);
+      log(`DeviceKeeper.removeDevice("${certLabel}", "${device.label}") ${SEPOLIA_TX(hashes[0]!)}`);
+      sepoliaTxs.push({ what: `removeDevice ${device.name}`, hash: hashes[0]! });
+      const rec = await retry("device gone", 8, 3000, async () => {
+        const r = await readDevice(c, device.keeper, device.name, certs.steerer);
+        if (r.exists) throw new Error("the device still exists in ENS");
+        return r;
+      }, log);
+      assert(!rec.exists, "device still exists");
+      log("removed in ENS; waiting 61 s for the room server's 60 s re-check");
+      await sleep(61_000);
+      const from = ss.cursor;
+      ss.send({ type: "steer", steer: sessionSteer(jobId, certs.steerer, STEER_TEXT) });
+      const blocked = await ss.waitFor("steer.blocked", from, (e) => e.type === "steer.blocked", 30_000);
+      log(`steer.blocked: "${String(blocked.reason)}"`);
+      assert(/device revoked/.test(String(blocked.reason)), `session steer refused for the wrong reason: ${String(blocked.reason)}`);
+    });
   }
 
   // 8. Lead approves the payout (Inbox: [Approve payout] → release) → job.approved; balances vs split.
@@ -891,7 +1040,9 @@ async function main() {
   if (process.argv.includes("--setup")) return setup();
   const t0 = Date.now();
   try {
-    await journey();
+    await journey().finally(async () => {
+      for (const f of cleanups) await f().catch((e) => console.log(`cleanup failed: ${errText(e)}`));
+    });
     console.log(`\nE2E PASSED in ${((Date.now() - t0) / 60_000).toFixed(1)} min`);
   } catch (e) {
     console.log(`\nE2E FAILED: ${errText(e)}`);

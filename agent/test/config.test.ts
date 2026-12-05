@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { checkConfig, UNUSED_SECRETS } from "../src/config.js";
+import { checkConfig, deviceConfig, UNUSED_SECRETS } from "../src/config.js";
 
 const FULL = {
   TACHI_RPC_URL: "https://tachi.test", TACHI_RELAY_KEY: "k", ESCROW_RELAY_ADDRESS: "0x0000000000000000000000000000000000000001",
@@ -53,4 +53,15 @@ test("server.ts exits at startup on a partial config, and boots with ALLOW_FAKE=
   const ok = await boot({ ...base, ALLOW_FAKE: "1" });
   assert.match(ok.out, /escrow relay: FAKE \(ALLOW_FAKE=1\)/);
   assert.match(ok.out, /Guildhall room server on :/);
+});
+
+test("device steering is configured only by DEVICE_KEEPER_ADDRESS; rpId and origins have local defaults", () => {
+  assert.equal(deviceConfig({}), undefined);
+  const keeper = "0x00000000000000000000000000000000000000d1";
+  assert.deepEqual(deviceConfig({ DEVICE_KEEPER_ADDRESS: keeper }), { keeper, rpId: "localhost", origins: ["http://localhost:3000"] });
+  assert.deepEqual(
+    deviceConfig({ DEVICE_KEEPER_ADDRESS: keeper, PASSKEY_RP_ID: "guildhall.example", PASSKEY_ORIGINS: "https://guildhall.example, https://www.guildhall.example" }),
+    { keeper, rpId: "guildhall.example", origins: ["https://guildhall.example", "https://www.guildhall.example"] },
+  );
+  assert.throws(() => deviceConfig({ DEVICE_KEEPER_ADDRESS: "0x123" }), /not an address/);
 });

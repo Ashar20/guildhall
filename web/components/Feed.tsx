@@ -19,8 +19,9 @@ function line(e: ServerEvent): ReactNode | null {
     case "agent.paused": return <>Paused by <Identity address={e.by} /></>;
     case "agent.resumed": return <>Resumed by <Identity address={e.by} /></>;
     case "control.rejected": return <>Pause/resume refused: {e.reason}</>;
+    case "device.active": return <>{e.by} is now steering from {e.device}{e.synced && " (synced passkey)"}</>;
     case "steer.blocked": return <>Steer blocked: {e.reason}</>;
-    case "steer.received": return <>{e.by}: “{e.text}”</>;
+    case "steer.received": return <>{e.by}: “{e.text}”{e.device && <> · from {e.device} · {e.synced ? "synced passkey" : "device-bound"}</>}</>;
     case "steer.confirmed": return <>Steer by {e.by} confirmed: {e.explanation}</>;
     case "steer.contradicted": return <>Steer by {e.by} contradicted: {e.explanation}</>;
     case "steer.unverified": return <>Steer by {e.by} unverified: {e.explanation}</>;

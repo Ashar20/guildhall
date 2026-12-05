@@ -110,6 +110,75 @@ bot means revoking its wallet). An approve that fails inside leaves the child un
 The Bloxchain [Builder Feedback Form](https://forms.gle/DKkTisEkeEeh7nay7) and the 2-4 minute video are the user's steps and
 are not done yet.
 
+## ENS devices: keeping a steerer's session safe
+
+A steerer's wallet signs every steer, so a stolen browser session or a leaked key could steer in their name and take their share.
+A **device** closes that: a passkey (WebAuthn) registered as an ENS name under the steerer's certification,
+`laptop.alice.certified.guildhall.eth`. Once a cert name has any device, the room server refuses its wallet-signed steers
+("this steerer steers from a device"). A steer then needs a device's passkey tap plus a short-lived session key.
+
+**What it stops**
+- **Hijack of a session.** Another origin's tab, or anything copied out of browser storage, can't steer: the wallet path is
+  closed for a cert name with a device, the session key is non-extractable and bound to a pass, and a session key signs steers
+  only (never escrow, apply or control messages). **What it does not stop:** code running in a compromised browser, or XSS on the
+  Guildhall origin, can put its own session key into a pass before the user's tap. It can't steer silently, because every pass
+  needs the steerer's passkey tap, and what it gets is limited to one room, one job and at most 4 hours (or the job's deadline,
+  if sooner). The device is named on every steer, so the room sees it. The cert name's wallet is also still the root: whoever holds
+  that key can remove the devices (and, once the room server's device-list cache expires, wallet-steer again) or add their own device.
+- **Seat sharing, made visible, not impossible.** Every steer names its device (`steer.received` carries `device` and `synced`),
+  and the feed shows "alice… is now steering from `laptop.alice…`" with a "(synced passkey)" tag when the passkey is backed up. Someone who lends
+  their seat lends a passkey the room can see; nothing stops them.
+- **Revocation.** The steerer removes the device on the Devices page, an ENS transaction from the cert name's wallet. The room
+  server re-reads ENS and refuses that device's steers within 60 s of the removal.
+
+**A synced passkey covers all of the account's devices.** Most platform passkeys sync (iCloud Keychain, Google Password Manager),
+so one device name can be usable from every device signed in to that account. (In Guildhall's UI a device steers from the browser that
+registered it, because the credential id is kept there; the security property still holds: a synced passkey covers the account's devices.) The device's record says whether the passkey was
+backed up at registration (WebAuthn BE/BS flags), and the room server also reads the flag from each assertion.
+
+**How it works**
+1. `DeviceKeeper` (contracts/src/DeviceKeeper.sol) mints device names for the cert name's owner only (`certRegistry.findOwner`),
+   up to 8 per cert name. Each cert name gets its own device registry (the keeper holds only registrar and unregister roles in it), and
+   all device names share one resolver the keeper owns, so the keeper can't write any cert, room or member record. A cert name
+   re-issued to a different owner doesn't inherit the old owner's devices; the same owner keeps theirs.
+2. The Devices page (`/devices`) adds a device: it creates a passkey, then `addDevice(certLabel, deviceLabel, pubkey, rpId, synced)`
+   writes the three records ([docs/ens-device-convention.md](docs/ens-device-convention.md)). It also lists and removes devices.
+3. In a room, the steer box asks for a passkey tap, which signs a **pass**: cert name, room, job id, device name, a fresh session
+   public key and an expiry. The room server checks it against ENS (device exists, held by the cert name's holder, same rpId, same
+   key) and shows `device.active` to the room.
+4. Steers are signed by the session key (WebCrypto ECDSA P-256) over the same EIP-712 `Steer` a wallet would sign. The server
+   still checks the steerer's ENS role and membership on every message, and credit goes to the cert name's address.
+
+**Use it**
+```bash
+npm run deploy:device-keeper      # once, after the cert registrar; writes DEVICE_KEEPER_ADDRESS and NEXT_PUBLIC_DEVICE_KEEPER
+# room server: DEVICE_KEEPER_ADDRESS, PASSKEY_RP_ID (default localhost), PASSKEY_ORIGINS (default http://localhost:3000)
+# web: NEXT_PUBLIC_DEVICE_KEEPER, NEXT_PUBLIC_PASSKEY_RP_ID
+```
+Open `/devices`, connect the steerer's wallet, add a device (a name of 3 to 32 characters, a-z 0-9 and -). In a job room the
+steer box then offers "start steering on this device". Without `DEVICE_KEEPER_ADDRESS` the room server has no devices and every
+steerer steers with a wallet, exactly as before. `E2E_DEVICE=1 npm run e2e` runs the whole flow with a scripted P-256 passkey
+(generated per run, never printed); see Live run 7.
+
+**On Sepolia.** The DeviceKeeper deploy and the platform's `ROLE_SET_SUBREGISTRY` grant at the certified registry's root are done:
+deploy [`0xc9fd0490…`](https://sepolia.etherscan.io/tx/0xc9fd0490c822560a0c033c7ff6f50e6a346fc1382dfb003d72b1a984c47975e9), grant
+[`0x30191adf…`](https://sepolia.etherscan.io/tx/0x30191adf511562cf8db5cbbfe572dd926797490da964187bb36ef598579bf39b).
+
+**Limits**
+- **A session never outlives the pass's 4 h or the job's deadline.** The room server stores the session's expiry as the lesser of
+  the pass's expiry and the job's escrow deadline (the pass itself is still accepted). A pass is also bound to one job id, and the
+  server drops it when that job is released or refunded. Admin jobs without a deadline are capped by the pass only.
+- **Seat sharing is visible, not impossible,** and **a synced passkey covers all of the account's devices** (above).
+- **Revocation takes effect within 60 s, not instantly.** The server re-reads the device from ENS when a session's last check is
+  60 s old; the device list that gates wallet steers is cached for 60 s as well.
+- **After a device is added the wallet path stays open for up to 60 s, until its first accepted pass.** The room server caches a
+  cert name's device list for 60 s (it only gates wallet steers); an accepted pass drops that cache entry, so the window only
+  covers the time between the add and the first pass.
+- **Sessions and retired keys live in memory,** so after a room-server restart a replaced pass can be re-sent and accepted within
+  its validity.
+- **The session key lives in memory,** so a page reload needs a new passkey tap.
+- **A device is tied to a site.** Its rpId is stored in its record; moving from `localhost` to a hosted domain needs new devices.
+
 ## ENS tree (Sepolia, ENSv2)
 
 | Name | Owner | Records / role |
@@ -399,6 +468,32 @@ explorer page, where the listed tx appears; Sepolia links open the tx.)
 The fleet's retire path through the account (`botSetText`) is the same call as Demo 1; no agent has been retired through the
 account by `npm run fleet` yet. A founder's held funding shows in `--held` and the `--found` output, not in a plain
 `npm run fleet` run, and the founder can be hired while it waits; a cancelled one is re-requested with `--fund <name>`.
+
+### Live run 7 (2026-12-06): a steerer steers from a device
+`E2E_DEVICE=1 npm run e2e` against the room server with `DEVICE_KEEPER_ADDRESS` set (DeviceKeeper `0x0e932FDd…caE46`,
+deploy [`0xc9fd0490…`](https://sepolia.etherscan.io/tx/0xc9fd0490c822560a0c033c7ff6f50e6a346fc1382dfb003d72b1a984c47975e9), root grant
+[`0x30191adf…`](https://sepolia.etherscan.io/tx/0x30191adf511562cf8db5cbbfe572dd926797490da964187bb36ef598579bf39b)). **E2E PASSED, 32/32 steps in 5.3 min**
+on the final code: room `vulnerablevault-l7j7.rooms.guildhall.eth`, job 9, steerer `alice.certified.guildhall.eth`. The e2e's
+passkey is a scripted P-256 signer that produces the same WebAuthn assertion format a browser does (real keys, real signatures,
+real chain; only the "tap" is scripted). The removal runs before the payout, because releasing the job drops its device sessions.
+
+| Step | Chain | Result / tx |
+|---|---|---|
+| Steerer adds device `e2e2e1d.alice.certified.guildhall.eth` (`addDevice`); `listDevices` shows it, records read back (pubkey, rpId `localhost`, synced `0`) | Sepolia | [`0x93bc0bfa…`](https://sepolia.etherscan.io/tx/0x93bc0bfa20187a770e8caceeb0888a17be8fa8b495fd361918029fc89dabad37) |
+| A wallet-signed steer is refused | room | `steer.blocked`: "this steerer steers from a device: start steering on a device" |
+| The passkey signs a pass; the room shows `device.active` | room | `{"by":"alice.certified.guildhall.eth","device":"e2e2e1d.alice.certified.guildhall.eth","synced":false}` |
+| The session key's steer is confirmed and proven; `steer.received.device` names the device | room → Tachi | finding `J9-1` (critical, creditable); lead credits 3 → `creditBySig` `b4374465da…`; alice's `guild.score` = 24 |
+| Steerer removes the device (`removeDevice`) | Sepolia | [`0x8fc339db…`](https://sepolia.etherscan.io/tx/0x8fc339db48105989b10a737ea2e7e6dba2274e60b61b0eee2f82d2f2caacad0e) |
+| After the 60 s re-check a session steer is blocked | room | "device revoked: e2e2e1d.alice.certified.guildhall.eth is no longer a device of alice.certified.guildhall.eth" |
+| Payout and ratings as in every run | Tachi | `releaseBySig` `5b37e45f02…`; ratings `205fa409ce…`, `53e26a7404…` |
+| Plain `npm run e2e` (no flag) still passes; its preflight sees no devices on the steerer's cert | all | E2E PASSED 28/28 in 3.5 min (job 8) |
+| The room page renders the run | browser | "alice.certified.guildhall.eth is now steering from e2e5f62.alice.certified.guildhall.eth"; the steer reads "· from e2e5f62… · device-bound" (an earlier passing run, job 7) |
+| Manual: add a real platform passkey on localhost, then steer from it | browser | **Not done yet.** It needs a wallet extension and a Touch ID tap by a person. `/devices` renders and the browser reports WebAuthn with a platform authenticator available. |
+
+An earlier run (job 6) proved the add, refusal, pass and session steer, then failed the credit step: the on-chain add ran after
+the job started, and the agent found the bug on its own first. The e2e now adds the device before the job starts, and cleans up
+its device on any failure (that run's leftover `e2e0821` was removed by the next run:
+[`0x72325cbe…`](https://sepolia.etherscan.io/tx/0x72325cbe317f56ff9b71d6ecd6e77a6e6e8a0cd267b22ccc63fe3a8119a86f19)).
 
 ### Agentic Markets Finalist (top 10)
 Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.

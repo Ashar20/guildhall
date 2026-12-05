@@ -86,7 +86,7 @@ export function verifyPass(
 ): PassCheck {
   const now = BigInt(Math.floor(opts.now ?? Date.now() / 1000));
 
-  let clientData: { type?: unknown; challenge?: unknown; origin?: unknown };
+  let clientData: { type?: unknown; challenge?: unknown; origin?: unknown; crossOrigin?: unknown };
   try {
     clientData = JSON.parse(a.clientDataJSON);
   } catch {
@@ -98,6 +98,8 @@ export function verifyPass(
   if (clientData.challenge !== toBase64url(passChallenge(p))) {
     return { ok: false, reason: "wrong-challenge" };
   }
+  // An assertion made inside a cross-origin iframe is never a Guildhall page's own.
+  if (clientData.crossOrigin === true) return { ok: false, reason: "wrong-origin" };
   if (typeof clientData.origin !== "string" || !opts.origins.includes(clientData.origin)) {
     return { ok: false, reason: "wrong-origin" };
   }

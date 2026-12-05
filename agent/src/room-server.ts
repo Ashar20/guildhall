@@ -67,6 +67,24 @@
  * apply. Each member may steer once per `steerIntervalMs` (each steer is an LLM call and a forge run).
  * Rejections before the steer is accepted go to the sender only, never into history.
  *
+ * Steer devices (deps.devices, DeviceKeeper on Sepolia). A device is a passkey registered as a subname of the
+ * steerer's cert name (`laptop.alice.certified.guildhall.eth`). `device.pass` carries the passkey's WebAuthn
+ * assertion over a pass (certName, room, jobId, device, session public key, expiry ≤ 4 h). The pass is refused
+ * (device.blocked, sender only) unless: certName is directly under CERT_PARENT and the device is
+ * `<label>.<certName>`; the room and the room's current job match; the device exists in the cert's device
+ * registry and is held by the cert name's holder (its address); its rpId is the configured one; the assertion
+ * verifies (challenge, origin, rpId, user presence, the device's key, expiry); and that address passes the
+ * conflict, role and member checks. An accepted pass replaces the steerer's previous session in the room (one
+ * live device per steerer per room; a replaced session key can't be started again) and the room sees
+ * device.active. Steers carrying `session` are checked against the stored session for room|certName: same
+ * session key, not expired, same job; the device is read again, fresh (never cached; see deviceDeps), once its last check is 60 s old and the
+ * session is dropped ("device revoked") when it is gone or changed hands. The session's cert name and the cert
+ * name's address are then the steerer for the conflict, role, member and rate checks and for credit
+ * (`steerer` on findings); steer.received carries `device` and `synced`. Session keys sign steers only, never
+ * escrow, apply or control messages, and a session steer never falls back to its wallet signature. Once a cert
+ * name has any device, its wallet-signed steers are refused. Without deps.devices passes and session steers are
+ * refused and wallet steers work as before.
+ *
  * Credits: a credit names a `finding.proven` (its id) that came from that steerer's steer in the
  * current job, was not already proven by the agent on its own (findings.ts), and was not credited
  * before. Credited finding ids are persisted with the room.
@@ -83,7 +101,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient } from "viem";
 import { namehash, normalize } from "viem/ens";
 import type { FleetAccountView } from "./fleet-account.js";
-import { CERT_PARENT, TACHI_CHAIN_ID, acceptsToken, agentRegistrationKey, cached, readTextFrom, isMember, readAgentProfile, type AgentProfile, meets, memberName, nameOwner, readCertification, readRoom, roleIn, type RoomRules } from "@guildhall/ens";
+import { CERT_PARENT, TACHI_CHAIN_ID, acceptsToken, agentRegistrationKey, cached, readTextFrom, isMember, readAgentProfile, type AgentProfile, meets, memberName, nameOwner, readCertification, readRoom, roleIn, splitDeviceName, type DeviceRecord, type RoomRules } from "@guildhall/ens";
 import {
   MAX_FEEDBACK_URI,
   escrowDomain,
@@ -103,9 +121,15 @@ import {
   type PermitSig,
   type Release,
   type SetEvaluator,
+  flagsOf,
   verifyApply,
   verifyControl,
+  verifyPass,
+  verifySessionSteer,
   verifySteer,
+  type DevicePass,
+  type PasskeyAssertion,
+  type SessionSteer,
   type SignedApply,
   type SignedControl,
   type SignedSteer,
@@ -164,11 +188,26 @@ export type RoomServerDeps = {
   adminToken?: string;
   /** Minimum time between two steers of one member in one room. Default 30 s. */
   steerIntervalMs?: number;
+  /**
+   * Steer devices (DeviceKeeper on Sepolia): `list` gives a cert name's device names, `read` one device's
+   * record (readDevice). rpId and origins are what passkey assertions must carry. Absent: device passes and
+   * session steers are refused, and every steerer steers with their wallet as before.
+   */
+  devices?: {
+    list(certName: string): Promise<string[]>;
+    /** Drops a cached `list` for the cert name (called on an accepted pass, which proves it has a device). */
+    invalidate?(certName: string): void;
+    read(device: string, certName: string): Promise<DeviceRecord>;
+    rpId: string;
+    origins: string[];
+  };
 };
 
 const FAUCET_COOLDOWN_MS = 24 * 3600_000;
 const FAUCET_PER_HOUR = 30;
 const STEER_INTERVAL_MS = 30_000;
+/** A live device session's device is read from ENS again once its last check is older than this. */
+const DEVICE_RECHECK_MS = 60_000;
 /** A draft's escrow deadline must be in the future and at most this far ahead. */
 export const MAX_DEADLINE_SECONDS = 7n * 86_400n;
 
@@ -265,6 +304,56 @@ function asAcceptLead(v: unknown): AcceptLead | null {
   return { roomNode, client, leadBps, nonce, expiry };
 }
 
+function asPass(v: unknown): DevicePass | null {
+  if (!isObj(v)) return null;
+  const { certName, room, jobId, device, sessionKey, expiry } = v;
+  if (typeof certName !== "string" || typeof room !== "string" || typeof device !== "string") return null;
+  if (!isBig(jobId) || !isBig(expiry) || typeof sessionKey !== "string" || !isHex(sessionKey)) return null;
+  return { certName, room, jobId, device, sessionKey, expiry };
+}
+function asAssertion(v: unknown): PasskeyAssertion | null {
+  if (!isObj(v)) return null;
+  const { authenticatorData, clientDataJSON, signature } = v;
+  if (typeof authenticatorData !== "string" || !isHex(authenticatorData) || typeof clientDataJSON !== "string") return null;
+  if (typeof signature !== "string" || !isHex(signature)) return null;
+  return { authenticatorData, clientDataJSON, signature };
+}
+
+/** A live device session: one per (room, certName). Keys are lowercase hex. */
+type DeviceSession = {
+  room: string;
+  certName: string;
+  device: string;
+  /** The cert name's address (its holder) when the pass was accepted: the steers' signer. */
+  steerer: Address;
+  /** The device's passkey that signed the pass. */
+  pubkey: Hex;
+  sessionKey: Hex;
+  jobId: string;
+  /** unix seconds */
+  expiry: bigint;
+  synced: boolean;
+  /** ms, when the device was last read from ENS */
+  checkedAt: number;
+};
+
+/**
+ * The room server's `devices` dep from raw ENS reads (server.ts: listDevices / readDevice). `list` is cached
+ * 60 s (it only gates wallet steers); `read` is never cached, so a pass and the 60 s re-check always see the
+ * device as it is now and a deleted device stops steering within 60 s.
+ */
+export function deviceDeps(
+  raw: { list(certName: string): Promise<string[]>; read(device: string, certName: string): Promise<DeviceRecord> },
+  rpId: string,
+  origins: string[],
+): NonNullable<RoomServerDeps["devices"]> {
+  const list = cached(60_000, (certName) => raw.list(certName));
+  return { list, invalidate: list.invalidate, read: (device, certName) => raw.read(device, certName), rpId, origins };
+}
+
+/** Who a steer counts for, once its signature (wallet or session key) checks out. */
+type Steerer = { signer: Address; certName: string; device?: string; synced?: boolean };
+
 export function createRoomServer(deps: RoomServerDeps) {
   const { ens, store } = deps;
   const now = deps.now ?? Date.now;
@@ -278,6 +367,7 @@ export function createRoomServer(deps: RoomServerDeps) {
   const seenSteer = memoryNonceStore();
   const seenApply = memoryNonceStore();
   const seenControl = memoryNonceStore();
+  const seenSession = memoryNonceStore();
 
   // Caches. Role and membership share one key per (room, certName, wallet) so member.added can drop both.
   // certName is normalized by the callers, so "Alice.certified…" and "alice.certified…" share one entry.
@@ -308,6 +398,13 @@ export function createRoomServer(deps: RoomServerDeps) {
   /** room|wallet -> last accepted steer (ms), for the per-member rate limit. */
   const lastSteer = new Map<string, number>();
   const steerInterval = deps.steerIntervalMs ?? STEER_INTERVAL_MS;
+  /** room|certName -> the steerer's live device session (a new pass replaces it). */
+  const sessions = new Map<string, DeviceSession>();
+  /**
+   * room|sessionKey -> pass expiry (unix s) of sessions that were replaced, expired or revoked: their passes can't
+   * start them again. Pruned once the pass has expired (verifyPass refuses it then anyway).
+   */
+  const retiredKeys = new Map<string, { expiry: bigint; certName: string }>();
   /** Rooms whose audit() is running (POST /jobs refuses them). */
   const auditing = new Set<string>();
   /** Finding ids whose credit is being relayed. */
@@ -392,30 +489,186 @@ export function createRoomServer(deps: RoomServerDeps) {
     return null;
   }
 
-  async function onSteer(room: string, ws: WebSocket, signed: SignedSteer) {
-    // Until the steer is accepted, rejections go to the sender only: anyone could otherwise flood the
-    // room's history with junk and evict real catch-up events.
-    const blocked = (reason: string) => reply(ws, { type: "steer.blocked", reason });
+  const START_DEVICE = "start steering on this device";
+
+  /** A cert name sits directly under CERT_PARENT (readCertification's rule). */
+  const isCertName = (name: string) => {
+    const label = name.endsWith(`.${CERT_PARENT}`) ? name.slice(0, -CERT_PARENT.length - 1) : "";
+    return !!label && !label.includes(".");
+  };
+
+  /** The device still exists, is held by the cert name's holder (the same one as at the pass) with the same passkey. */
+  const deviceStillValid = (rec: DeviceRecord, s: DeviceSession, rpId: string) =>
+    rec.exists && !!rec.certOwner && same(rec.owner ?? undefined, rec.certOwner) && same(rec.certOwner, s.steerer) &&
+    !!rec.pubkey && rec.pubkey.toLowerCase() === s.pubkey && rec.rpId === rpId;
+
+  function dropSession(room: string, key: string, s: DeviceSession) {
+    if (sessions.get(key) === s) sessions.delete(key);
+    retiredKeys.set(`${room}|${s.sessionKey}`, { expiry: s.expiry, certName: s.certName });
+  }
+
+  /** Drops expired sessions and sessions for a job that is no longer the room's job; forgets expired retired keys. */
+  function pruneSessions() {
+    const nowS = BigInt(Math.floor(now() / 1000));
+    for (const [key, s] of sessions) {
+      if (s.expiry <= nowS || !store.has(s.room) || store.room(s.room).jobId !== s.jobId) dropSession(s.room, key, s);
+    }
+    for (const [k, v] of retiredKeys) if (v.expiry <= nowS) retiredKeys.delete(k);
+  }
+
+  /** A wallet-signed steer. A cert name with any device may not steer with its wallet. */
+  async function walletSteerer(room: string, signed: SignedSteer): Promise<Steerer | string> {
     let check: Awaited<ReturnType<typeof verifySteer>>;
     try {
       check = await verifySteer(signed, { chainId, room, seenNonce: seenSteer, now: now() / 1000 });
     } catch {
-      return blocked("malformed steer");
+      return "malformed steer";
     }
-    if (!check.ok) return blocked(check.reason);
+    if (!check.ok) return check.reason;
     const certName = normalized(signed.certName);
-    if (!certName) return blocked("malformed steer");
+    if (!certName) return "malformed steer";
+    if (deps.devices) {
+      let list: string[];
+      try {
+        list = await deps.devices.list(certName);
+      } catch {
+        return "couldn't read this steerer's devices from ENS; try again";
+      }
+      if (list.length) return "this steerer steers from a device: start steering on a device";
+    }
+    return { signer: check.signer, certName };
+  }
+
+  /**
+   * A steer signed by a device session's key. The session (stored for room|certName) decides who it counts
+   * for: its cert name, its device and the cert name's address. Never falls back to the wallet signature.
+   */
+  async function sessionSteerer(room: string, s: SessionSteer): Promise<Steerer | string> {
+    const d = deps.devices;
+    if (!d) return "device steering is not enabled on this server";
+    const sess = s.session as unknown;
+    if (!isObj(sess) || typeof sess.sessionKey !== "string" || typeof sess.signature !== "string" || !isObj(s.message)) {
+      return "malformed steer";
+    }
+    const certName = normalized(s.certName);
+    if (!certName) return "malformed steer";
+    const key = `${room}|${certName}`;
+    const live = sessions.get(key);
+    if (!live) return START_DEVICE;
+    if (live.sessionKey !== sess.sessionKey.toLowerCase()) return `this session was replaced: ${START_DEVICE}`;
+    if (live.expiry <= BigInt(Math.floor(now() / 1000))) {
+      dropSession(room, key, live);
+      return `this pass expired: ${START_DEVICE}`;
+    }
+    if (live.jobId !== store.room(room).jobId) {
+      dropSession(room, key, live);
+      return `this pass is for another job: ${START_DEVICE}`;
+    }
+    if (now() - live.checkedAt >= DEVICE_RECHECK_MS) {
+      let rec: DeviceRecord;
+      try {
+        rec = await d.read(live.device, live.certName);
+      } catch {
+        return "couldn't re-check this device in ENS; try again";
+      }
+      if (sessions.get(key) !== live) return `this session was replaced: ${START_DEVICE}`;
+      if (!deviceStillValid(rec, live, d.rpId)) {
+        dropSession(room, key, live);
+        return `device revoked: ${live.device} is no longer a device of ${live.certName}`;
+      }
+      live.checkedAt = now();
+    }
+    let check: ReturnType<typeof verifySessionSteer>;
+    try {
+      check = verifySessionSteer(s, { chainId, room, seenNonce: seenSession, now: now() / 1000 });
+    } catch {
+      return "malformed steer";
+    }
+    if (!check.ok) return check.reason;
+    return { signer: live.steerer, certName: live.certName, device: live.device, synced: live.synced };
+  }
+
+  /**
+   * A device's passkey assertion over a pass. On success the steerer's session in this room is replaced by
+   * this one and the room sees device.active. Refusals go to the sender only.
+   */
+  async function onPass(room: string, ws: WebSocket, msg: Obj) {
+    const refuse = (reason: string) => reply(ws, { type: "device.blocked", reason });
+    const d = deps.devices;
+    if (!d) return refuse("device steering is not enabled on this server");
+    pruneSessions();
+    const pass = asPass(msg.pass);
+    const assertion = asAssertion(msg.assertion);
+    if (!pass || !assertion) return refuse("malformed pass");
+    const certName = normalized(pass.certName);
+    const device = normalized(pass.device);
+    if (!certName || !device) return refuse("malformed pass");
+    if (!isCertName(certName)) return refuse(`${certName} is not a certification name`);
+    if (!splitDeviceName(device, certName)) return refuse(`${device} is not a device of ${certName}`);
+    if (pass.room !== room) return refuse("wrong room");
+    const r = store.room(room);
+    if (!r.jobId) return refuse("no active job");
+    if (String(pass.jobId) !== r.jobId) return refuse("wrong job");
+    const sessionKey = pass.sessionKey.toLowerCase() as Hex;
+    // A session key belongs to one cert name: never live or retired under another one (in any room).
+    for (const s of sessions.values()) if (s.sessionKey === sessionKey && s.certName !== certName) return refuse("this session key is already in use by another steerer");
+    for (const [k, v] of retiredKeys) if (k.endsWith(`|${sessionKey}`) && v.certName !== certName) return refuse("this session key is already in use by another steerer");
+    if (retiredKeys.has(`${room}|${sessionKey}`)) return refuse(`this session was replaced: ${START_DEVICE}`);
+
+    let rec: DeviceRecord;
+    try {
+      rec = await d.read(device, certName);
+    } catch {
+      return refuse("couldn't read the device from ENS; try again");
+    }
+    if (!rec.exists || !rec.pubkey) return refuse(`no such device: ${device}`);
+    if (!rec.certOwner || !same(rec.owner ?? undefined, rec.certOwner)) return refuse(`${device} isn't held by the cert name's owner`);
+    if (rec.rpId !== d.rpId) return refuse(`${device} is registered for another site (${rec.rpId || "none"})`);
+    const check = verifyPass(pass, assertion, { devicePubkey: rec.pubkey, rpId: d.rpId, origins: d.origins, now: now() / 1000 });
+    if (!check.ok) return refuse(check.reason);
+
+    const steerer = getAddress(rec.certOwner);
+    const conflict = conflictOf(r, steerer);
+    if (conflict) return refuse(conflict);
+    const mkey = memberKey(room, certName, steerer);
+    const { role, missing } = await roles(mkey);
+    if (role !== "steerer" && role !== "evaluator") return refuse(missing ?? "not allowed to steer");
+    if (!(await members(mkey))) return refuse("not a member of this room");
+    if (r.jobId !== String(pass.jobId)) return refuse("wrong job");
+
+    // Synced if the device was registered as synced or the authenticator says the passkey is backed up.
+    const synced = rec.synced || flagsOf(assertion.authenticatorData).backedUp;
+    const key = `${room}|${certName}`;
+    // A session never outlives the job: cap its expiry at the escrow deadline (both unix s). The pass itself is not refused.
+    const expiry = r.deadline !== undefined && r.deadline < pass.expiry ? r.deadline : pass.expiry;
+    const prev = sessions.get(key);
+    if (prev && prev.sessionKey !== sessionKey) dropSession(room, key, prev);
+    sessions.set(key, { room, certName, device, steerer, pubkey: rec.pubkey.toLowerCase() as Hex, sessionKey, jobId: r.jobId, expiry, synced, checkedAt: now() });
+    // The live session's own pass sent again (a reconnect): refreshed, but the room already knows.
+    // The cert name now has a device: its wallet steers are refused from here, not after the list's 60 s cache.
+    d.invalidate?.(certName);
+    if (prev?.sessionKey !== sessionKey) broadcast(room, { type: "device.active", by: certName, device, synced });
+  }
+
+  async function onSteer(room: string, ws: WebSocket, signed: SignedSteer | SessionSteer) {
+    // Until the steer is accepted, rejections go to the sender only: anyone could otherwise flood the
+    // room's history with junk and evict real catch-up events.
+    const blocked = (reason: string) => reply(ws, { type: "steer.blocked", reason });
+    if (!isObj(signed)) return blocked("malformed steer");
+    const who = (signed as Obj).session != null ? await sessionSteerer(room, signed as SessionSteer) : await walletSteerer(room, signed);
+    if (typeof who === "string") return blocked(who);
+    const { signer, certName, device, synced } = who;
 
     const r = store.room(room);
-    const conflict = conflictOf(r, check.signer);
+    const conflict = conflictOf(r, signer);
     if (conflict) return blocked(conflict);
-    const key = memberKey(room, certName, check.signer);
+    const key = memberKey(room, certName, signer);
     const { role, missing } = await roles(key);
     if (role !== "steerer" && role !== "evaluator") return blocked(missing ?? "not allowed to steer");
     if (!(await members(key))) return blocked("not a member of this room");
     if (!r.jobId || !r.target) return blocked("no active job");
     if (String(signed.message.jobId) !== r.jobId) return blocked("wrong job");
-    const rateKey = `${room}|${check.signer.toLowerCase()}`;
+    const rateKey = `${room}|${signer.toLowerCase()}`;
     const t = now();
     const last = lastSteer.get(rateKey);
     if (last !== undefined && t - last < steerInterval) {
@@ -424,7 +677,9 @@ export function createRoomServer(deps: RoomServerDeps) {
     lastSteer.set(rateKey, t);
     const { jobId, target } = r;
 
-    const received = broadcast(room, { type: "steer.received", by: certName, text: signed.text });
+    const received = broadcast(room, {
+      type: "steer.received", by: certName, text: signed.text, ...(device ? { device, synced: !!synced } : {}),
+    });
     const n = nextSteer(room);
     const v = await agent.checkSteer(jobId, target, signed.text, n, emitTo(room), waitIfPaused(room), r.agentName);
     broadcast(room, { type: `steer.${v.verdict}`, by: certName, claim: v.claim, explanation: v.explanation });
@@ -435,7 +690,7 @@ export function createRoomServer(deps: RoomServerDeps) {
       const dup = (r.findings ?? []).find((f) => f.jobId === jobId && !f.via && f.key === fkey && f.at <= received.at);
       const f = addFinding(r, {
         jobId, title: v.finding.title, severity: v.finding.severity, fn: v.finding.fn ?? "", key: fkey,
-        via: certName, steerer: getAddress(check.signer), ...(dup ? { duplicateOf: dup.id } : {}),
+        via: certName, steerer: getAddress(signer), ...(dup ? { duplicateOf: dup.id } : {}),
       });
       broadcast(room, { type: "finding.proven", id: f.id, title: f.title, severity: f.severity, fn: f.fn, via: certName, ...(dup ? { duplicateOf: dup.id } : {}) });
       if (dup) return; // the agent already knew it: no lesson either
@@ -590,6 +845,7 @@ export function createRoomServer(deps: RoomServerDeps) {
   function startJob(room: string, jobId: string, target: string) {
     const r = posted(room);
     Object.assign(r, { jobId, target });
+    pruneSessions(); // sessions for the room's previous job end here
     steerCount.set(room, 0);
     broadcast(room, { type: "job.started", jobId, target });
     // The agent's own proven findings get an id and are recorded, so a steer can't be credited for them.
@@ -715,6 +971,7 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (!out) return;
     const jobId = r.jobId;
     delete r.jobId; // the escrow has paid out or refunded: the job is closed
+    pruneSessions();
     r.leadOffers = [];
     r.finished = { jobId, lead: getAddress(signer), outcome: release.approve ? "approved" : "rejected", ...(r.agentOwner ? { agentOwner: r.agentOwner } : {}), ...(r.agentName ? { agentName: r.agentName } : {}) };
     broadcast(room, { type: release.approve ? "job.approved" : "job.rejected", jobId, tx: out.tx });
@@ -980,6 +1237,7 @@ export function createRoomServer(deps: RoomServerDeps) {
       const jobId = r.jobId;
       const { tx } = await deps.relay.refundExpired(BigInt(jobId));
       delete r.jobId; // refunded: the job is closed
+      pruneSessions();
       r.leadOffers = [];
       broadcast(room, { type: "job.refunded", jobId, tx });
       return json(res, 200, { jobId, tx });
@@ -1521,7 +1779,12 @@ export function createRoomServer(deps: RoomServerDeps) {
       if (!store.has(room)) return reply(ws, { type: "error", message: "this room has no posted task on this server" });
       switch (msg?.type) {
         case "steer":
-          return void onSteer(room, ws, msg.steer as SignedSteer).catch((e) => broadcast(room, { type: "agent.error", message: String(e) }));
+          return void onSteer(room, ws, msg.steer as SignedSteer | SessionSteer).catch((e) => broadcast(room, { type: "agent.error", message: String(e) }));
+        case "device.pass":
+          return void onPass(room, ws, msg).catch((e) => {
+            console.error("device.pass failed:", e);
+            reply(ws, { type: "device.blocked", reason: "couldn't check this pass; try again" });
+          });
         case "apply":
           return void onApply(room, ws, msg.apply as SignedApply).catch(toSender);
         case "member.added":

@@ -10,6 +10,7 @@
 import { recoverTypedDataAddress, type Address, type Hex, type LocalAccount, type WalletClient } from "viem";
 import { MAX_EXPIRY_SECONDS, STEER_DOMAIN, type SignedSteer } from "./index.js";
 import type { AcceptLead, Credit, Feedback, Release, SetEvaluator } from "./escrow.js";
+import type { DevicePass, PasskeyAssertion, SessionSteer } from "./device.js";
 
 export const ROOM_TYPES = {
   Apply: [
@@ -97,10 +98,13 @@ export function verifyControl(s: SignedControl, o: VerifyOpts): Promise<RoomMsgC
  *   feedback     the client's or the lead's Feedback for the agent of the room's finished (approved or
  *                rejected) job, signed with `registryDomain` (AgentRegistry address); `uri` is the note whose
  *                keccak256 is feedback.uriHash. Once per party per job; relayed to giveFeedbackBySig.
+ *   device.pass  a device's passkey assertion over a DevicePass: starts (or replaces) the steerer's session
+ *                in this room; steers then carry `session` (a SessionSteer) signed by the pass's session key
  */
 export type ClientMsg =
   | { type: "hello"; address: Address }
-  | { type: "steer"; steer: SignedSteer }
+  | { type: "steer"; steer: SignedSteer | SessionSteer }
+  | { type: "device.pass"; pass: DevicePass; assertion: PasskeyAssertion }
   | { type: "apply"; apply: SignedApply }
   | { type: "member.added"; certName: string }
   | { type: "control"; control: SignedControl }
@@ -134,7 +138,12 @@ export type ServerEvent =
   | E<"agent.resumed", { by: Address }>
   | E<"control.rejected", { by?: Address; reason: string }>
   | E<"steer.blocked", { by?: Address; reason: string }>
-  | E<"steer.received", { by: string; text: string }>
+  /** device, synced: the steer came through a device session (the device's ENS name; its passkey is synced). */
+  | E<"steer.received", { by: string; text: string; device?: string; synced?: boolean }>
+  /** A device session started (or replaced the steerer's previous one): "alice is now steering from laptop.alice…". */
+  | E<"device.active", { by: string; device: string; synced: boolean }>
+  /** A refused pass; sent to the sender only. */
+  | E<"device.blocked", { reason: string }>
   | E<"steer.confirmed" | "steer.contradicted" | "steer.unverified", { by: string; claim: string; explanation: string }>
   /** agent: the agent whose playbook learned it (ids are per book); absent: the legacy playbook. */
   | E<"playbook.lesson", { id: number; rule: string; from: string; agent?: string }>

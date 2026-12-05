@@ -4,6 +4,7 @@ const NAV = [
   { href: "/tasks", label: "Tasks" },
   { href: "/fleet", label: "Fleet" },
   { href: "/post", label: "Post a task" },
+  { href: "/devices", label: "Devices" },
   { href: "/register", label: "Get certified" },
 ];
 

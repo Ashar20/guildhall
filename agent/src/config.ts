@@ -20,6 +20,25 @@ export const DEPS = {
  * FLEET_ACCOUNT_ADDRESS and FLEET_BOT_ADDRESS (optional, not in DEPS): the fleet's Bloxchain account and its bot.
  * Both set: GET /fleet/account reads the account on Sepolia; else it is 404.
  */
+/**
+ * DEVICE_KEEPER_ADDRESS (optional, not in DEPS): the DeviceKeeper on Sepolia. Set: steerers may steer from
+ * devices (passkey passes and session keys), and a cert name with a device may no longer steer with its
+ * wallet. Unset: device passes are refused and every steerer steers with their wallet.
+ * PASSKEY_RP_ID (default "localhost") and PASSKEY_ORIGINS (comma list, default "http://localhost:3000"):
+ * the WebAuthn relying party and the web origins a device's passkey assertion must carry.
+ */
+export type DeviceConfig = { keeper: `0x${string}`; rpId: string; origins: string[] };
+
+/** The device settings, or undefined when DEVICE_KEEPER_ADDRESS is unset. Throws on a malformed address. */
+export function deviceConfig(env: NodeJS.ProcessEnv): DeviceConfig | undefined {
+  const keeper = env.DEVICE_KEEPER_ADDRESS?.trim();
+  if (!keeper) return undefined;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(keeper)) throw new Error(`DEVICE_KEEPER_ADDRESS is not an address: ${keeper}`);
+  const rpId = env.PASSKEY_RP_ID?.trim() || "localhost";
+  const origins = (env.PASSKEY_ORIGINS ?? "").split(",").map((o) => o.trim()).filter(Boolean);
+  return { keeper: keeper as `0x${string}`, rpId, origins: origins.length ? origins : ["http://localhost:3000"] };
+}
+
 export type Dep = keyof typeof DEPS;
 
 /**

@@ -179,6 +179,25 @@ The ENSIP-28 records are ENSIP-24 *data* records. They are written with `setData
 value)` and read with `resolve(dnsName, data(node, key))`. Their chain id is decimal: Tachi's chain id
 `0x54434849` ("TCHI") is `1413695561`.
 
+### Steer devices: `npm run deploy:device-keeper`
+
+```bash
+npm run deploy:device-keeper     # = node --env-file=.env --import tsx scripts/deploy-device-keeper.ts
+```
+
+Run it **after the cert registrar** (`certified.guildhall.eth` must have its registry). It deploys `DeviceKeeper`
+(contracts/src/DeviceKeeper.sol), has the platform grant it `ROLE_SET_SUBREGISTRY` at the certified registry's root (one of the
+registry's 15 role slots), and writes `DEVICE_KEEPER_ADDRESS` and `NEXT_PUBLIC_DEVICE_KEEPER` to `.env`. It is idempotent: with
+`DEVICE_KEEPER_ADDRESS` set to a keeper whose wiring matches it deploys nothing, and it refuses a malformed address or a keeper
+wired to something else rather than deploy a second one. The keeper owns its own resolver and holds no role on the platform
+resolver. It is deployed on Sepolia and the grant is done; the txs are in the README ("ENS devices").
+
+Then set, on the **room server**, `DEVICE_KEEPER_ADDRESS`, `PASSKEY_RP_ID` and `PASSKEY_ORIGINS`; on the **web app**,
+`NEXT_PUBLIC_DEVICE_KEEPER` and `NEXT_PUBLIC_PASSKEY_RP_ID`. The rpId must be the web app's host name (`localhost` for local
+use) and `PASSKEY_ORIGINS` its full origin(s), for example `https://guildhall.example`. A device record stores its rpId, so
+moving the web app to another domain needs new devices. The room server logs `devices: DeviceKeeper 0x… on Sepolia, passkeys for …`
+at startup, or `devices: none` when unset.
+
 ### ERC-7930 address of the AgentRegistry (ENSIP-25)
 
 `0x0001000004544348491441183cce7d26a32fdc15d83f4a9fbb0ddfa688a9`
@@ -276,6 +295,8 @@ automatically. A bind-mounted host directory must be writable by uid 1000.
 | `SCORER_KEY` | writing `guild.score` (`npm run setup:scorer`; only `ROLE_SET_TEXT`) |
 | `TACHI_RPC_URL`, `TACHI_RELAY_KEY`, `ESCROW_RELAY_ADDRESS` | the escrow relay (pays Tachi gas in sats) |
 | `AGENT_REGISTRY_ADDRESS`, `AGENT_REGISTRY_FROM_HEIGHT` | `GET /agents` |
+| `DEVICE_KEEPER_ADDRESS` (optional) | steer devices: enables device passes and session-key steers, and refuses wallet steers from cert names that have a device. Unset: every steerer steers with a wallet |
+| `PASSKEY_RP_ID`, `PASSKEY_ORIGINS` (optional) | the WebAuthn relying party (default `localhost`) and the comma-separated origins passes may come from (default `http://localhost:3000`) |
 | `ADMIN_TOKEN` (optional) | enables `POST /jobs` (un-escrowed admin audits); unset = disabled |
 | `STEER_INTERVAL_MS` (optional) | per-member steer rate limit, default 30000 |
 | `PORT`, `ROOM_STORE_FILE`, `PLAYBOOK_FILE`, `CONTRACTS_DIR` | listen port and paths (the image sets the paths) |
@@ -294,11 +315,12 @@ tests and local development only. `DEPLOYER_KEY`, `PLATFORM_KEY`, `AGENT_OWNER_K
 | Web app | none | `NEXT_PUBLIC_*` only (section 3) |
 | `npm run seed`, `deploy:*-registrar`, `setup:scorer` (run by the operator, not hosted) | `DEPLOYER_KEY`, `TACHI_RELAY_KEY`, `AGENT_OWNER_KEY` | RPC URLs, `PLATFORM_ADDRESS`, addresses |
 | `npm run blox:setup`, `blox:demo`, `fleet` (operator) | `DEPLOYER_KEY`, `BLOX_BROADCASTER_KEY`, `BLOX_RECOVERY_KEY`, `FLEET_BOT_KEY` | `BLOX_*_ADDRESS`, `FLEET_BOT_ADDRESS`, `FLEET_ACCOUNT_ADDRESS`, RPC URLs |
-| `npm run e2e` (operator) | `E2E_CLIENT_KEY`, `E2E_LEAD_KEY`, `E2E_STEERER_KEY` (`--setup` also reads `DEPLOYER_KEY` to fund them) | `E2E_ROOM_SERVER`, RPC URLs |
+| `npm run e2e` (operator) | `E2E_CLIENT_KEY`, `E2E_LEAD_KEY`, `E2E_STEERER_KEY` (`--setup` also reads `DEPLOYER_KEY` to fund them) | `E2E_ROOM_SERVER`, RPC URLs; `E2E_DEVICE=1` (device run, needs `DEVICE_KEEPER_ADDRESS`, `PASSKEY_RP_ID` and `PASSKEY_ORIGINS` matching the room server) |
+| `npm run deploy:device-keeper` (operator) | `DEPLOYER_KEY` | `DEVICE_KEEPER_ADDRESS` (optional, to re-check an existing keeper), `CERT_PARENT`, RPC URL |
 
 Locally, `npm run agent` loads the shared `.env`; the server then drops the keys it never uses. To keep
 them out of the process entirely, start it from a filtered file:
-`grep -E '^(ANTHROPIC_API_KEY|AGENT_MODEL|SEPOLIA_RPC_URL|STEER_CHAIN_ID|CERT_PARENT|ROOMS_PARENT|TACHI_RPC_URL|TACHI_RELAY_KEY|ESCROW_RELAY_ADDRESS|AGENT_REGISTRY_ADDRESS|AGENT_REGISTRY_FROM_HEIGHT|SCORER_KEY|ADMIN_TOKEN|FLEET_ACCOUNT_ADDRESS|FLEET_BOT_ADDRESS)=' .env > server.env`,
+`grep -E '^(ANTHROPIC_API_KEY|AGENT_MODEL|SEPOLIA_RPC_URL|STEER_CHAIN_ID|CERT_PARENT|ROOMS_PARENT|TACHI_RPC_URL|TACHI_RELAY_KEY|ESCROW_RELAY_ADDRESS|AGENT_REGISTRY_ADDRESS|AGENT_REGISTRY_FROM_HEIGHT|SCORER_KEY|DEVICE_KEEPER_ADDRESS|PASSKEY_RP_ID|PASSKEY_ORIGINS|ADMIN_TOKEN|FLEET_ACCOUNT_ADDRESS|FLEET_BOT_ADDRESS)=' .env > server.env`,
 then `cd agent && node --env-file=../server.env --import tsx src/server.ts`.
 
 **Refunds.** After a job's deadline anyone may call `POST /jobs/<room>/refund`; the server relays

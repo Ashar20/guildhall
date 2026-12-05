@@ -153,7 +153,7 @@ export default function RoomPage() {
               </div>
             )}
             {role === "applicant" && <p className={styles.note}>Waiting for approval</p>}
-            {role === "steerer" && viewer.certName && <SteerBox room={name} jobId={live.jobId} certName={viewer.certName} send={send} />}
+            {role === "steerer" && viewer.certName && <SteerBox room={name} jobId={live.jobId} certName={viewer.certName} send={send} events={events} />}
             {address && invitedLead && <CandidateAccept live={live} me={address} invited={invitedLead} send={send} />}
 
             <Feed events={feed} />

@@ -13,15 +13,17 @@
  * Startup fails unless all of these are set (config.ts); ALLOW_FAKE=1 (tests, local dev) swaps the
  * missing ones for in-memory fakes and says so. ADMIN_TOKEN enables POST /jobs; STEER_INTERVAL_MS sets
  * the per-member steer rate limit (default 30 s).
+ * Devices: DEVICE_KEEPER_ADDRESS (+ PASSKEY_RP_ID, PASSKEY_ORIGINS) enables device passes and session-key
+ * steers (config.ts deviceConfig); device lists are cached 60 s, device records are read fresh (room-server.ts deviceDeps).
  */
 import { createWalletClient, getAddress, http, isAddress, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import { TachiClient } from "@tachibtc/tachi-sdk-ts";
-import { ensClient } from "@guildhall/ens";
+import { ensClient, listDevices, readDevice } from "@guildhall/ens";
 import { SEPOLIA_CHAIN_ID, TACHI_SALT } from "@guildhall/steer";
 import { createStore, ROOM_STORE_FILE } from "./store.js";
-import { createRoomServer } from "./room-server.js";
+import { createRoomServer, deviceDeps } from "./room-server.js";
 import { fakeRelay, type EscrowRelay } from "./relay.js";
 import { tachiRelay } from "./tachi-relay.js";
 import { ensScores, fakeScores, type ScoreWriter } from "./scores.js";
@@ -29,7 +31,8 @@ import { agentDirectory, tachiLogSource, type AgentDirectory } from "./agents.js
 import { AGENT_KEYS_FILE, loadAgentKeys } from "./agent-keys.js";
 import { ensAgentRecords, type AgentRecordWriter } from "./agent-records.js";
 import { fleetAccountReader, type FleetAccountView } from "./fleet-account.js";
-import { UNUSED_SECRETS, checkConfig } from "./config.js";
+import { UNUSED_SECRETS, checkConfig, deviceConfig } from "./config.js";
+import type { RoomServerDeps } from "./room-server.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const CHAIN_ID = Number(process.env.STEER_CHAIN_ID ?? 11155111); // Sepolia: where identities live
@@ -127,8 +130,23 @@ if (FLEET_ACCOUNT && FLEET_BOT) {
   console.log(`fleet account: none, GET /fleet/account is 404 (set FLEET_ACCOUNT_ADDRESS and FLEET_BOT_ADDRESS)`);
 }
 
+// Optional: steer devices (DeviceKeeper). Without it, every steerer steers with their wallet.
+let devices: RoomServerDeps["devices"];
+const deviceCfg = deviceConfig(env);
+if (deviceCfg) {
+  const keeper = getAddress(deviceCfg.keeper);
+  devices = deviceDeps(
+    { list: (certName) => listDevices(ens, keeper, certName), read: (device, certName) => readDevice(ens, keeper, device, certName) },
+    deviceCfg.rpId,
+    deviceCfg.origins,
+  );
+  console.log(`devices: DeviceKeeper ${keeper} on Sepolia, passkeys for ${deviceCfg.rpId} from ${deviceCfg.origins.join(", ")}`);
+} else {
+  console.log("devices: none, every steerer steers with their wallet (set DEVICE_KEEPER_ADDRESS)");
+}
+
 const store = createStore(ROOM_STORE_FILE);
 await store.load();
-const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, fleetAccount, adminToken, steerIntervalMs });
+const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, fleetAccount, adminToken, steerIntervalMs, devices });
 const port = await server.listen(PORT);
 console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

@@ -67,3 +67,14 @@ export function explorers(): { sepolia: string; tachi: string } {
     tachi: (process.env.NEXT_PUBLIC_TACHI_EXPLORER || "https://signet.tachibtcscan.com").replace(/\/+$/, ""),
   };
 }
+
+/**
+ * Steer devices: optional, never part of getConfig's required set. `keeper` is DeviceKeeper on Sepolia
+ * (unset: devices are not configured and the room behaves as before); `rpId` is the passkey relying party.
+ */
+export function deviceConfig(): { keeper: Address | undefined; rpId: string } {
+  return {
+    keeper: (process.env.NEXT_PUBLIC_DEVICE_KEEPER || undefined) as Address | undefined,
+    rpId: process.env.NEXT_PUBLIC_PASSKEY_RP_ID || "localhost",
+  };
+}

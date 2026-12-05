@@ -140,6 +140,14 @@ test("verifyPass refuses wrong origin, wrong rp, no UP, altered pass, expired an
   assert.deepEqual(verifyPass(far, auth.assert(passChallenge(far)), passOpts()), { ok: false, reason: "expiry too far" });
 });
 
+test("verifyPass refuses an assertion made cross-origin (crossOrigin: true), even at an allowed origin", () => {
+  const p = pass();
+  const a = auth.assert(passChallenge(p));
+  const cd = a.clientDataJSON.replace('"crossOrigin":false', '"crossOrigin":true');
+  assert.notEqual(cd, a.clientDataJSON);
+  assert.deepEqual(verifyPass(p, { ...a, clientDataJSON: cd }, passOpts()), { ok: false, reason: "wrong-origin" });
+});
+
 test("verifyPass refuses a different device key, bad client data and a bad session key", () => {
   const p = pass();
   const other = scriptedAuthenticator(OTHER_KEY, { rpId: RP, origin: ORIGIN });
