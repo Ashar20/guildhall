@@ -265,7 +265,7 @@ credit points 1-3); the seed spent 2,442 sats and a second run spent nothing. Re
 | Contract | Address | Deploy tx |
 |---|---|---|
 | GuildEscrowRelay | `0xeBA980Ab437a29e214573bdC8382D72a825A74e5` | `ec9ac78bba809ef45e6997867acb179fb2fbbf5f3917eccb9d0a1b417f0b1771` |
-| GuildEscrow (job #1 stranded here, see README Known limits) | `0x3F2614F7f469a5af607d55Dd4b41C602e4fFe56E` | `c53ac5afdc52a3ef933b28daea04bef84a5b64a47592e0e2943bb653b9c05bba` |
+| GuildEscrow (previous deployment) | `0x3F2614F7f469a5af607d55Dd4b41C602e4fFe56E` | `c53ac5afdc52a3ef933b28daea04bef84a5b64a47592e0e2943bb653b9c05bba` |
 | `relay.init(escrow)` | | `7545bf045ee9c3277a0ea55c3e36df725b74b4b39bce9420dc15bf45afbbceef` |
 | AgentRegistry (logs from height 2086902) | `0xC04A16AA72757119CF9C88307A6EaeBd94fA48F1` | `efedabb0c4710f33bbeb872094d8a7a89a2b8ede1354313459870a8780bb083a` |
 | fund agent owner (2,000 sats) | | `a875ea0c9338f34e18dcecbb12d218418fdb0c862c61a82ffc7c42f0608618bf` |

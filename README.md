@@ -80,7 +80,7 @@ npm install
 cd contracts && forge install foundry-rs/forge-std --no-git && forge test && cd ..
 npm run seed                        # checks the ENS tree + Tachi contracts (prints "exists" for each; deploys what's missing or outdated)
 npm run setup:scorer                # the room server's score wallet: SCORER_KEY, funded, ROLE_SET_TEXT on the cert resolver
-npm run agent                       # room server on :8787; refuses to start on a partial config (ALLOW_FAKE=1 for local fakes)
+npm run agent                       # room server on :8787; refuses to start on a partial config
 npm run dev -w web                  # web app on :3000
 npm run fleet -- --dry-run          # the fleet plan (spawn / retire from on-chain ratings); drop --dry-run to send
 npm run blox:setup                  # the fleet's Bloxchain account on Sepolia (idempotent; needs the seed's registry settings; writes FLEET_ACCOUNT_ADDRESS, FLEET_BOT_ADDRESS and the role keys to .env)
@@ -319,9 +319,9 @@ lessons that came from the parent (`GET /playbook?agent=<name>` serves the playb
 ### Live run (2026-12-05, after the final-review fixes; local room server + web app against live Sepolia and Tachi Signet)
 `npm run e2e` (scripts/e2e.ts) plays client, lead and steerer with three throwaway wallets (`E2E_*_KEY` in `.env`). It uses the web app's own
 transaction and message builders, so it sends exactly what the pages send. This run used the redeployed escrow and a room server
-in real mode (no `ALLOW_FAKE`) whose environment held only its own variables: no `DEPLOYER_KEY`; scores were written by the
+whose environment held only its own variables: no `DEPLOYER_KEY`; scores were written by the
 scorer wallet `0xf96dE244713BE772Ec4e29b751b7dc39FF3cf2d8`. All 19 steps passed in 2.2 min. The wallets and the bob/alice certs persist
-from earlier runs. The room server and web app ran locally, so there is no public demo link yet.
+from earlier runs.
 
 The steerer is approved before the lead accepts: the audit starts the moment the escrow is funded, and a steer that re-proves a bug
 the agent already proved on its own earns no credit, so the steer goes in right after `job.started`. Here the steer's finding (`J1-1`)
@@ -635,7 +635,7 @@ and on the relay's page: [current relay](https://signet.tachibtcscan.com/evm/add
   but it is defence in depth only: a test can assemble a cheatcode call from string pieces. The sandbox is what holds.
 - Each service gets only its own secrets (docs/DEPLOY.md): the room server holds the Tachi relay key, the scorer key (only
   ROLE_SET_TEXT on the cert resolver) and the Anthropic key, never `DEPLOYER_KEY`; it drops unrelated keys from its environment.
-- The room server refuses to start on a partial config instead of faking money or scores (`ALLOW_FAKE=1` is for tests only).
+- The room server refuses to start on a partial config.
 - `POST /jobs` (un-escrowed audits) needs `ADMIN_TOKEN` and can't touch a room with a client.
 - Credits pay one specific proven steer once: the credit names the `finding.proven` id, which must come from that steerer's steer
   in the current job and not repeat a finding the agent proved on its own (same function and vulnerability class). On chain,
