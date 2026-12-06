@@ -125,6 +125,10 @@ export function createStore(file: string, historyLimit = 500) {
   const nonces = new Map<string, number>();
   const sessions = new Map<string, DeviceSession>();
   const retired = new Map<string, RetiredKey>();
+  /** cert name -> when (ms) its last device was removed: its wallet steers stay refused for the cooldown after it. */
+  const removedAt = new Map<string, number>();
+  /** device name -> when (ms) it was added (the DeviceAdded block time, else first seen by the server): its activation delay counts from it. */
+  const addedAt = new Map<string, number>();
 
   const room = (name: string): RoomState => {
     let r = rooms.get(name);
@@ -154,6 +158,7 @@ export function createStore(file: string, historyLimit = 500) {
     const data = {
       rooms: [...rooms.values()].map(({ presence: _p, ...rest }) => rest), certs: [...certs.values()], faucet: Object.fromEntries(faucet),
       faucetMints: mints, scores: Object.fromEntries(scores), sessions: [...sessions], retiredKeys: [...retired], nonces: [...nonces],
+      deviceRemovedAt: [...removedAt], deviceAddedAt: [...addedAt],
     };
     await mkdir(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
@@ -174,6 +179,7 @@ export function createStore(file: string, historyLimit = 500) {
       rooms: Omit<RoomState, "presence">[]; certs: CertRecord[]; faucet?: Record<string, number>;
       faucetMints?: number[]; scores?: Record<string, { score: number; at: number }>; sessions?: [string, DeviceSession][];
       retiredKeys?: [string, RetiredKey][]; nonces?: [string, number][];
+      deviceRemovedAt?: [string, number][]; deviceAddedAt?: [string, number][];
     };
     let data: Saved;
     try {
@@ -202,6 +208,10 @@ export function createStore(file: string, historyLimit = 500) {
     for (const e of Array.isArray(data.retiredKeys) ? data.retiredKeys : []) {
       const v = Array.isArray(e) ? e[1] : undefined;
       if (typeof e?.[0] === "string" && e[0].includes("|") && typeof v?.expiry === "bigint" && typeof v.certName === "string" && v.expiry > nowS) retired.set(e[0], v);
+    }
+    for (const [map, saved] of [[removedAt, data.deviceRemovedAt], [addedAt, data.deviceAddedAt]] as const) {
+      map.clear();
+      for (const e of Array.isArray(saved) ? saved : []) if (Array.isArray(e) && typeof e[0] === "string" && Number.isFinite(e[1])) map.set(e[0], e[1]);
     }
     nonces.clear();
     for (const e of Array.isArray(data.nonces) ? data.nonces : []) {
@@ -240,10 +250,12 @@ export function createStore(file: string, historyLimit = 500) {
   };
   const deviceSessions = (): Map<string, DeviceSession> => sessions;
   const retiredKeys = (): Map<string, RetiredKey> => retired;
+  const deviceRemovedAt = (): Map<string, number> => removedAt;
+  const deviceAddedAt = (): Map<string, number> => addedAt;
 
   return {
     room, has, list, push, save, load, setCert, certOf, faucetAt, setFaucetAt,
-    recentMints, scoreWritten, setScoreWritten, deviceSessions, retiredKeys, seenNonce,
+    recentMints, scoreWritten, setScoreWritten, deviceSessions, retiredKeys, deviceRemovedAt, deviceAddedAt, seenNonce,
   };
 }
 

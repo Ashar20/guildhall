@@ -6,6 +6,7 @@ const NAV = [
   { href: "/post", label: "Post a task" },
   { href: "/devices", label: "Devices" },
   { href: "/register", label: "Get certified" },
+  { href: "/vouch", label: "Vouch" },
 ];
 
 export function SiteHeader() {

@@ -28,6 +28,11 @@
  * and PASSKEY_RP_ID / PASSKEY_ORIGINS matching the room server (defaults localhost, http://localhost:3000;
  * the first origin is used). Leftover e2e* devices of the steerer's cert are removed at the start. Without
  * the flag the run fails early if the steerer's cert still has devices (its wallet steers would be refused).
+ * The room server holds a new device back for DEVICE_ACTIVATION_DELAY_S (default 900): set the same value in the e2e's
+ * env so the run waits it out before the job starts; it also waits for the activation
+ * time the server names in its refusal, so start the live server with DEVICE_ACTIVATION_DELAY_S=60. After the removal the
+ * cert's wallet steers are refused for DEVICE_REMOVAL_COOLDOWN_S (default 86400): the run asserts that refusal, and a later
+ * run without E2E_DEVICE=1 on the same cert only steers once that has passed, so use DEVICE_REMOVAL_COOLDOWN_S=120 too.
  *
  * With the hired agent's key in the agent key store (AGENT_KEYS_FILE) it also checks the records the agent
  * writes itself in ENS (guild.jobs after release, guild.rating after the ratings) and shows an ENS write by
@@ -45,7 +50,7 @@ import { TACHI_CHAIN_ID, acceptsToken, canApproveMembers, isMember, meets, nameO
 import { buildSteer, helloText, passChallenge, scriptedAuthenticator, signSessionSteer, type ClientMsg, type DevicePass, type ServerEvent } from "@guildhall/steer";
 import { config, serverUrl } from "../web/lib/config";
 import { browserEnsClient } from "../web/lib/ens-client";
-import { certNameOf, checkAvailable, labelError, postCert, registerTxs } from "../web/lib/register";
+import { certNameOf, checkAvailable, labelError, postCert, registerTxs, signVouch, voucherStanding } from "../web/lib/register";
 import {
   DEFAULT_DEADLINE_HOURS,
   USD_DECIMALS,
@@ -447,20 +452,34 @@ async function journey() {
     Object.assign(record.agent as object, { resolver: profile.resolver, generation: profile.generation, address: agentAddr ?? null });
   });
 
-  // 1. Certifications (register page: labelError → checkAvailable → registerTxs → postCert).
+  // 1. Certifications (register page: labelError → checkAvailable → registerTxs → postCert). Normally both
+  // wallets already hold their certs (no tx). A missing one registers with a vouch (the /vouch page's
+  // signVouch) from the other e2e wallet: the lead vouches for the steerer, or the steerer for the lead.
   const certs: Record<"lead" | "steerer", string> = { lead: "", steerer: "" };
-  for (const [role, w, base] of [["lead", lead, "bob"], ["steerer", steerer, "alice"]] as const) {
+  const roles = [["lead", lead, "bob"], ["steerer", steerer, "alice"]] as const;
+  const picked = {
+    lead: await pickLabel(c, "bob", L),
+    steerer: await pickLabel(c, "alice", S),
+  };
+  for (const [role, w, base] of roles) {
     await step(`register the ${role}'s certification (${base} or ${base}-<hex>) + POST /certs`, async (log) => {
       const me = w.account.address;
-      const { label, registered } = await pickLabel(c, base, me);
+      const { label, registered } = picked[role];
       const certName = certNameOf(label);
       if (registered) log(`${certName} already belongs to this wallet (earlier run): no tx`);
       else {
-        const hashes = await sendTxs(w, SEPOLIA_CHAIN_ID, registerTxs(label, me, [skill]), c);
+        const [otherRole, voucherWallet] = role === "lead" ? (["steerer", steerer] as const) : (["lead", lead] as const);
+        assert(picked[otherRole].registered, `neither e2e wallet holds a cert: registration needs a vouch from a certified member with enough score (vouch for ${me} as "${label}" on /vouch and register it on /register, then rerun)`);
+        const standing = await voucherStanding(c, voucherWallet.account.address);
+        assert(standing.ok, `the ${otherRole} can't vouch for the ${role}: ${standing.ok ? "" : standing.error}`);
+        const vouch = await signVouch(voucherWallet, label, me);
+        log(`${certNameOf(standing.label)} (${otherRole}) vouched for ${certName} → ${me}, expires ${new Date(Number(vouch.expiry) * 1000).toISOString()}`);
+        const hashes = await sendTxs(w, SEPOLIA_CHAIN_ID, registerTxs(label, me, [skill], vouch), c);
         for (const h of hashes) {
-          log(`CertRegistrar.register("${label}", "${skill}") ${SEPOLIA_TX(h)}`);
+          log(`CertRegistrar.register("${label}", "${skill}", <vouch by ${standing.label}>) ${SEPOLIA_TX(h)}`);
           sepoliaTxs.push({ what: `${role} cert ${certName}`, hash: h });
         }
+        picked[role] = { label, registered: true };
       }
       await postCert(certName, me, 5, 3000);
       const cert = await readCertification(c, certName, me);
@@ -679,6 +698,16 @@ async function journey() {
       assert(rec.exists && same(rec.owner, S) && same(rec.certOwner, S), `${device.name} is not held by the steerer`);
       assert(rec.pubkey?.toLowerCase() === device.authenticator.publicKey.toLowerCase() && rec.rpId === device.rpId && !rec.synced, "device records differ from what was registered");
       log(`devices of ${certs.steerer}: ${listed.join(", ")}; records read back (pubkey, rpId ${rec.rpId}, synced 0)`);
+      // The server holds a new device back for DEVICE_ACTIVATION_DELAY_S from its DeviceAdded block. Wait that out
+      // here, before the job starts, so the agent doesn't get a head start on the bug while the device is pending.
+      const delayS = Number(env.DEVICE_ACTIVATION_DELAY_S ?? 0);
+      if (delayS > 0) {
+        const receipt = await c.getTransactionReceipt({ hash: hashes[0]! });
+        const { timestamp } = await c.getBlock({ blockNumber: receipt.blockNumber });
+        const waitMs = Math.max(0, (Number(timestamp) + delayS) * 1000 - Date.now()) + 3000;
+        log(`device activation delay ${delayS} s (DEVICE_ACTIVATION_DELAY_S): waiting ${(waitMs / 1000).toFixed(0)} s before the job starts`);
+        await sleep(waitMs);
+      }
     });
   }
 
@@ -719,12 +748,29 @@ async function journey() {
         sessionKey: device.sessionPublic, expiry: BigInt(Math.floor(Date.now() / 1000) + 3600),
       };
       const from = cs.cursor;
-      const sfrom = ss.cursor;
-      ss.send({ type: "device.pass", pass, assertion: device.authenticator.assert(passChallenge(pass)) });
-      const active = await Promise.race([
-        cs.waitFor("device.active", from, (e) => e.type === "device.active" && e.by === certs.steerer, 30_000),
-        ss.waitFor("device.active", sfrom, () => false, 30_000, (e) => e.type === "device.blocked"),
-      ]);
+      let sfrom = ss.cursor;
+      // The server holds a new device back for DEVICE_ACTIVATION_DELAY_S after it was added: its refusal says when
+      // ("it can steer from <time>"), so wait until then and send the pass again (a pass is valid for an hour).
+      let active: Ev | undefined;
+      for (let attempt = 0; !active; attempt++) {
+        ss.send({ type: "device.pass", pass, assertion: device.authenticator.assert(passChallenge(pass)) });
+        const outcome = await Promise.race([
+          cs.waitFor("device.active", from, (e) => e.type === "device.active" && e.by === certs.steerer, 30_000),
+          ss.waitFor("device.blocked or device.active", sfrom, (e) => e.type === "device.blocked" || e.type === "device.active", 30_000),
+        ]);
+        if (outcome.type !== "device.blocked") {
+          active = outcome;
+          break;
+        }
+        const reason = String(outcome.reason);
+        const m = /it can steer from (\S+)$/.exec(reason);
+        const from_ = m ? Date.parse(m[1]!) : NaN;
+        assert(m && Number.isFinite(from_) && attempt < 2, `device.blocked: ${reason}`);
+        const waitMs = Math.max(0, from_ - Date.now()) + 3000; // a few seconds past the server's activation time
+        log(`device.blocked: "${reason}"; waiting ${(waitMs / 1000).toFixed(0)} s`);
+        await new Promise((r) => setTimeout(r, waitMs));
+        sfrom = ss.cursor;
+      }
       log(`device.active: ${brief(active)}`);
       assert(active.device === device.name && active.synced === false, `device.active names ${String(active.device)} synced ${String(active.synced)}`);
     });
@@ -878,6 +924,15 @@ async function journey() {
       const blocked = await ss.waitFor("steer.blocked", from, (e) => e.type === "steer.blocked", 30_000);
       log(`steer.blocked: "${String(blocked.reason)}"`);
       assert(/device revoked/.test(String(blocked.reason)), `session steer refused for the wrong reason: ${String(blocked.reason)}`);
+      // The cert's last device is gone: its wallet may not steer again until the server's removal cooldown has passed.
+      const wfrom = ss.cursor;
+      ss.send({ type: "steer", steer: await signer.steerer.signSteer(room, BigInt(jobId), STEER_TEXT, randomNonce(), certs.steerer) });
+      const walletBlocked = await ss.waitFor("steer.blocked (the wallet steer after the removal)", wfrom, (e) => e.type === "steer.blocked", 30_000);
+      log(`steer.blocked: "${String(walletBlocked.reason)}"`);
+      assert(
+        new RegExp(`^devices were removed from ${certs.steerer.replace(/\./g, "\\.")} at \\S+; wallet steering resumes after \\S+$`).test(String(walletBlocked.reason)),
+        `wallet steer after the removal refused for the wrong reason: ${String(walletBlocked.reason)}`,
+      );
     });
   }
 

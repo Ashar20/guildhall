@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {IUserRegistry, IPermissionedResolver, IPermissionedRegistry, RootGrant} from "../../src/ENSv2.sol";
+import {IUserRegistry, IPermissionedResolver, IPermissionedRegistry, RootGrant, ITextResolver, DnsNames} from "../../src/ENSv2.sol";
 
 /// Stands in for the ENSv2 UserRegistry: only `registrar` may mint, a taken label reverts.
 contract MockRegistry is IUserRegistry {
@@ -54,6 +54,22 @@ contract MockResolver is IPermissionedResolver {
         addrs[name][coinType] = addressBytes;
         writes++;
     }
+
+    /// Test helper: set a text record directly (as the platform / scorer would).
+    function putText(bytes calldata name, string calldata key, string calldata value) external {
+        texts[name][key] = value;
+    }
+
+    /// ENSIP-10 read: only `text(node, key)`, and the node must be the name's namehash.
+    function resolve(bytes calldata name, bytes calldata data) external view returns (bytes memory) {
+        if (bytes4(data[:4]) != ITextResolver.text.selector) revert UnsupportedRead();
+        (bytes32 node, string memory key) = abi.decode(data[4:], (bytes32, string));
+        if (node != DnsNames.namehash(name)) revert NodeMismatch();
+        return abi.encode(texts[name][key]);
+    }
+
+    error UnsupportedRead();
+    error NodeMismatch();
 }
 
 interface IERC1155ReceiverMin {

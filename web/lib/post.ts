@@ -171,10 +171,31 @@ export type FleetEntry = {
 export const fetchFleet = () => getJson<FleetEntry[]>("/fleet");
 
 /** GET /fleet/account: the Bloxchain account governing the fleet. 404 (ServerError) when the room server has none. */
+/** A time-locked request waiting for the owner (agent/src/blox.ts PendingRequest). */
+export type PendingRequest = {
+  txId: bigint; requester: Address; target: Address; value: bigint; releaseTime: bigint;
+  /** "native transfer", the signature the account registered for the selector, or the bare selector. */
+  selector: Hex; fn: string; args: string;
+  /**
+   * False: not what the fleet files (an ENS setup step that differs from the planned one, or any unknown call): shown
+   * with a warning and its full decoded call. Absent from older servers.
+   */
+  planned?: boolean;
+  /** The full call, nothing clipped, nested calls (a multicall's inner calls) decoded (agent/src/decode-call.ts). */
+  decoded?: DecodedCall;
+  /** The ENS setup stage and child, when the request is one (agent/src/blox.ts SetupMatch). */
+  setup?: { stage: string; child?: string; planned: boolean; what: string };
+};
+export type DecodedArg = { name: string; type: string; value: string; call?: DecodedCall; calls?: DecodedCall[] };
+export type DecodedCall = { fn: string; args: DecodedArg[]; raw?: Hex };
 export type FleetAccount = {
   address: Address; owner: Address; broadcasters: Address[]; bot: Address; timeLockSec: number;
   balance: bigint; whitelisted: number;
   held: { txId: bigint; to: Address; value: bigint; releaseTime: bigint }[];
+  /** Absent from servers older than the owner relay: the panel falls back to `held`. */
+  pending?: PendingRequest[];
+  /** The server relays owner-signed approvals (POST /fleet/account/meta-tx). */
+  ownerRelay?: boolean;
 };
 export const fetchFleetAccount = () => getJson<FleetAccount>("/fleet/account");
 

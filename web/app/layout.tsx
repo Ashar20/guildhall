@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
+import { headers } from "next/headers";
 import { Hanken_Grotesk, IM_Fell_English, JetBrains_Mono } from "next/font/google";
 import { Providers } from "../components/Providers";
 import { SiteHeader } from "../components/site/SiteHeader";
@@ -21,7 +22,9 @@ export const metadata: Metadata = {
   twitter: { card: "summary", title, description },
 };
 
-export default function RootLayout({ children }: { children: ReactNode }) {
+export default async function RootLayout({ children }: { children: ReactNode }) {
+  // Reading the request's headers makes every page render per request, which is what lets Next stamp the CSP nonce (middleware.ts) on its scripts.
+  await headers();
   return (
     <html lang="en" className={`${display.variable} ${body.variable} ${mono.variable}`}>
       <body>

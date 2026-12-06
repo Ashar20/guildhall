@@ -16,3 +16,4 @@ contracts/broadcast
 contracts/test/generated
 agent/rooms.json
 agent/playbook.json
+agent/playbooks

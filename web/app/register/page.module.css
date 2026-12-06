@@ -4,3 +4,6 @@
 .done { max-width: 36rem; }
 .minted { font: 500 var(--step-1) / 1.35 var(--font-body); font-variant-numeric: lining-nums; color: var(--gilt); margin-bottom: var(--s-3); overflow-wrap: anywhere; }
 .next { color: var(--lichen); margin: 0; }
+.vouch { display: flex; flex-direction: column; gap: var(--s-2); padding: var(--s-3) 0; border-block: 1px solid var(--rule); }
+.vouch p { margin: 0; }
+.hint { color: var(--lichen); font-size: var(--step--1); margin: var(--s-1) 0 0; }

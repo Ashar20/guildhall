@@ -3,13 +3,14 @@
  * held-payment classification) live in agent/src/blox.ts; the exact calls follow
  * docs/superpowers/research/2026-12-05-bloxchain-account.md.
  *
- * Parties: owner = DEPLOYER_KEY (signs config batches and payment reviews), broadcaster = BLOX_BROADCASTER_KEY
+ * Parties: owner = DEPLOYER_KEY (signs config batches and payment reviews; optional here, since the owner can approve or
+ * cancel held requests from their browser wallet on /fleet through the room server's relay), broadcaster = BLOX_BROADCASTER_KEY
  * (submits every meta-tx and pays its gas), bot = FLEET_BOT_KEY (the FLEET_BOT role: signs ENS writes, requests
  * held payments). Every config batch and meta-tx submission is checked for inner success (a batch that fails inside
  * still mines as success). Meta-txs are signed with EIP-712 (`signMetaTransactionWithWallet`), each one built only
  * after the previous one from the same signer was mined (the nonce is read from the chain). Never prints keys.
  */
-import { createWalletClient, encodeAbiParameters, formatEther, getAddress, http, keccak256, parseAbiParameters, toBytes, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
+import { createPublicClient, createWalletClient, encodeAbiParameters, formatEther, getAddress, http, keccak256, parseAbiParameters, toBytes, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import {
@@ -20,7 +21,8 @@ import {
   metaTxDeadlineFor, roleConfigBatchExecutionParams, txIdFromReceipt, txStatusName,
   type GuardConfigAction, type MetaTransaction, type RoleConfigAction, type TransactionResult,
 } from "@bloxchain/sdk";
-import { FLEET_BOT_ROLE, SET_TEXT_SELECTOR, SET_TEXT_SIGNATURE, fleetGrants, type Grant, type TxRecordLike } from "../../agent/src/blox.js";
+import { FLEET_BOT_ROLE, SET_TEXT_SELECTOR, SET_TEXT_SIGNATURE, fleetGrants, unsignedOwnerMetaTx, type Grant, type OwnerAction, type TxRecordLike } from "../../agent/src/blox.js";
+import { approvalGas } from "../../agent/src/blox-ens.js";
 import { AGENT_KEYS } from "../../packages/ens/src/index.js";
 import { canSetText, dnsEncode, grantTextSetterCalldata, resolverAbi } from "../../packages/ens/src/v2.js";
 import { deployer, type Deployer } from "./registrar-deploy.js";
@@ -93,17 +95,34 @@ export function bindFleetAccount(o: { address: Address; pub: PublicClient; owner
   };
 }
 
-/** The configured fleet account (owner, broadcaster and bot keys from `.env`); reads run as the bot. */
+/**
+ * A stand-in owner for a machine without DEPLOYER_KEY: bot and broadcaster work (retires, payment requests, --held),
+ * and anything the owner must sign throws, pointing at the browser approval on /fleet.
+ */
+const NO_OWNER: Address = "0x0000000000000000000000000000000000000000";
+const NO_OWNER_MSG = "this needs the account owner's signature and DEPLOYER_KEY is not set here: approve or cancel from the owner's wallet on /fleet, or run where the owner key is";
+function absentOwner(): Party {
+  return { address: NO_OWNER, wallet: new Proxy({}, { get: () => { throw new Error(NO_OWNER_MSG); } }) as WalletClient };
+}
+/** Throws before any owner-signed step when the owner key is absent. */
+function requireOwner(b: FleetAccount): void {
+  if (b.owner.address === NO_OWNER) throw new Error(NO_OWNER_MSG);
+}
+
+/**
+ * The configured fleet account (broadcaster and bot keys from `.env`, plus the owner's DEPLOYER_KEY when present);
+ * reads run as the bot. Without DEPLOYER_KEY the owner's actions (config batches, approve, cancel) throw.
+ */
 export function fleetAccount(): FleetAccount {
-  const needed = ["FLEET_ACCOUNT_ADDRESS", "DEPLOYER_KEY", "BLOX_BROADCASTER_KEY", "FLEET_BOT_KEY"];
+  const needed = ["FLEET_ACCOUNT_ADDRESS", "BLOX_BROADCASTER_KEY", "FLEET_BOT_KEY"];
   const missing = needed.filter((k) => !process.env[k]?.trim());
   if (missing.length) throw new Error(`fleet account not configured: missing ${missing.join(", ")} in .env (run npm run blox:setup)`);
-  const d = deployer();
+  const d = process.env.DEPLOYER_KEY?.trim() ? deployer() : undefined;
   const bot = partyFromKey("FLEET_BOT_KEY");
   return bindFleetAccount({
     address: getAddress(process.env.FLEET_ACCOUNT_ADDRESS!.trim()),
-    pub: d.pub,
-    owner: { address: d.account.address, wallet: d.wallet },
+    pub: d?.pub ?? (createPublicClient({ chain: sepolia, transport: http(process.env.SEPOLIA_RPC_URL) }) as PublicClient),
+    owner: d ? { address: d.account.address, wallet: d.wallet } : absentOwner(),
     broadcaster: partyFromKey("BLOX_BROADCASTER_KEY"),
     bot,
     readAs: bot.address,
@@ -184,9 +203,11 @@ export async function missingGuardActions(b: FleetAccount, resolvers: Address[])
   return out;
 }
 
-/** Guard-batch gas limit: 12M + 2M per whitelist add, at most 30M. */
+/** Guard-batch gas limit: 12M + 2M per whitelist add and per REGISTER_FUNCTION after the first, at most 30M. */
 export function guardBatchGas(actions: GuardConfigAction[]): bigint {
-  const targets = BigInt(actions.filter((a) => a.actionType === GuardConfigActionType.ADD_TARGET_TO_WHITELIST).length);
+  const count = (t: number) => actions.filter((a) => a.actionType === t).length;
+  // the base covers one REGISTER_FUNCTION (measured with setText); each further one is priced like a whitelist add
+  const targets = BigInt(count(GuardConfigActionType.ADD_TARGET_TO_WHITELIST) + Math.max(0, count(GuardConfigActionType.REGISTER_FUNCTION) - 1));
   const gas = GUARD_BATCH_BASE_GAS + GUARD_BATCH_PER_TARGET_GAS * targets;
   return gas > GUARD_BATCH_MAX_GAS ? GUARD_BATCH_MAX_GAS : gas;
 }
@@ -208,6 +229,7 @@ async function assertBroadcasterCovers(b: FleetAccount, what: string, gas: bigin
 
 /** One owner-signed guard batch; the broadcaster submits. Throws if it fails inside. */
 export async function guardBatch(b: FleetAccount, actions: GuardConfigAction[]): Promise<string> {
+  requireOwner(b);
   const gas = guardBatchGas(actions);
   await assertBroadcasterCovers(b, "guard batch", gas);
   const p = await metaParams(b, b.read.guard, G.GUARD_CONFIG_BATCH_META_SELECTOR, TxAction.SIGN_META_REQUEST_AND_APPROVE, b.owner.address);
@@ -248,11 +270,11 @@ const grantAction = (b: FleetAccount, g: Grant): RoleConfigAction => ({
 });
 
 /**
- * The role-batch actions still missing. No FLEET_BOT role: all nine (create, add the bot, seven grants). Otherwise
- * only the bot wallet and the grants not yet present. A grant present with other bits, or another wallet in the
- * role, needs a manual fix and throws.
+ * The role-batch actions still missing. No FLEET_BOT role: create it, add the bot and every grant. Otherwise only the
+ * bot wallet and the grants not yet present. A grant present with other bits, or another wallet in the role, needs a
+ * manual fix and throws. `grants` defaults to the seven fleet grants (blox:setup adds the ENS setup grants).
  */
-export async function missingRoleActions(b: FleetAccount): Promise<{ what: string; action: RoleConfigAction }[]> {
+export async function missingRoleActions(b: FleetAccount, grants: Grant[] = fleetGrants()): Promise<{ what: string; action: RoleConfigAction }[]> {
   const out: { what: string; action: RoleConfigAction }[] = [];
   const roles = await b.read.rbac.getSupportedRoles();
   const roleExists = roles.some((r) => r.toLowerCase() === FLEET_BOT_ROLE.toLowerCase());
@@ -265,7 +287,7 @@ export async function missingRoleActions(b: FleetAccount): Promise<{ what: strin
     out.push({ what: `add the bot ${b.bot.address} to FLEET_BOT`, action: { actionType: RoleConfigActionType.ADD_WALLET, data: encodeAddWallet(b.pub, b.address, FLEET_BOT_ROLE, b.bot.address) } });
   }
   const held = new Map<string, Permission[]>();
-  for (const g of fleetGrants()) {
+  for (const g of grants) {
     const what = `grant ${roleName(g.role)} ${g.selector} bitmap ${g.bitmap}`;
     if (!roleExists && g.role === FLEET_BOT_ROLE) {
       out.push({ what, action: grantAction(b, g) });
@@ -284,6 +306,7 @@ export async function missingRoleActions(b: FleetAccount): Promise<{ what: strin
 
 /** One owner-signed role batch; the broadcaster submits. Throws if it fails inside. */
 export async function roleBatch(b: FleetAccount, actions: RoleConfigAction[]): Promise<string> {
+  requireOwner(b);
   const gas = roleBatchGas(actions);
   await assertBroadcasterCovers(b, "role batch", gas);
   const p = await metaParams(b, b.read.rbac, RB.ROLE_CONFIG_BATCH_META_SELECTOR, TxAction.SIGN_META_REQUEST_AND_APPROVE, b.owner.address);
@@ -337,27 +360,34 @@ export async function accountRecords(b: FleetAccount): Promise<TxRecordLike[]> {
   }
 }
 
-/** Owner-signed instant approval of held payment `txId`; the broadcaster submits. A failed transfer throws. */
-export async function approvePayment(b: FleetAccount, txId: bigint): Promise<string> {
-  await assertBroadcasterCovers(b, `approve payment #${txId}`, META_SUBMIT_GAS);
-  const p = await metaParams(b, b.read.guard, G.APPROVE_TIMELOCK_EXECUTION_META_SELECTOR, TxAction.SIGN_META_APPROVE, b.owner.address);
-  const signed = await sign(b, b.owner, await b.read.guard.generateUnsignedMetaTransactionForExisting(txId, p));
+/**
+ * The owner signs the approve/cancel meta-tx for request `txId` (built by unsignedOwnerMetaTx, the same builder the
+ * room server's owner relay uses for the browser wallet) and the broadcaster submits it.
+ */
+async function ownerReview(b: FleetAccount, txId: bigint, action: OwnerAction, what: string): Promise<string> {
+  requireOwner(b);
+  const unsigned = await unsignedOwnerMetaTx({ guard: b.read.guard, pub: b.pub, account: b.address, owner: b.owner.address, txId, action });
+  // sized from the request itself: an ENS setup approval runs a multi-million-gas inner call (approvalGas)
+  const p = unsigned.txRecord.params;
+  const gas = approvalGas({ gasLimit: action === "approve" ? p.gasLimit : 0n, executionParams: p.executionParams });
+  await assertBroadcasterCovers(b, what, gas);
+  const signed = await sign(b, b.owner, unsigned);
   const g = b.asBroadcaster.guard;
-  const res = await g.approveTimeLockExecutionWithMetaTx(signed, { from: b.broadcaster.address, gas: META_SUBMIT_GAS });
-  await settle(g, res, `payment #${txId}`, TxStatus.COMPLETED);
+  const opts = { from: b.broadcaster.address, gas };
+  const res = action === "approve" ? await g.approveTimeLockExecutionWithMetaTx(signed, opts) : await g.cancelTimeLockExecutionWithMetaTx(signed, opts);
+  await settle(g, res, what, action === "approve" ? TxStatus.COMPLETED : TxStatus.CANCELLED);
   return res.hash;
 }
 
+/** Owner-signed instant approval of held payment `txId`; the broadcaster submits. A failed transfer throws. */
+export const approvePayment = (b: FleetAccount, txId: bigint): Promise<string> => ownerReview(b, txId, "approve", `payment #${txId}`);
+
 /** Owner-signed cancellation of held payment `txId`; the broadcaster submits. */
-export async function cancelPayment(b: FleetAccount, txId: bigint): Promise<string> {
-  await assertBroadcasterCovers(b, `cancel payment #${txId}`, META_SUBMIT_GAS);
-  const p = await metaParams(b, b.read.guard, G.CANCEL_TIMELOCK_EXECUTION_META_SELECTOR, TxAction.SIGN_META_CANCEL, b.owner.address);
-  const signed = await sign(b, b.owner, await b.read.guard.generateUnsignedMetaTransactionForExisting(txId, p));
-  const g = b.asBroadcaster.guard;
-  const res = await g.cancelTimeLockExecutionWithMetaTx(signed, { from: b.broadcaster.address, gas: META_SUBMIT_GAS });
-  await settle(g, res, `cancel payment #${txId}`, TxStatus.CANCELLED);
-  return res.hash;
-}
+export const cancelPayment = (b: FleetAccount, txId: bigint): Promise<string> => ownerReview(b, txId, "cancel", `cancel payment #${txId}`);
+
+/** Owner-signed approval / cancellation of any pending request (an ENS setup step, a payment, ...). */
+export const approveRequest = (b: FleetAccount, txId: bigint, what = `request #${txId}`): Promise<string> => ownerReview(b, txId, "approve", what);
+export const cancelRequest = (b: FleetAccount, txId: bigint, what = `cancel request #${txId}`): Promise<string> => ownerReview(b, txId, "cancel", what);
 
 /** The deployer grants `account` the guild.status setter role (that key only) on `resolver` unless it holds it already. */
 export async function grantStatusSetter(d: Deployer, resolver: Address, account: Address): Promise<void> {

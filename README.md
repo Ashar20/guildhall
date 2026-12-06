@@ -94,15 +94,27 @@ deployment would put them on separate machines (the bot on the job runner, the o
    child's key; it waits in the time-lock. The owner approves it at once with a signed meta-transaction (submitted by the
    broadcaster) or cancels it (the signed approval, `approveTimeLockExecutionWithMetaTx`, skips the release time by design; a direct `approveTimeLockExecution` must wait it out): `npm run fleet -- --held`, `--approve <id>`, `--cancel <id>`. A re-run never requests the
    same funding twice, and a cancelled one is not re-requested until `--fund <child name>`.
+   **The owner approves from their own wallet:** on `/fleet` the account's owner sees Approve / Cancel on each held request,
+   signs the owner meta-tx in the browser, and the room server's broadcaster only relays it after checking signer, account,
+   action and expiry (`POST /fleet/account/meta-tx`, agent/src/owner-relay.ts). The owner key never sits on the server, and
+   routine approvals no longer need `DEPLOYER_KEY` on the operator machine; `--approve` stays for whoever holds it.
 3. **Whitelisting a new agent's resolver** is the owner's act at spawn; until then the bot cannot touch that agent's records.
+4. **A child's ENS setup (held for review).** The bot files time-locked requests and the account executes each after the owner
+   approves: (a) `deployProxy` of the child's PermissionedResolver with its identity records (capability, generation, parent,
+   status, ENSIP-25/28/31 records), the account as its admin; (b) a `multicall` of setter grants (`guild.status` to the account;
+   the scoreboard keys and the profile texts alias, description, avatar, class, agent-context to the child's own key); (c) the
+   name mint in `agents.guildhall.eth` to the account's owner (the account can't hold ERC-1155). The child then writes its own
+   profile texts. Every pending request is compared byte for byte with what the fleet would file for that child; anything else
+   is shown decoded in full and marked UNEXPECTED, and `--approve` refuses it without `--force-unexpected`. Request gas comes
+   from the node's estimate (+20%), refused above Sepolia's 2^24 per-transaction cap.
 
 **Refused on chain** (each a mined, reverted transaction, linked in Live run 6): the bot's `setText` on a resolver that is not
 whitelisted (`TargetNotWhitelisted`); the bot submitting an immediate payment to itself, which it lacks the right to do (`NoPermission`: the bot's own request-and-approve transfer is refused); the owner approving a held payment
 directly before its release time (`BeforeReleaseTime`).
 
-**What the deployer still holds, and what is unchanged.** The deployer (platform admin, as before) still deploys agent
-resolvers, writes static records, grants ENS roles, mints names and runs `seed`; the account governs only the fleet's
-`guild.status` writes and the child top-ups. Agents' own keys are not under Bloxchain, and Tachi has no Bloxchain deployment:
+**What the deployer still holds, and what is unchanged.** The deployer (platform admin) runs the one-time setup: `seed`,
+`blox:setup` (which also hands `ROLE_REGISTRAR` on `agents.guildhall.eth` to the account and revokes its own), and the
+children made before Live run 11, whose resolvers it still administers. New children are set up by the account (item 4). Agents' own keys are not under Bloxchain, and Tachi has no Bloxchain deployment:
 AgentRegistry registration and sats are unchanged. **Limits:** native-transfer recipients cannot be whitelisted in Bloxchain
 Engine 1.1.0, so the owner's review is the only control on payouts; handler-selector grants cannot be revoked (disabling the
 bot means revoking its wallet). An approve that fails inside leaves the child unfunded, and the next fleet run requests the funding again (still held for the owner). Meta-tx batches need generous fixed gas limits (see docs/DEPLOY.md).
@@ -183,7 +195,7 @@ deploy [`0xc9fd0490…`](https://sepolia.etherscan.io/tx/0xc9fd0490c822560a0c033
 | Name | Owner | Records / role |
 |---|---|---|
 | `guildhall.eth` | platform | registry `0x78E5f302781BA7b37aaE84015B8f0Ca2b0e8cf8F`; all records on the platform PermissionedResolver `0x1Bc5504BDE0e36Be991daBc88af776323f238cBE` |
-| `certified.guildhall.eth` | platform | registry `0xDe4657A67E103568D95AD92Fd493B671b51c2624`; steerers self-register through CertRegistrar `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` (one cert name per wallet) |
+| `certified.guildhall.eth` | platform | registry `0xDe4657A67E103568D95AD92Fd493B671b51c2624`; steerers self-register, with an existing member's vouch, through CertRegistrar `0x9c0A676E7cc2E1E543abaf73c43B4512f79ad505` (one cert name per wallet) |
 | `alice.certified.guildhall.eth` | steerer | address = steerer's wallet, `guild.skills`, `guild.score` (written by the platform after a proven steer), `guild.status=active\|revoked` |
 | `rooms.guildhall.eth` | platform | registry `0x505bde9f57596327149299dA564F4F6b7fbCf3a2`; clients open rooms through RoomRegistrar `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5` |
 | `<slug>.rooms.guildhall.eth` | client | the room: `guild.*` rules below; its own member registry (client = admin + registrar; the lead gets the registrar role on hand-off) |
@@ -226,7 +238,7 @@ Redeployed on 2026-12-06 so credits need the room server's co-signature (Live ru
 (registry) and the first escrow `0x3F2614F7…E56E`, relay `0xeBA980Ab…74e5`, registry `0xC04A16AA…48F1`; see Known limits for
 the job stranded there.
 
-**Sepolia**: CertRegistrar `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` (one cert per wallet; the previous `0x5845F4CC…` can no longer mint), RoomRegistrar
+**Sepolia**: CertRegistrar `0x9c0A676E7cc2E1E543abaf73c43B4512f79ad505` (one cert per wallet, a vouch from an active member with score >= 10 to register; the previous `0x6169641a…` and `0x5845F4CC…` can no longer mint), RoomRegistrar
 `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5`, plus the registries above. Tx hashes for every deploy
 and record are in [docs/DEPLOY.md](docs/DEPLOY.md).
 
@@ -568,6 +580,32 @@ registrar's minting roles first, preloaded its 3 holders, sealed and granted the
 | Payout approved (`releaseBySig`) | Tachi | [`5a6812b41b…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3) |
 | The client takes the lead's roles back; the lead's `setAddr` on alice's member record then reverts | Sepolia | [`0xdf616b7b…`](https://sepolia.etherscan.io/tx/0xdf616b7b4c63c30e36c0e373005df080d2ded605df815f383513253a1f2f88ff), [`0x9672e44a…`](https://sepolia.etherscan.io/tx/0x9672e44addf3f2fe334196ad41cee9d719a00b69195c0089cb6f8d3b66aaec5f) |
 
+### Live run 11 (2026-12-06): account-run spawns, wallet approvals, vouched certs, device delays
+Room server on `:8789` with the owner relay on (`BLOX_BROADCASTER_KEY`), `DEVICE_ACTIVATION_DELAY_S=60`,
+`DEVICE_REMOVAL_COOLDOWN_S=120`. `npm run deploy:cert-registrar` replaced the registrar with the vouching one
+(`0x9c0A676E7cc2E1E543abaf73c43B4512f79ad505`, score >= 10, 3 vouches each). `npm run blox:setup` registered the three ENS setup
+functions on the account. `npm run fleet -- --found scout` then made `scout.agents.guildhall.eth` through the account. `npm run e2e`
+passed **29/29** (job 2, `vulnerablevault-lvac`) and `E2E_DEVICE=1 npm run e2e` passed **33/33** (job 5, `vulnerablevault-lw0l`).
+
+| Step | Chain | Tx / result |
+|---|---|---|
+| Old registrars (`0x5845F4CC…`, `0x6169641a…`) checked: no minting roles left; vouching CertRegistrar deployed, preloads the 3 holders, seals, gets its roles | Sepolia | deploy [`0x74554ebb…`](https://sepolia.etherscan.io/tx/0x74554ebb0e040dd3cb2f0e7db4f16d50a4e23190b1fc38dc84cb7a281a0360cd), preload [`0xcb070ece…`](https://sepolia.etherscan.io/tx/0xcb070ece1ec58b562124453464b4ee25a289920f164fc89df0f09c1312babb8c), seal [`0x0ca661dd…`](https://sepolia.etherscan.io/tx/0x0ca661dd2f6c52434838b8363fc3143f9694c3c607a328d9f9dadd0ac10a73be), grant [`0x0c1272eb…`](https://sepolia.etherscan.io/tx/0x0c1272eb8dd3cf7751585c77cf2b8103e7333a5906e773c7e2baaedd1a22d050) |
+| `blox:setup`: guard batch (3 functions, factory and registry whitelisted), 9 role grants, treasury top-up | Sepolia | [`0x234cd120…`](https://sepolia.etherscan.io/tx/0x234cd120a2ce69dc0db0b560f9fec74fff23ff44717374ce4412a117b1a5b303), [`0xdd09a750…`](https://sepolia.etherscan.io/tx/0xdd09a75089b49f0754ec662faeef78ab4819df1bd95060ff378d10482b1f9d70), [`0x84861f71…`](https://sepolia.etherscan.io/tx/0x84861f717fd3525e88aa2d2ce84ee7d859a2ee5352ef730424a87f2fc0b20e0d) |
+| The account gets `ROLE_REGISTRAR` on `agents.guildhall.eth`; the deployer revokes its own | Sepolia | [`0x2154a7ec…`](https://sepolia.etherscan.io/tx/0x2154a7ecd2c60b9953eb384197b8c8b219b1fb1744a326aaa247fe04eb6aeaa2), [`0x63862d6c…`](https://sepolia.etherscan.io/tx/0x63862d6c9175bfc871197d928ba608db4ddaf1d9671ec699ca57cdd826a578ea) |
+| scout: key, 2,000 sats, AgentRegistry #6 | Tachi | [`7d25a74289…`](https://signet.tachibtcscan.com/evm/address/0xCE982D9c1F5c5925451F81b75BC25790Cf74E142), [`cc522254aa…`](https://signet.tachibtcscan.com/evm/address/0xCE982D9c1F5c5925451F81b75BC25790Cf74E142) |
+| First try: the deploy request with every record inline (6.8 KB) runs out of gas; its estimate, 21.8M, is over Sepolia's 2^24 cap. Records split (identity in the deploy, profile texts by the child) | Sepolia | reverted [`0x85e83798…`](https://sepolia.etherscan.io/tx/0x85e83798ea440982b257d1c6a9f235d25351ae370769527fca70e6ad6585e826) |
+| Bot files request #20 (deploy, 3.7 KB) and payment #21 (0.002 ETH funding) | Sepolia | [`0xa56b3524…`](https://sepolia.etherscan.io/tx/0xa56b35242b830c1f99b6635bfb046da8bf2384a2afac14af25a9bb79978caca6), [`0x3be01f4b…`](https://sepolia.etherscan.io/tx/0x3be01f4b94e93cc2857b03b5ece62edbe79d7c42c4b1ed4f7d1e487442bbaef9) |
+| Owner approves #20 **from a wallet through the room server's relay** (the web page's `ownerReview`, `scripts/spike/owner-approve-relay.ts`); the account deploys scout's resolver | Sepolia | [`0xb9681ecb…`](https://sepolia.etherscan.io/tx/0xb9681ecb282b0a658ea08c79719bd1e41d1c6858dd1a292a5748ff46286e753f) |
+| Bot files #22 (setter grants) and #23 (name mint); `--held` shows all three as planned | Sepolia | [`0xc1775b66…`](https://sepolia.etherscan.io/tx/0xc1775b66dc1f9c59e16226c0dfa1851703e2a1aa263b4b3834b3cb75edd7eee3), [`0x354b347d…`](https://sepolia.etherscan.io/tx/0x354b347d537ede4d457cb3542b57a390cac5dd779f53055e4f4f618cfe69f719) |
+| Owner approves #22 with the CLI, #23 and #21 through the relay | Sepolia | [`0x91b0e5ea…`](https://sepolia.etherscan.io/tx/0x91b0e5eaf708e13953513cc7c9b4760f86842d93f149365df85d40c26040a057), [`0xc25090c2…`](https://sepolia.etherscan.io/tx/0xc25090c2d2348ef9ef0253f48cd900423eb225851c3f749a909a96b018e06a65), [`0xa8e53049…`](https://sepolia.etherscan.io/tx/0xa8e53049cc2b034cc43a41ca5dd7a6c3cc40e96c44a07576362151e37df2b006) |
+| scout writes its 5 profile texts with its own key | Sepolia | alias [`0xc32fe38c…`](https://sepolia.etherscan.io/tx/0xc32fe38cb55c013d1a6856e77b3e9b3e73062c37254ef58bbce1db814b334dcd), agent-context [`0xb56b6fa9…`](https://sepolia.etherscan.io/tx/0xb56b6fa959944fb777e8403d7b470a8aa35ba9cdda5271f81e3369b0b9cf97ee) (+3) |
+| Read back: the name is owned by the account's owner; `guild.status` resolves `active`; only the account can set `guild.status`, the child only its profile and scoreboard keys, the deployer nothing on that resolver. The deployer sent no transaction in the spawn runs | Sepolia | `eth_call` |
+| Job #1 written off: 100 tUSD minted to the odd-Y client key's real Tachi address `0xD4582FC7…Cdf4` | Tachi | [`6df5425c91…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3) |
+| Device run: `addDevice`; e2e waits out the 60 s activation; wallet steer refused; pass → session; `device.added` in the room's history | Sepolia | [`0x1646def6…`](https://sepolia.etherscan.io/tx/0x1646def62b45ca2ae13e6dd0787946a6a75621cec2a6a0db0bc6dcdfe1e650dd) |
+| `removeDevice` → `device.revoked` 0.4 s after it was mined; a wallet steer is then refused "wallet steering resumes after …" (cooldown) | Sepolia | [`0xff26129c…`](https://sepolia.etherscan.io/tx/0xff26129cecba5f7f81844c4ae00ec9c31fda8294b404bb92a60a5db0800b8e3b) |
+| Container sandbox, `node:22-bookworm-slim` as user `node`: `unshare -rn true` under Docker's default seccomp profile → `Operation not permitted`; under `agent/seccomp-forge.json` → ok. In that container `fetch("https://example.com")` → 200 outside the sandbox, `EAI_AGAIN` inside `unshare -rn`. (The full agent image did not finish building: this machine's disk was full.) | local Docker | — |
+| Jobs 2 and 5 funded and paid out | Tachi | [`35690a10cd…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3), [`47260e95ef…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3) |
+
 ### Agentic Markets Finalist (top 10)
 Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.
 
@@ -664,23 +702,32 @@ These remain after the 2026-12-06 hardening pass; each is either outside what co
   key can't rewrite its ENS records (EAC) but can move what the agent was paid on Tachi.
 - **Native payouts can't be whitelisted by recipient** in Bloxchain Engine 1.1.0, so the owner's approval is the only check on a
   child's funding.
-- **The deployer key still does platform setup** (resolver deploys, name mints, role grants, treasury top-ups); the account
-  governs the fleet's routine actions.
-- **One machine holds every key in this demo** (owner, broadcaster, recovery, fleet bot, relay, scorer). A real deployment
-  separates them. The agent key store is encrypted at rest (scrypt + AES-256-GCM, `AGENT_KEYS_PASSPHRASE`), but the passphrase
-  sits in the server's environment, so this protects the file, not a compromised host.
+- **The deployer key does one-time platform setup only** (`npm run seed`, `blox:setup`, the platform resolvers, the cert and
+  device contracts). A spawn's ENS setup is executed by the fleet account after the owner approves each step (Live run 11), and
+  the deployer no longer holds `ROLE_REGISTRAR` on `agents.guildhall.eth`. `--migrate` still writes as the deployer, so it
+  can't migrate account-made children.
+- **The room server holds the keys that act on its own** (broadcaster, fleet bot, relay, scorer, credit attestor) and the
+  operator machine holds the owner key only if the owner wants the CLI: the owner approves or cancels held requests from their
+  own wallet on `/fleet`, and the server only relays what that wallet signed (Live run 11). The agent key store is encrypted at
+  rest (scrypt + AES-256-GCM, `AGENT_KEYS_PASSPHRASE`), but the passphrase sits in the server's environment, so this protects the
+  file, not a compromised host.
 - **At most 15 holders per role** in each ENSv2 registry/resolver (EAC): rooms can hand ROLE_REGISTRAR to a limited number of
   leads over time.
-- **The container's OS network block needs user namespaces.** Docker's default seccomp profile blocks `unshare`; run the room
-  server with a profile that allows it, or forge falls back to the proxy block (`FORGE_SANDBOX=os` refuses instead).
+- **The container's OS network block needs the shipped seccomp profile.** Docker's default profile blocks `unshare`;
+  `agent/seccomp-forge.json` is that profile plus only `unshare(CLONE_NEWUSER|CLONE_NEWNET)` (`agent/compose.yaml` and
+  docs/DEPLOY.md use it); checked in a container in Live run 11, though the full agent image and compose file are not yet
+  run end to end. Run without it and forge falls back to the proxy block, or `FORGE_SANDBOX=os` refuses to start.
 
 **By design**
-- **The cert name's wallet is the root of its devices.** Whoever holds it can remove devices and steer with the wallet again, or
-  add their own device. Code running on the Guildhall origin can put its own session key into a pass before the user's tap; it
-  still needs the tap, and the session is limited to one room, one job and at most 4 h.
+- **The cert name's wallet is the root of its devices**, slowed down and made visible: after its last device is removed its wallet
+  steers stay refused for `DEVICE_REMOVAL_COOLDOWN_S` (default 24 h); a new device can't start a session for
+  `DEVICE_ACTIVATION_DELAY_S` (default 15 min); and every add and removal is posted in the rooms the cert is part of. A removal
+  that happens while the server is down starts no cooldown until a later event. The web app sends a strict per-request-nonce
+  Content-Security-Policy, so injected script can't run; a passkey tap is still needed for every session (one room, one job,
+  at most 4 h).
 - **Faking a spawn or retire costs real money, but is possible.** The fleet counts ratings only from 2 distinct finished jobs with
   2 distinct escrow clients (each job once), and the registry accepts ratings only from a job's client or lead; one party with two
-  wallets can still fund two jobs.
+  wallets can still fund two jobs. Sybil certs are gated (below), but clients and leads don't need a cert.
 - **The fleet shows the mechanism, not that children are better.** A child starts from its parent's lessons; nothing here measures
   improvement.
 
@@ -689,18 +736,20 @@ These remain after the 2026-12-06 hardening pass; each is either outside what co
   (signed only after the finding checks) over `findingId`; each finding is credited once per job and `GuildEscrow.creditSteer`
   accepts only the relay, so a lead alone can't shift the steerers' share. What remains: the attestor is a server key, so the room
   server (with the lead) is trusted for which steer earned the credit.
-- **One cert name per wallet.** CertRegistrar refuses a second cert for a wallet, revoked or not, so revocation can't be
-  sidestepped from the same wallet. A fresh wallet can still mint a new label at score 0; rooms that care set a score floor
-  (`guild.steer` / `guild.evaluate` with `score>=N`).
+- **One cert name per wallet, and a new one needs a vouch** (Live run 11). CertRegistrar refuses a second cert for a wallet,
+  revoked or not, and registering needs an EIP-712 `Vouch` from an active cert holder with `guild.score` of at least 10, at most 3
+  vouches each (`guild.vouchedBy` records who). A revoked member can still come back through a fresh wallet if an active member
+  vouches for it, at the cost of that member's vouch.
 - **Member records live on the room's own resolver** (client is admin). The lead gets `ROLE_SET_ADDRESS` and `ROLE_REGISTRAR` at
   hand-off and loses both at take-back or a lead change, and in these rooms a member counts only if its name points at that
   resolver. Rooms opened before 2026-12-06 keep the old behaviour (records on the approver's resolver). If the client's page
   reloads between a lead change and the revoke, the client has to press [Take back] for the outgoing lead.
 
 **History**
-- **Job #1 on the retired escrow is stranded.** Live run 1 funded 100 tUSD into `0x3F2614F7…E56E`, whose `refundExpired` is
-  client-only, and the client's Tachi identity differs (odd Y). The redeployed escrow lets anyone refund after the deadline (the
-  room page's **Refund the client** button).
+- **Job #1 on the retired escrow is written off.** Live run 1 funded 100 tUSD into `0x3F2614F7…E56E`, whose `refundExpired` is
+  client-only, and the client's key has odd Y, so on Tachi it signs as another address. The client was made whole on
+  2026-12-06: 100 tUSD minted to the address that key does control on Tachi (`scripts/write-off-job1.ts`, Live run 11). The
+  redeployed escrow lets anyone refund after the deadline (the room page's **Refund the client** button).
 
 ## Not built yet
 - Bloxchain roles for the agents' own keys (per-job cap, whitelisted payees); only the fleet's account is governed today.

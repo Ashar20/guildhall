@@ -13,7 +13,9 @@ import { PAYMENT_PREFERENCE_KEY, encodePaymentPreference } from "../../packages/
 import {
   ALL_ROLES,
   OWNER_ROLES,
+  ROLE_REGISTRAR,
   canSetText,
+  grantRegistrarCalldata,
   deployResolverCalldata,
   grantTextSetterCalldata,
   predictProxy,
@@ -105,14 +107,24 @@ export type AgentTextsOpts = {
 };
 
 /** The agent's text records. Generation 1 keeps its original alias and has no guild.parent. */
-export function agentTexts(o: AgentTextsOpts): [string, string][] {
-  const url = publicUrl();
-  const texts: [string, string][] = [
-    ["alias", o.generation === 1 ? "Guildhall Audit Agent" : `Guildhall Audit Agent (gen ${o.generation})`],
+/**
+ * The profile texts (alias, description, avatar, class, agent-context) of an agent of `generation`. On the fleet
+ * account path the child's own key writes these after setup (agent/src/blox-ens.ts CHILD_TEXT_KEYS).
+ */
+export function profileTexts(generation: number): [string, string][] {
+  return [
+    ["alias", generation === 1 ? "Guildhall Audit Agent" : `Guildhall Audit Agent (gen ${generation})`],
     ["description", "AI security-audit agent: steered by certified experts, proves findings with exploit tests, paid through escrow on Tachi."],
     ["avatar", AVATAR],
     ["class", "Agent"],
     ["agent-context", AGENT_CONTEXT],
+  ];
+}
+
+export function agentTexts(o: AgentTextsOpts): [string, string][] {
+  const url = publicUrl();
+  const texts: [string, string][] = [
+    ...profileTexts(o.generation),
     [AGENT_KEYS.capability, o.capability],
     [AGENT_KEYS.generation, String(o.generation)],
     [AGENT_KEYS.status, o.status],
@@ -171,6 +183,11 @@ export async function provisionAgentName(d: Deployer, o: ProvisionOpts): Promise
     d.pub.readContract({ address: o.agentsRegistry, abi: registryAbi, functionName: fn, args } as never) as Promise<T>;
   const owner = await read<Address>("findOwner", [label]);
   if (isAddressEqual(owner, zeroAddress)) {
+    // blox:setup drops the deployer's ROLE_REGISTRAR here once the fleet account mints names; the deployer keeps the
+    // admin role, so the deployer path (seed, fleet without the account) takes the role back when it has to mint
+    if (!(await read<boolean>("hasRootRoles", [ROLE_REGISTRAR, deployerAddr]))) {
+      await d.send(`grant the deployer ROLE_REGISTRAR on ${o.agentsRegistry} again (to mint ${o.name})`, grantRegistrarCalldata(o.agentsRegistry, deployerAddr));
+    }
     await d.send(`mint ${o.name}`, registerSubnameCalldata(o.agentsRegistry, label, deployerAddr, resolver, { roles: OWNER_ROLES }));
   } else {
     exists(`${o.name} (owner ${owner})`);

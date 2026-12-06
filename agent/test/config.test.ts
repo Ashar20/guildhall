@@ -26,9 +26,10 @@ test("a partial config refuses to start unless ALLOW_FAKE=1", () => {
   assert.throws(() => checkConfig({ ...FULL, SCORER_KEY: "  " }), /SCORER_KEY/);
 });
 
-test("the server never needs the deployer, platform, agent-owner, e2e or Bloxchain keys", () => {
-  for (const k of ["DEPLOYER_KEY", "PLATFORM_KEY", "AGENT_OWNER_KEY", "E2E_CLIENT_KEY", "BLOX_BROADCASTER_KEY", "BLOX_RECOVERY_KEY", "FLEET_BOT_KEY"]) assert.ok(UNUSED_SECRETS.test(k), k);
-  for (const k of ["SCORER_KEY", "TACHI_RELAY_KEY", "CREDIT_ATTESTOR_KEY", "ANTHROPIC_API_KEY"]) assert.ok(!UNUSED_SECRETS.test(k), k);
+test("the server never needs the deployer, platform, agent-owner, e2e, recovery or fleet-bot keys", () => {
+  for (const k of ["DEPLOYER_KEY", "PLATFORM_KEY", "AGENT_OWNER_KEY", "E2E_CLIENT_KEY", "BLOX_RECOVERY_KEY", "FLEET_BOT_KEY"]) assert.ok(UNUSED_SECRETS.test(k), k);
+  // BLOX_BROADCASTER_KEY is kept: it relays the owner's browser-signed approvals (owner-relay.ts).
+  for (const k of ["SCORER_KEY", "TACHI_RELAY_KEY", "CREDIT_ATTESTOR_KEY", "ANTHROPIC_API_KEY", "BLOX_BROADCASTER_KEY"]) assert.ok(!UNUSED_SECRETS.test(k), k);
 });
 
 /** Starts agent/src/server.ts with exactly `env` (plus PATH/HOME); resolves with its exit code and output. */

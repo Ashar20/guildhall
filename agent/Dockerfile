@@ -7,14 +7,18 @@
 # Runs as the unprivileged `node` user: the agent executes LLM-generated Foundry tests in the same
 # container that holds TACHI_RELAY_KEY, SCORER_KEY and ANTHROPIC_API_KEY. forge gets an empty
 # environment (PATH, HOME, FOUNDRY_DIR) and no network (agent/src/forge.ts), the latter enforced by
-# `unshare -rn` (util-linux). That needs unprivileged user namespaces: Docker's default seccomp profile
-# blocks unshare(CLONE_NEWUSER), so run with `--security-opt seccomp=<profile allowing unshare/clone
-# namespaces>` (or `seccomp=unconfined`, weaker), or set FORGE_SANDBOX=proxy to opt out. Set
-# FORGE_SANDBOX=os to refuse to start without it.
+# `unshare -rn` (util-linux). That needs unprivileged user namespaces, which Docker's default seccomp
+# profile blocks. agent/seccomp-forge.json is that default profile plus exactly one allowance,
+# unshare(CLONE_NEWUSER|CLONE_NEWNET); no capability is added and seccomp stays on. Run with it:
+#   docker run --env-file server.env --security-opt seccomp=agent/seccomp-forge.json -e FORGE_SANDBOX=os \
+#     -p 8787:8787 -v guildhall-data:/data guildhall-room
+# or `docker compose -f agent/compose.yaml up -d --build` (read-only root fs, cap_drop ALL, FORGE_SANDBOX=os).
+# FORGE_SANDBOX=os refuses to start without the block; =proxy opts out (proxy-only, weaker).
 FROM node:22-bookworm-slim
 
+# python3, make, g++: node-gyp builds for native optional deps (utf-8-validate) that ship no linux/arm64 prebuilds.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git util-linux \
+ && apt-get install -y --no-install-recommends ca-certificates curl git util-linux python3 make g++ \
  && rm -rf /var/lib/apt/lists/*
 
 # Foundry: the agent proves findings by running generated exploit tests with `forge test`.

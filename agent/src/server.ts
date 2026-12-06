@@ -10,12 +10,16 @@
  * Agents: TACHI_RPC_URL + AGENT_REGISTRY_ADDRESS + AGENT_REGISTRY_FROM_HEIGHT → AgentRegistered logs; the same
  * AGENT_REGISTRY_ADDRESS is the EIP-712 verifyingContract of agent feedback, which the relay submits
  * (giveFeedbackBySig) and whose totals GET /agents reads.
+ * Fleet account: FLEET_ACCOUNT_ADDRESS + FLEET_BOT_ADDRESS → GET /fleet/account; + BLOX_BROADCASTER_KEY → the owner relay
+ * (owner-relay.ts) submits the owner's browser-signed approve/cancel. The owner key (DEPLOYER_KEY) is never read here.
  * LLM: ANTHROPIC_API_KEY.
  * Startup fails unless all of these are set (config.ts); ALLOW_FAKE=1 (tests, local dev) swaps the
  * missing ones for in-memory fakes and says so. ADMIN_TOKEN enables POST /jobs; STEER_INTERVAL_MS sets
  * the per-member steer rate limit (default 30 s).
  * Devices: DEVICE_KEEPER_ADDRESS (+ PASSKEY_RP_ID, PASSKEY_ORIGINS) enables device passes and session-key
  * steers (config.ts deviceConfig); device lists are cached 60 s, device records are read fresh (room-server.ts deviceDeps), and
+ * DEVICE_ACTIVATION_DELAY_S (900) is how long after being added a device can start a session; DEVICE_REMOVAL_COOLDOWN_S (86400) how long
+ * a cert name's wallet steers stay refused after its last device is removed.
  * DeviceKeeper's DeviceAdded/DeviceRemoved events are watched (deviceKeeperWatcher, ~4 s polling) so changes apply at once.
  */
 import { existsSync } from "node:fs";
@@ -32,9 +36,10 @@ import { fakeRelay, type EscrowRelay } from "./relay.js";
 import { tachiRelay } from "./tachi-relay.js";
 import { ensScores, fakeScores, type ScoreWriter } from "./scores.js";
 import { agentDirectory, tachiLogSource, type AgentDirectory } from "./agents.js";
-import { AGENT_KEYS_FILE, assertKeyStoreEncrypted, loadAgentKeys } from "./agent-keys.js";
+import { AGENT_KEYS_FILE, agentAddress, assertKeyStoreEncrypted, loadAgentKeys } from "./agent-keys.js";
 import { ensAgentRecords, type AgentRecordWriter } from "./agent-records.js";
 import { fleetAccountReader, type FleetAccountView } from "./fleet-account.js";
+import { broadcasterSender, ownerRelay as makeOwnerRelay, ownerRelayChain, type OwnerRelay } from "./owner-relay.js";
 import { UNUSED_SECRETS, checkConfig, deviceConfig, keyStoreMustBeEncrypted } from "./config.js";
 import type { RoomServerDeps } from "./room-server.js";
 
@@ -144,16 +149,37 @@ if (steerIntervalMs !== undefined && !(Number.isFinite(steerIntervalMs) && steer
 
 // Optional: the Bloxchain account governing the fleet (GET /fleet/account). Needs the account and the fleet bot's address.
 let fleetAccount: (() => Promise<FleetAccountView>) | undefined;
+let ownerRelay: OwnerRelay | undefined;
 const FLEET_ACCOUNT = env.FLEET_ACCOUNT_ADDRESS?.trim();
 const FLEET_BOT = env.FLEET_BOT_ADDRESS?.trim();
 if (FLEET_ACCOUNT && FLEET_BOT) {
   if (!isAddress(FLEET_ACCOUNT)) throw new Error(`FLEET_ACCOUNT_ADDRESS is not an address: ${FLEET_ACCOUNT}`);
   if (!isAddress(FLEET_BOT)) throw new Error(`FLEET_BOT_ADDRESS is not an address: ${FLEET_BOT}`);
-  fleetAccount = fleetAccountReader({ client: ens, address: getAddress(FLEET_ACCOUNT), bot: getAddress(FLEET_BOT) });
-  console.log(`fleet account: ${getAddress(FLEET_ACCOUNT)} on Sepolia, read as the fleet bot ${getAddress(FLEET_BOT)}`);
+  const address = getAddress(FLEET_ACCOUNT), bot = getAddress(FLEET_BOT);
+  // BLOX_BROADCASTER_KEY: relays the owner's browser-signed approve/cancel (owner-relay.ts); the owner key stays in the owner's wallet.
+  const broadcaster = env.BLOX_BROADCASTER_KEY?.trim() ? privateKeyToAccount(secret("BLOX_BROADCASTER_KEY")) : undefined;
+  // children from the key store (re-read, so a fresh spawn counts): a setup request is "planned" only if it is exactly theirs
+  const children = async () => Object.entries(await loadAgentKeys()).map(([name, e]) => ({ name, agent: agentAddress(e.key) }));
+  fleetAccount = fleetAccountReader({ client: ens, address, bot, ownerRelay: !!broadcaster, children });
+  ownerRelay = makeOwnerRelay({
+    account: address, chainId: SEPOLIA_CHAIN_ID, chain: ownerRelayChain({ client: ens, address, bot }),
+    send: broadcaster && broadcasterSender({ client: ens, address, wallet: createWalletClient({ account: broadcaster, chain: sepolia, transport: http(env.SEPOLIA_RPC_URL) }) }),
+  });
+  console.log(`fleet account: ${address} on Sepolia, read as the fleet bot ${bot}`);
+  console.log(broadcaster ? `owner relay: on, broadcaster ${broadcaster.address} relays owner-signed approvals` : "owner relay: off, POST /fleet/account/meta-tx is 503 (set BLOX_BROADCASTER_KEY)");
 } else {
   console.log(`fleet account: none, GET /fleet/account is 404 (set FLEET_ACCOUNT_ADDRESS and FLEET_BOT_ADDRESS)`);
 }
+
+const secondsEnv = (name: string): number | undefined => {
+  const raw = env[name]?.trim();
+  if (!raw) return undefined;
+  const n = Number(raw);
+  if (!(Number.isFinite(n) && n >= 0)) throw new Error(`${name} must be a number of seconds`);
+  return n;
+};
+const deviceActivationDelayS = secondsEnv("DEVICE_ACTIVATION_DELAY_S");
+const deviceRemovalCooldownS = secondsEnv("DEVICE_REMOVAL_COOLDOWN_S");
 
 // Optional: steer devices (DeviceKeeper). Without it, every steerer steers with their wallet.
 let devices: RoomServerDeps["devices"];
@@ -174,7 +200,7 @@ if (deviceCfg) {
 
 const store = createStore(ROOM_STORE_FILE);
 await store.load();
-const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, fleetAccount, adminToken, steerIntervalMs, devices, deviceEvents });
+const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, fleetAccount, ownerRelay, adminToken, steerIntervalMs, devices, deviceEvents, deviceActivationDelayS, deviceRemovalCooldownS });
 console.log(`forge sandbox: ${forgeSandboxMode()}`);
 const port = await server.listen(PORT);
 console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

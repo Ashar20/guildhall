@@ -129,11 +129,26 @@ Seven variables, all written by `blox:setup` (testnet keys only, `.env` is git-i
 | `FLEET_BOT_KEY`, `FLEET_BOT_ADDRESS` | the automated fleet job (the `FLEET_BOT` role) |
 | `FLEET_ACCOUNT_ADDRESS` | the account; when set, `npm run fleet` retires through the bot and holds child funding for review |
 
-Only the operator-run scripts hold the keys. The room server needs no key: it reads the account (read-only, as the bot's
-address) for `GET /fleet/account` and the `/fleet` panel, so give it just `FLEET_ACCOUNT_ADDRESS` and `FLEET_BOT_ADDRESS`.
-Without them that endpoint answers 404 and everything else is unchanged.
+The room server reads the account (read-only, as the bot's address) for `GET /fleet/account` and the `/fleet` panel, so
+give it `FLEET_ACCOUNT_ADDRESS` and `FLEET_BOT_ADDRESS`. Without them that endpoint answers 404 and everything else is
+unchanged.
 
-`npm run fleet -- --held` lists held payments; `--approve <id>` / `--cancel <id>` sign as the owner, `--fund <child name>`
+**The owner approves from their wallet.** Give the room server `BLOX_BROADCASTER_KEY` as well and the `/fleet` panel shows
+**Approve** / **Cancel** on every held request (payments, and any other time-locked call the bot requested) to the
+account's owner when their wallet is connected. The browser asks the server to prepare the owner meta-tx
+(`POST /fleet/account/meta-tx/prepare`, built from the account's own views, the same builder `npm run fleet -- --approve`
+uses), the owner's wallet signs its EIP-712 typed data, and `POST /fleet/account/meta-tx` relays the signed meta-tx with
+the broadcaster key. The server only relays: it refuses anything that is not for this account and chain, is not an owner
+approve or cancel of a request that is still pending (and matches it), has expired, or is not signed by the current owner
+(agent/src/owner-relay.ts); the account checks all of it again. Both routes are rate-limited (20 per IP per minute, 30 relays
+per hour). Without `BLOX_BROADCASTER_KEY` they answer 503 and the panel tells the owner to use the CLI.
+
+So the owner key (`DEPLOYER_KEY`) never needs to be on the server, and routine approvals no longer need it on the operator
+machine either: `scripts/lib/blox.ts` runs without it (bot retires, payment requests and `--held` work; owner-signed steps
+throw and point at `/fleet`). `--approve <id>` / `--cancel <id>` still work wherever the owner key is. Platform setup
+(`blox:setup`, `seed`, and the parts of `npm run fleet` that deploy or mint for a new agent) still needs `DEPLOYER_KEY`.
+
+`npm run fleet -- --held` lists held payments; `--approve <id>` / `--cancel <id>` sign as the owner (needs `DEPLOYER_KEY`; or approve on `/fleet`), `--fund <child name>`
 requests a cancelled child's funding again. `npm run blox:demo` records the allowed action and the three refusals.
 
 **Gas lesson.** A Bloxchain batch or meta-tx runs its inner calls from inside the outer transaction. Under the EVM's 63/64
@@ -256,7 +271,7 @@ Relay sender: `0xb24E634B1ad441A094765dEE1d340C17E112F95E`.
 | `certified.guildhall.eth` registry | `0xDe4657A67E103568D95AD92Fd493B671b51c2624` |
 | `rooms.guildhall.eth` registry | `0x505bde9f57596327149299dA564F4F6b7fbCf3a2` |
 | `agents.guildhall.eth` registry | `0xf14097a4699CeE2937d44390AB580F4ba094aF2A` |
-| CertRegistrar | `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` (one cert per wallet; previous `0x5845F4CCC7e72bC204822538CEfD0aC65521508f` has no minting roles) |
+| CertRegistrar | `0x9c0A676E7cc2E1E543abaf73c43B4512f79ad505` (one cert per wallet; registering needs a vouch, score >= 10, 3 per voucher; previous `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` and `0x5845F4CCC7e72bC204822538CEfD0aC65521508f` have no minting roles) |
 | RoomRegistrar | `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5` |
 | mint `agents.guildhall.eth` | `0x045705ef1e28d7ab6fd0f8d977976b666bba56e567e2356806befaa2cdd6266d` |
 | deploy `agents.guildhall.eth` UserRegistry | `0x2be1a8ab4759942884892538d72d90f33a1a47994f12b480116636eabebb6394` |
@@ -283,6 +298,24 @@ docker build -f agent/Dockerfile -t guildhall-room .
 docker run --env-file server.env -e PORT=8787 -p 8787:8787 -v guildhall-data:/data guildhall-room
 ```
 
+**Run it with the forge seccomp profile.** forge runs LLM-written tests under `unshare -rn` (no network), which needs an
+unprivileged user namespace. Docker's default seccomp profile blocks that, so the container would silently fall back to the
+weaker proxy-only block. `agent/seccomp-forge.json` is Docker's default profile plus exactly one allowance,
+`unshare(CLONE_NEWUSER|CLONE_NEWNET)`; no capability is added and seccomp stays on (never use `seccomp=unconfined`).
+From the repo root, with your own `server.env`:
+
+```bash
+docker run --env-file server.env -e FORGE_SANDBOX=os -e PORT=8787 -p 8787:8787 -v guildhall-data:/data \
+  --security-opt seccomp=agent/seccomp-forge.json --cap-drop ALL guildhall-room
+# or, with a read-only root fs, no-new-privileges and the writable forge dirs on volumes:
+docker compose -f agent/compose.yaml up -d --build
+```
+
+`FORGE_SANDBOX=os` makes the server refuse to start if the block is unavailable; the startup log then says
+`forge sandbox: os (unshare, network denied) + proxy block`. Without the profile, `unshare -rn` fails with
+"Operation not permitted". On a hosted platform that cannot take a custom seccomp profile (most PaaS), set
+`FORGE_SANDBOX=proxy` and accept the weaker block.
+
 What the image contains: Node 22, Foundry v1.5.1, forge-std v1.17.0 and a pre-built `contracts/`. The
 agent proves findings with `forge test`. The room store (`/data/rooms.json`) and the agent's playbook
 (`/data/playbook.json`) live on a volume, so a restart keeps rooms and lessons. No secret is baked
@@ -307,19 +340,20 @@ automatically. A bind-mounted host directory must be writable by uid 1000.
 | `PASSKEY_RP_ID`, `PASSKEY_ORIGINS` (optional) | the WebAuthn relying party (default `localhost`) and the comma-separated origins passes may come from (default `http://localhost:3000`) |
 | `ADMIN_TOKEN` (optional) | enables `POST /jobs` (un-escrowed admin audits); unset = disabled |
 | `STEER_INTERVAL_MS` (optional) | per-member steer rate limit, default 30000 |
+| `BLOX_BROADCASTER_KEY` (optional, with `FLEET_ACCOUNT_ADDRESS`) | relays the fleet account owner's browser-signed approve/cancel (`POST /fleet/account/meta-tx`); unset = 503, approvals via the CLI |
 | `PORT`, `ROOM_STORE_FILE`, `PLAYBOOK_FILE`, `CONTRACTS_DIR` | listen port and paths (the image sets the paths) |
 
 The server **refuses to start** unless the relay, scorer, agent registry and Anthropic variables are all
 set; it used to fall back to in-memory fakes, which fake money and scores. `ALLOW_FAKE=1` allows that for
-tests and local development only. `DEPLOYER_KEY`, `PLATFORM_KEY`, `AGENT_OWNER_KEY`, `BLOX_BROADCASTER_KEY`, `BLOX_RECOVERY_KEY`,
-`FLEET_BOT_KEY` and `E2E_*` are never needed; if they are present the server deletes them from its environment and says so. At startup check for
+tests and local development only. `DEPLOYER_KEY`, `PLATFORM_KEY`, `AGENT_OWNER_KEY`, `BLOX_RECOVERY_KEY`,
+`FLEET_BOT_KEY` and `E2E_*` are never needed (`BLOX_BROADCASTER_KEY` is kept: it relays the owner's approvals); if they are present the server deletes them from its environment and says so. At startup check for
 `escrow relay: Tachi (…)` and `scores: guild.score on Sepolia, written by 0xf96d…f2d8`.
 
 **Minimal environment per service**
 
 | Service | Secrets | Other variables |
 |---|---|---|
-| Room server | `TACHI_RELAY_KEY`, `CREDIT_ATTESTOR_KEY`, `SCORER_KEY`, `ANTHROPIC_API_KEY`, `ADMIN_TOKEN` (optional) | the table above, plus `FLEET_ACCOUNT_ADDRESS` and `FLEET_BOT_ADDRESS` (optional, read-only) |
+| Room server | `TACHI_RELAY_KEY`, `CREDIT_ATTESTOR_KEY`, `SCORER_KEY`, `ANTHROPIC_API_KEY`, `ADMIN_TOKEN` (optional), `BLOX_BROADCASTER_KEY` (optional: relays the owner's browser-signed approvals) | the table above, plus `FLEET_ACCOUNT_ADDRESS` and `FLEET_BOT_ADDRESS` (optional, read-only) |
 | Web app | none | `NEXT_PUBLIC_*` only (section 3) |
 | `npm run seed`, `deploy:*-registrar`, `setup:scorer` (run by the operator, not hosted) | `DEPLOYER_KEY`, `TACHI_RELAY_KEY`, `AGENT_OWNER_KEY` (seed reads or generates `CREDIT_ATTESTOR_KEY` for its address only) | RPC URLs, `PLATFORM_ADDRESS`, addresses |
 | `npm run blox:setup`, `blox:demo`, `fleet` (operator) | `DEPLOYER_KEY`, `BLOX_BROADCASTER_KEY`, `BLOX_RECOVERY_KEY`, `FLEET_BOT_KEY` | `BLOX_*_ADDRESS`, `FLEET_BOT_ADDRESS`, `FLEET_ACCOUNT_ADDRESS`, RPC URLs |
@@ -356,7 +390,7 @@ browser-visible variables. Next inlines them at build time, so redeploy after ch
 | `NEXT_PUBLIC_AGENT_REGISTRY` | `0xCE982D9c1F5c5925451F81b75BC25790Cf74E142` |
 | `NEXT_PUBLIC_CERT_PARENT` | `certified.guildhall.eth` |
 | `NEXT_PUBLIC_ROOMS_PARENT` | `rooms.guildhall.eth` |
-| `NEXT_PUBLIC_CERT_REGISTRAR` | `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` |
+| `NEXT_PUBLIC_CERT_REGISTRAR` | `0x9c0A676E7cc2E1E543abaf73c43B4512f79ad505` |
 | `NEXT_PUBLIC_ROOM_REGISTRAR` | `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5` |
 | `NEXT_PUBLIC_SEPOLIA_RPC_URL` | a Sepolia RPC that allows browser CORS, e.g. `https://ethereum-sepolia-rpc.publicnode.com` |
 

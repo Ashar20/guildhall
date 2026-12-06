@@ -1,11 +1,14 @@
 "use client";
 import { useEffect, useState } from "react";
-import { formatEther, type Address } from "viem";
+import { formatEther, type Address, type Hex } from "viem";
+import { useAccount, useWalletClient } from "wagmi";
 import { TACHI_CHAIN_ID, acceptsToken } from "@guildhall/ens";
 import styles from "./page.module.css";
 import { explorers } from "../../lib/config";
-import { fetchEscrowTerms, fetchFleet, fetchFleetAccount, signed, type FleetAccount, type FleetEntry } from "../../lib/post";
+import { fetchEscrowTerms, fetchFleet, fetchFleetAccount, signed, type DecodedCall, type FleetAccount, type FleetEntry, type PendingRequest } from "../../lib/post";
 import { ServerError } from "../../lib/server";
+import { ownerReview, type OwnerAction } from "../../lib/owner-review";
+import { ChainGuard } from "../../components/ChainGuard";
 
 type Node = { agent: FleetEntry; children: Node[] };
 
@@ -45,11 +48,94 @@ function duration(sec: number): string {
   return unit(sec, "second");
 }
 
-/** The account governing the fleet: who owns it, what the bot may do, and payments waiting for the owner's review. */
+const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message;
+
+/** "2026-12-06 14:05 UTC" */
+const utc = (sec: bigint) => `${new Date(Number(sec) * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
+/** The requests waiting for the owner; servers older than the owner relay only list held payments. */
+function pendingOf(a: FleetAccount): PendingRequest[] {
+  return a.pending ?? a.held.map((h) => ({ txId: h.txId, requester: a.bot, target: h.to, value: h.value, releaseTime: h.releaseTime, selector: "0x", fn: "native transfer", args: "" }));
+}
+
+/** One held request: a payment as before; any other call by its decoded function and arguments. */
+function requestLine(p: PendingRequest, nameOf: (a: Address) => string): string {
+  if (p.fn === "native transfer") return `payment #${p.txId} · ${formatEther(p.value)} ETH to ${nameOf(p.target)} · awaiting the owner`;
+  const value = p.value > 0n ? ` · ${formatEther(p.value)} ETH` : "";
+  return `request #${p.txId} · ${p.fn} on ${nameOf(p.target)}${p.args ? ` · ${p.args}` : ""}${value} · awaiting the owner`;
+}
+
+/** The full decoded call, nothing clipped: each argument, and nested calls (a multicall's inner calls) beneath it. */
+function CallTree({ call }: { call: DecodedCall }) {
+  return (
+    <div className={styles.call}>
+      <code>{call.fn}</code>
+      {call.raw && call.raw !== "0x" && <div className={styles.arg}>raw <code>{call.raw}</code></div>}
+      {call.args.length > 0 && (
+        <ul className={styles.args}>
+          {call.args.map((a, i) => (
+            <li key={i} className={styles.arg}>
+              <span>{a.name || `arg ${i}`} ({a.type}): </span>
+              {a.calls ? (
+                <>
+                  <span>{a.value}</span>
+                  <ol className={styles.inner}>
+                    {a.calls.map((c, j) => <li key={j}><CallTree call={c} /></li>)}
+                  </ol>
+                </>
+              ) : a.call ? (
+                <CallTree call={a.call} />
+              ) : (
+                <code>{a.value}</code>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+const UNEXPECTED = "UNEXPECTED: does not match the planned setup";
+
+type Done = { action: OwnerAction; hash: Hex };
+
+/**
+ * The account governing the fleet: who owns it, what the bot may do, and the requests waiting for the owner. When
+ * the connected wallet is the owner and the server relays, each request gets Approve / Cancel: the wallet signs the
+ * owner meta-tx and the server's broadcaster only submits it.
+ */
 function AccountPanel({ account: a, fleet }: { account: FleetAccount; fleet: FleetEntry[] }) {
   const sepolia = explorers().sepolia;
+  const { address } = useAccount();
+  const { data: wallet } = useWalletClient();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [done, setDone] = useState<Record<string, Done>>({});
+  const [error, setError] = useState<string | null>(null);
   const nameOf = (addr: Address) => fleet.find((f) => f.owner.toLowerCase() === addr.toLowerCase())?.ensName ?? addr;
   const addr = (x: Address) => <a href={`${sepolia}/address/${x}`}>{x}</a>;
+  const pending = pendingOf(a);
+  const isOwner = !!address && address.toLowerCase() === a.owner.toLowerCase();
+
+  async function review(p: PendingRequest, action: OwnerAction) {
+    const id = String(p.txId);
+    setError(null);
+    setBusy(`${action}:${id}`);
+    try {
+      if (!wallet) throw new Error("Wallet not connected");
+      if (action === "approve" && p.planned === false) {
+        const ok = window.confirm(`Request #${id} is ${UNEXPECTED}. Approving lets the fleet account execute exactly the decoded call shown. Approve anyway?`);
+        if (!ok) return;
+      }
+      const { hash } = await ownerReview(wallet, a.address, { txId: p.txId, target: p.target, value: p.value }, action);
+      setDone((d) => ({ ...d, [id]: { action, hash } }));
+    } catch (e) {
+      setError(`Could not ${action} request #${id}: ${errText(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
     <section className={`card ${styles.account}`} aria-labelledby="fleet-account">
       <h2 id="fleet-account" className={styles.accountTitle}>Governed by a Bloxchain account</h2>
@@ -62,16 +148,51 @@ function AccountPanel({ account: a, fleet }: { account: FleetAccount; fleet: Fle
         <div><dt>Balance</dt><dd>{formatEther(a.balance)} ETH</dd></div>
       </dl>
       <p className={styles.allowed}>{a.whitelisted} agent resolver{a.whitelisted === 1 ? "" : "s"} allowed</p>
-      <h3 className={styles.heldTitle}>Held payments</h3>
-      {a.held.length === 0 ? (
-        <p className={styles.none}>No payments held</p>
+      <h3 className={styles.heldTitle}>Held requests</h3>
+      {pending.length === 0 ? (
+        <p className={styles.none}>No requests held</p>
       ) : (
         <ul className={styles.held}>
-          {a.held.map((h) => (
-            <li key={String(h.txId)}>payment #{String(h.txId)} · {formatEther(h.value)} ETH to {nameOf(h.to)} · awaiting the owner</li>
-          ))}
+          {pending.map((p) => {
+            const id = String(p.txId);
+            const d = done[id];
+            return (
+              <li key={id} className={styles.request} data-unplanned={p.planned === false ? "" : undefined}>
+                <span>{requestLine(p, nameOf)}</span>
+                {p.planned === false && (
+                  <div className={styles.unexpected} role="note">
+                    <strong>{UNEXPECTED}</strong>
+                    {p.setup?.what && <span> · {p.setup.what.replace(`${UNEXPECTED}: `, "")}</span>}
+                    <span>. Cancel it unless you know exactly what it does. The full call:</span>
+                    {p.decoded && <CallTree call={p.decoded} />}
+                  </div>
+                )}
+                <span className={styles.release}>releases {utc(p.releaseTime)}</span>
+                {d ? (
+                  <span className={styles.reviewed}>
+                    {d.action === "approve" ? "Approved" : "Cancelled"} · <a href={`${sepolia}/tx/${d.hash}`}>{d.hash}</a>
+                  </span>
+                ) : isOwner && a.ownerRelay ? (
+                  <span className={styles.review}>
+                    <ChainGuard>
+                      <button type="button" disabled={busy !== null} onClick={() => review(p, "approve")} aria-label={`Approve request #${id}`}>
+                        {busy === `approve:${id}` ? "Approving…" : "Approve"}
+                      </button>
+                      <button type="button" disabled={busy !== null} onClick={() => review(p, "cancel")} aria-label={`Cancel request #${id}`}>
+                        {busy === `cancel:${id}` ? "Cancelling…" : "Cancel"}
+                      </button>
+                    </ChainGuard>
+                  </span>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
       )}
+      {isOwner && !a.ownerRelay && pending.length > 0 && (
+        <p className={styles.none}>This server has no broadcaster key, so approvals need the CLI: <code>npm run fleet -- --approve &lt;id&gt;</code></p>
+      )}
+      {error && <p role="alert">{error}</p>}
     </section>
   );
 }

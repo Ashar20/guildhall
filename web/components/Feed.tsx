@@ -5,6 +5,9 @@ import { starsForScore } from "../lib/room-actions";
 import { tachiRegistryUrl } from "../lib/stats";
 import styles from "./Feed.module.css";
 
+/** A UTC minute, e.g. 2026-12-06 14:30 UTC: fixed, so a feed reads the same for everyone. */
+const utc = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
 /** One line per event; null for events that aren't feed items (presence, lead offers). */
 function line(e: ServerEvent): ReactNode | null {
   switch (e.type) {
@@ -30,6 +33,8 @@ function line(e: ServerEvent): ReactNode | null {
     case "member.approved": return <>{e.member} approved</>;
     case "apply.declined": return <>{e.certName}'s request was declined</>;
     case "device.revoked": return <>{e.by} stopped steering from {e.device}: the device was removed</>;
+    case "device.added": return <>{e.by} added a device {e.device}{e.activeFrom !== undefined && <>; it can steer from {utc(e.activeFrom)}</>}</>;
+    case "device.removed": return <>{e.by} removed the device {e.device}</>;
     case "lead.invited": return <>Lead invited: <Identity address={e.lead} /></>;
     case "job.funded": return <>Escrow funded (job {e.jobId})</>;
     case "steer.credited": return <>{e.certName} credited {e.points} point{e.points === 1 ? "" : "s"}</>;
@@ -78,7 +83,7 @@ function who(type: ServerEvent["type"]): string {
 function tone(type: ServerEvent["type"]): string | undefined {
   switch (type) {
     case "finding.proven": return "proven";
-    case "agent.error": case "error": case "relay.failed": case "score.failed": case "control.rejected": case "steer.blocked": case "job.rejected": case "device.revoked": return "alert";
+    case "agent.error": case "error": case "relay.failed": case "score.failed": case "control.rejected": case "steer.blocked": case "job.rejected": case "device.revoked": case "device.removed": return "alert";
     case "agent.thinking": case "finding.unproven": case "steer.unverified": case "apply.received": case "apply.declined": return "quiet";
     case "agent.testing": return "test";
     case "steer.received": return "steer";

@@ -200,6 +200,10 @@ export type ServerEvent =
   | E<"apply.declined", { certName: string; wallet: Address; by: Address }>
   /** A device's session ended because DeviceKeeper removed the device (or the re-check found it gone). */
   | E<"device.revoked", { by: string; device: string; reason: string }>
+  /** DeviceKeeper added a device to the cert name (ms: addedAt = block time; activeFrom = when it can start a session, absent: no delay). */
+  | E<"device.added", { by: string; device: string; addedAt: number; activeFrom?: number }>
+  /** DeviceKeeper removed a device from the cert name (ms: removedAt = block time). */
+  | E<"device.removed", { by: string; device: string; removedAt: number }>
   // Escrow (relayed). relay.failed changes no state: the same signed message can be retried.
   | E<"lead.invited", { lead: Address; client: Address }>
   /** reconciled: our tx reverted but the job exists (someone submitted the signed call first). */

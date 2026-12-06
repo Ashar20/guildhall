@@ -1,0 +1,7 @@
+.page { max-width: 44rem; }
+.form { max-width: 36rem; }
+.wallet { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); font-size: var(--step--1); color: var(--lichen); }
+.standing { margin: 0; color: var(--lichen); }
+.done { max-width: 36rem; display: flex; flex-direction: column; gap: var(--s-3); }
+.done p { margin: 0; }
+.link { font: 400 var(--step--1) / 1.4 var(--font-mono); }

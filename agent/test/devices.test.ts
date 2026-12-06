@@ -18,7 +18,7 @@ import {
 } from "@guildhall/steer";
 import { splitDeviceName, type DeviceRecord } from "@guildhall/ens";
 import { createStore, type Store } from "../src/store.js";
-import { createRoomServer, deviceDeps, deviceKeeperWatcher, type AgentRunner, type DeviceKeeperEvent } from "../src/room-server.js";
+import { createRoomServer, deviceDeps, deviceKeeperWatcher, deviceLogProcessor, type AgentRunner, type DeviceKeeperEvent, type DeviceKeeperLog } from "../src/room-server.js";
 import type { Lesson } from "../src/playbook.js";
 
 const CHAIN = 11155111;
@@ -148,6 +148,7 @@ function devicePass(
 
 let ens: ReturnType<typeof fakeEns>;
 let store: Store;
+let storeFile: string;
 let srv: ReturnType<typeof createRoomServer>;
 let port: number;
 let lessons: number;
@@ -176,10 +177,12 @@ function fakeDeviceEvents() {
 }
 let deviceEvents: ReturnType<typeof fakeDeviceEvents> | undefined;
 
-async function start(withDevices: boolean | typeof devices = true) {
+/** Delays are off by default so the older tests pass at once; the delay tests turn them on. */
+async function start(withDevices: boolean | typeof devices = true, delays: { activation?: number; cooldown?: number } = {}) {
   const dep = withDevices === true ? devices : withDevices || undefined;
   srv = createRoomServer({
     ens: ens.c, store, agent, now: () => clock, steerIntervalMs: 0, ...(dep ? { devices: dep } : {}),
+    deviceActivationDelayS: delays.activation ?? 0, deviceRemovalCooldownS: delays.cooldown ?? 0,
     ...(deviceEvents ? { deviceEvents: deviceEvents.source } : {}),
   });
   port = await srv.listen(0);
@@ -188,7 +191,8 @@ async function start(withDevices: boolean | typeof devices = true) {
 beforeEach(async () => {
   clock = 1_800_000_000_000;
   ens = fakeEns();
-  store = createStore(path.join(await mkdtemp(path.join(tmpdir(), "devices-")), "rooms.json"));
+  storeFile = path.join(await mkdtemp(path.join(tmpdir(), "devices-")), "rooms.json");
+  store = createStore(storeFile);
   Object.assign(store.room(ROOM), { jobId: "1", target: TARGET, client: client.address });
   certify(alice, CERT);
   certify(bob, BOB_CERT);
@@ -596,7 +600,7 @@ test("the watcher is unsubscribed when the server closes; without devices it is 
   assert.equal(deviceEvents.listener, undefined);
 });
 
-test("deviceKeeperWatcher polls DeviceKeeper's events every 4 s and maps DeviceAdded/DeviceRemoved logs", () => {
+test("deviceKeeperWatcher polls DeviceKeeper's events every 4 s and maps DeviceAdded/DeviceRemoved logs", async () => {
   const KEEPER: Address = "0x00000000000000000000000000000000000000d7";
   let opts: { address: Address; poll: boolean; pollingInterval: number; onLogs: (logs: unknown[]) => void } | undefined;
   let stopped = false;
@@ -609,6 +613,7 @@ test("deviceKeeperWatcher polls DeviceKeeper's events every 4 s and maps DeviceA
     { eventName: "DeviceRemoved", args: { certLabel: "alice", deviceLabel: "phone", owner: alice.address } },
     { eventName: "Other", args: {} },
   ]);
+  await new Promise((r) => setTimeout(r, 0)); // batches run through a queue
   assert.deepEqual(got, [
     { kind: "added", certLabel: "alice", deviceLabel: "laptop", owner: alice.address },
     { kind: "removed", certLabel: "alice", deviceLabel: "phone", owner: alice.address },
@@ -706,7 +711,35 @@ test("after DeviceAdded a lagging RPC that still lists no device can't reopen th
   w.ws.close();
 });
 
-test("deviceKeeperWatcher: a throwing handler is logged and the next log still goes out; RPC errors are logged", () => {
+test("deviceKeeperWatcher stamps events with their block's time, and without it when the block can't be read", async () => {
+  let opts: { onLogs: (logs: unknown[]) => void } | undefined;
+  const client = {
+    watchContractEvent: (o: typeof opts) => { opts = o; return () => {}; },
+    getBlock: async ({ blockNumber }: { blockNumber: bigint }) => {
+      if (blockNumber === 9n) throw new Error("no block");
+      return { timestamp: 1_700_000_000n + blockNumber };
+    },
+  } as unknown as PublicClient;
+  const got: DeviceKeeperEvent[] = [];
+  const logger = console.error;
+  console.error = () => {};
+  try {
+    deviceKeeperWatcher(client, "0x00000000000000000000000000000000000000d7")((e) => got.push(e));
+    opts!.onLogs([
+      { eventName: "DeviceAdded", blockNumber: 5n, args: { certLabel: "alice", deviceLabel: "laptop", owner: alice.address } },
+      { eventName: "DeviceRemoved", blockNumber: 9n, args: { certLabel: "alice", deviceLabel: "laptop", owner: alice.address } },
+    ]);
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    console.error = logger;
+  }
+  assert.deepEqual(got, [
+    { kind: "added", certLabel: "alice", deviceLabel: "laptop", owner: alice.address, at: 1_700_000_005_000 },
+    { kind: "removed", certLabel: "alice", deviceLabel: "laptop", owner: alice.address },
+  ]);
+});
+
+test("deviceKeeperWatcher: a throwing handler is logged and the next log still goes out; RPC errors are logged", async () => {
   let opts: { onLogs: (logs: unknown[]) => void; onError: (e: Error) => void } | undefined;
   const client = { watchContractEvent: (o: typeof opts) => { opts = o; return () => {}; } } as unknown as PublicClient;
   const logged: unknown[] = [];
@@ -723,10 +756,182 @@ test("deviceKeeperWatcher: a throwing handler is logged and the next log still g
       { eventName: "DeviceRemoved", args: { certLabel: "alice", deviceLabel: "phone", owner: alice.address } },
     ]);
     opts!.onError(new Error("filter not found"));
+    await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(got, ["phone"]);
     assert.match(String(logged.join("\n")), /device event handler failed: Error: boom/);
     assert.match(String(logged.join("\n")), /DeviceKeeper watch failed: Error: filter not found/);
   } finally {
     console.error = orig;
   }
+});
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const evt = (kind: "added" | "removed", at?: number, deviceLabel = "laptop"): DeviceKeeperEvent =>
+  ({ kind, certLabel: "alice", deviceLabel, owner: alice.address, ...(at !== undefined ? { at } : {}) });
+
+/** Closes the server (saving the store), reloads the store from its file and starts again with the delays on and a fresh event source. */
+async function restart(delays: { activation?: number; cooldown?: number }) {
+  await srv.close();
+  store = createStore(storeFile);
+  await store.load(clock);
+  deviceEvents = fakeDeviceEvents();
+  await start(true, delays);
+}
+
+test("the last device's removal refuses the wallet's steers for the cooldown, with both times in the message; other devices keep it off", async () => {
+  await restart({ cooldown: 86_400 });
+  const removedAt = clock - 5_000;
+  records.delete(DEVICE);
+  deviceEvents!.fire(evt("removed", removedAt));
+  const w = await connect(port);
+  w.send(await walletSteer(alice, "wallet steer", CERT));
+  const b = await w.next("steer.blocked");
+  assert.equal(b.reason, `devices were removed from ${CERT} at ${iso(removedAt)}; wallet steering resumes after ${iso(removedAt + 86_400_000)}`);
+  clock += 86_400_000;
+  w.send(await walletSteer(alice, "after the cooldown", CERT));
+  assert.equal((await w.next("steer.received")).by, CERT);
+  w.ws.close();
+});
+
+test("removing one of two devices starts no cooldown for a cert that gets nothing else back: wallet steers stay refused for having a device", async () => {
+  await restart({ cooldown: 86_400 });
+  records.set(PHONE, record(PHONE_PASSKEY));
+  records.delete(DEVICE);
+  deviceEvents!.fire(evt("removed", clock));
+  const w = await connect(port);
+  w.send(await walletSteer(alice, "wallet steer", CERT));
+  assert.match(String((await w.next("steer.blocked")).reason), /steers from a device/);
+  w.ws.close();
+});
+
+test("the cooldown comes from the event's block time (or now) and survives a restart", async () => {
+  await restart({ cooldown: 3600 });
+  records.delete(DEVICE);
+  deviceEvents!.fire(evt("removed")); // no block time: now
+  const removedAt = clock;
+  await restart({ cooldown: 3600 });
+  const w = await connect(port);
+  clock += 1000;
+  w.send(await walletSteer(alice, "wallet steer", CERT));
+  assert.match(String((await w.next("steer.blocked")).reason), new RegExp(`removed from ${CERT} at ${iso(removedAt)}`));
+  w.ws.close();
+});
+
+test("a device the 60 s re-check finds gone starts the cooldown too", async () => {
+  await restart({ cooldown: 3600 });
+  const w = await connect(port);
+  w.send(devicePass(SESSION));
+  await w.next("device.active");
+  records.delete(DEVICE);
+  clock += 61_000;
+  w.send(sessionSteer(SESSION, "after the re-check"));
+  assert.match(String((await w.next("steer.blocked")).reason), /device revoked/);
+  w.send(await walletSteer(alice, "wallet steer", CERT));
+  assert.match(String((await w.next("steer.blocked")).reason), new RegExp(`removed from ${CERT} at ${iso(clock)}; wallet steering resumes after ${iso(clock + 3_600_000)}`));
+  w.ws.close();
+});
+
+test("a new device can't start a session until the activation delay after its DeviceAdded block time", async () => {
+  await restart({ activation: 900 });
+  const addedAt = clock - 100_000;
+  deviceEvents!.fire(evt("added", addedAt));
+  const w = await connect(port);
+  w.send(devicePass(SESSION));
+  const b = await w.next("device.blocked");
+  assert.equal(b.reason, `this device was added at ${iso(addedAt)}; it can steer from ${iso(addedAt + 900_000)}`);
+  clock = addedAt + 900_000;
+  w.send(devicePass(SESSION));
+  assert.equal((await w.next("device.active")).device, DEVICE);
+  w.ws.close();
+});
+
+test("without a DeviceAdded event the delay counts from the server's first sight of the device, persisted across a restart", async () => {
+  await restart({ activation: 900 });
+  const w = await connect(port);
+  const first = clock;
+  w.send(devicePass(SESSION));
+  assert.equal((await w.next("device.blocked")).reason, `this device was added at ${iso(first)}; it can steer from ${iso(first + 900_000)}`);
+  w.ws.close();
+  await restart({ activation: 900 });
+  clock += 899_000;
+  const w2 = await connect(port);
+  w2.send(devicePass(SESSION));
+  assert.match(String((await w2.next("device.blocked")).reason), new RegExp(`added at ${iso(first)}`));
+  clock += 2_000;
+  w2.send(devicePass(SESSION));
+  await w2.next("device.active");
+  w2.ws.close();
+});
+
+test("device.added and device.removed reach the rooms where the cert is an approved member or has steered, and stay in history", async () => {
+  await restart({ activation: 600 });
+  const OTHER = "other.rooms.guildhall.eth";
+  const STRANGER = "stranger.rooms.guildhall.eth";
+  store.room(OTHER).applications.push({ certName: CERT, wallet: alice.address, at: clock, status: "approved" });
+  store.room(STRANGER).applications.push({ certName: CERT, wallet: alice.address, at: clock, status: "pending" });
+  store.room(ROOM).history.push({ type: "steer.received", at: clock, by: CERT, text: "earlier" });
+  const w = await connect(port);
+  deviceEvents!.fire(evt("added", clock, "tablet"));
+  const added = await w.next("device.added");
+  assert.deepEqual([added.by, added.device, added.addedAt, added.activeFrom], [CERT, `tablet.${CERT}`, clock, clock + 600_000]);
+  deviceEvents!.fire(evt("removed", clock + 5, "tablet"));
+  const removed = await w.next("device.removed");
+  assert.deepEqual([removed.by, removed.device, removed.removedAt], [CERT, `tablet.${CERT}`, clock + 5]);
+  assert.deepEqual(store.room(ROOM).history.filter((e) => e.type.startsWith("device.")).map((e) => e.type), ["device.added", "device.removed"]);
+  assert.deepEqual(store.room(OTHER).history.map((e) => e.type), ["device.added", "device.removed"]);
+  assert.deepEqual(store.room(STRANGER).history.map((e) => e.type), []);
+  w.ws.close();
+});
+
+test("a device re-added under the same label with another passkey (events missed) gets a fresh activation delay", async () => {
+  await restart({ activation: 900 });
+  const addedAt = clock - 2_000_000; // long past the delay
+  deviceEvents!.fire(evt("added", addedAt));
+  await new Promise((r) => setTimeout(r, 0)); // the add's device read stamps the passkey
+  const w = await connect(port);
+  w.send(devicePass(SESSION));
+  assert.equal((await w.next("device.active")).device, DEVICE);
+  // removed and re-added with an attacker's passkey; neither event reached the server
+  records.set(DEVICE, record(scriptedAuthenticator(PHONE_PASSKEY, { rpId: RP_ID, origin: ORIGIN }).publicKey));
+  w.send(devicePass(SESSION2, {}, { key: PHONE_PASSKEY }));
+  assert.equal((await w.next("device.blocked")).reason, `this device was added at ${iso(clock)}; it can steer from ${iso(clock + 900_000)}`);
+  w.ws.close();
+});
+
+test("a re-add event for the same label stamps the new passkey with its own block time, not the old one", async () => {
+  await restart({ activation: 900 });
+  deviceEvents!.fire(evt("added", clock - 2_000_000));
+  await new Promise((r) => setTimeout(r, 0));
+  records.set(DEVICE, record(scriptedAuthenticator(PHONE_PASSKEY, { rpId: RP_ID, origin: ORIGIN }).publicKey));
+  deviceEvents!.fire(evt("removed", clock - 20_000));
+  const readded = clock - 10_000;
+  deviceEvents!.fire(evt("added", readded));
+  await new Promise((r) => setTimeout(r, 0));
+  const w = await connect(port);
+  w.send(devicePass(SESSION2, {}, { key: PHONE_PASSKEY }));
+  assert.equal((await w.next("device.blocked")).reason, `this device was added at ${iso(readded)}; it can steer from ${iso(readded + 900_000)}`);
+  w.ws.close();
+});
+
+test("DeviceKeeper logs are processed in chain order across polls: a slow block read holds the next batch back; replays are skipped", async () => {
+  let releaseBlock5!: () => void;
+  const block5 = new Promise<void>((r) => { releaseBlock5 = r; });
+  const got: string[] = [];
+  const p = deviceLogProcessor(async (n) => {
+    if (n === 5n) await block5;
+    return Number(n) * 1000;
+  }, (e) => got.push(`${e.kind} ${e.deviceLabel} @${e.at}`));
+  const log = (eventName: string, deviceLabel: string, blockNumber: bigint, logIndex: number): DeviceKeeperLog =>
+    ({ eventName, blockNumber, logIndex, args: { certLabel: "alice", deviceLabel, owner: alice.address } });
+  p.push([log("DeviceAdded", "laptop", 5n, 0)]); // its block read is slow
+  p.push([log("DeviceRemoved", "laptop", 6n, 3), log("DeviceAdded", "phone", 6n, 1)]); // out of order within the batch
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(got, [], "the second poll waits for the first");
+  releaseBlock5();
+  await p.idle();
+  assert.deepEqual(got, ["added laptop @5000", "added phone @6000", "removed laptop @6000"]);
+  // a re-delivered or older log is skipped; a later one goes out
+  p.push([log("DeviceAdded", "laptop", 5n, 0), log("DeviceAdded", "phone", 6n, 1), log("DeviceAdded", "tablet", 6n, 4)]);
+  await p.idle();
+  assert.deepEqual(got.slice(3), ["added tablet @6000"]);
 });

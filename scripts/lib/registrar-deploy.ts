@@ -121,7 +121,7 @@ const registrarViews = [
 ] as const;
 
 /**
- * Deploy `contract` (constructor(registry, resolver, parentDns)) unless `envKeys[0]` already names one
+ * Deploy `contract` (constructor(registry, resolver, parentDns, ...extraArgs)) unless `envKeys[0]` already names one
  * with the same registry/resolver/parent, then grant it ROLE_REGISTRAR on `registry` and
  * `resolverRoles` on `resolver`. The address goes into .env (under every `envKeys`) right after the
  * deploy, so a later crash can't cause a second deploy (each grantee takes one of the 15 EAC slots).
@@ -135,8 +135,10 @@ export async function deployRegistrar(
     resolver: Address;
     parent: string;
     resolverRoles: bigint;
-    /** A view only the current version has (an older deployment at envKeys[0] then counts as not deployed). */
+    /** A view only the current version has (an older deployment at envKeys[0] then counts as not deployed). Any return type. */
     requireView?: string;
+    /** Constructor arguments after (registry, resolver, parentDns), e.g. CertRegistrar's vouch rules. */
+    extraArgs?: readonly unknown[];
     /** Runs after deploy/reuse and before any role is granted (e.g. preload + seal while nobody can register yet). */
     beforeGrant?: (registrar: Address) => Promise<void>;
   },
@@ -149,7 +151,8 @@ export async function deployRegistrar(
   const matches = async (addr: Address) => {
     if (!(await pub.getCode({ address: addr }))) return false;
     if (o.requireView) {
-      const abi = [{ type: "function", name: o.requireView, stateMutability: "view", inputs: [], outputs: [{ type: "bool" }] }] as const;
+      // no outputs: only whether the call succeeds matters (a deployment without the view reverts)
+      const abi = [{ type: "function", name: o.requireView, stateMutability: "view", inputs: [], outputs: [] }] as const;
       try { await pub.readContract({ address: addr, abi, functionName: o.requireView }); } catch { return false; }
     }
     const [reg, res, dns] = await Promise.all(registrarViews.map((f) => pub.readContract({ address: addr, abi: registrarViews, functionName: f.name })));
@@ -164,7 +167,7 @@ export async function deployRegistrar(
   } else {
     execFileSync("forge", ["build"], { cwd: path.join(ROOT, "contracts"), stdio: "inherit" });
     const artifact = JSON.parse(readFileSync(path.join(ROOT, `contracts/out/${o.contract}.sol/${o.contract}.json`), "utf8"));
-    const hash = await wallet.deployContract({ abi: artifact.abi, bytecode: artifact.bytecode.object as Hex, args: [o.registry, o.resolver, parentDns] });
+    const hash = await wallet.deployContract({ abi: artifact.abi, bytecode: artifact.bytecode.object as Hex, args: [o.registry, o.resolver, parentDns, ...(o.extraArgs ?? [])] });
     const r = await pub.waitForTransactionReceipt({ hash });
     if (r.status !== "success" || !r.contractAddress) throw new Error(`deploy reverted (${hash})`);
     registrar = getAddress(r.contractAddress);

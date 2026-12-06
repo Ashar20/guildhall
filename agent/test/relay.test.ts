@@ -1679,6 +1679,7 @@ const ACCOUNT_VIEW: FleetAccountView = {
   address: "0x20E5e5a149cB6cae7AC714a313ed16E1D70E264f", owner: agentOwner, broadcasters: [rando.address],
   bot: lead.address, timeLockSec: 86_400, balance: 5_000_000_000_000_000n, whitelisted: 2,
   held: [{ txId: 7n, to: rando.address, value: 2_000_000_000_000_000n, releaseTime: 1_800_000_000n }],
+  pending: [], ownerRelay: false,
 };
 
 test("GET /fleet/account answers the view with bigints as 123n and caches it for 30 s", async () => {
@@ -1702,6 +1703,14 @@ test("GET /fleet/account answers 404 without a fleet account, and /fleet is unaf
   assert.equal(r.status, 404);
   assert.deepEqual(await r.json(), { error: "no fleet account configured" });
   assert.equal((await get("/fleet")).status, 200);
+});
+
+test("POST /fleet/account/meta-tx[/prepare] answer 503 (use the CLI) when no owner relay is configured", async () => {
+  for (const path of ["/fleet/account/meta-tx", "/fleet/account/meta-tx/prepare"]) {
+    const r = await fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", body: "{}" });
+    assert.equal(r.status, 503);
+    assert.match(((await r.json()) as { error: string }).error, /npm run fleet -- --approve/);
+  }
 });
 
 test("GET /fleet/account answers 502 when the read fails, and /fleet is unaffected", async () => {

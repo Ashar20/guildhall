@@ -36,7 +36,10 @@
  *                                 fails or takes over 1 s gives status "unknown" with null fields; teachers come from disk.
  *                                 [] without a registry; 502 when the registry read fails.
  *   GET  /fleet/account           the Bloxchain account governing the fleet: { address, owner, broadcasters, bot, timeLockSec,
- *                                 balance, whitelisted, held[] }, cached 30 s; 404 without deps.fleetAccount, 502 when the read fails.
+ *                                 balance, whitelisted, held[], pending[], ownerRelay }, cached 30 s; 404 without deps.fleetAccount, 502 when the read fails.
+ *                                 Each pending[] entry has `planned` (exactly the setup step the fleet files for a known child, or
+ *                                 a native transfer), `decoded` (the full call, inner calls decoded) and `setup` (ENS stage, child).
+ *   POST /fleet/account/meta-tx[/prepare]  the owner's browser-signed approve/cancel, checked and relayed (agent/src/owner-relay.ts).
  *   GET  /escrow/terms           { token, platformBps, steererBps }: GuildEscrow's immutable terms (503 without a relay)
  *   GET  /stats                   read-only landing numbers over posted rooms: { rooms, open, paidOut, steerers,
  *                                 proven, credited, agents, lastRun? }; lastRun = the latest paid-out job with
@@ -111,6 +114,16 @@
  * "device revoked: <device> is no longer a device of <cert>". A revocation found by the 60 s re-check takes the same
  * path (also broadcasts device.revoked). The re-check stays as the fallback for missed events and RPC hiccups.
  *
+ * Two delays shape who can steer, so a stolen wallet or an injected key can't switch devices quietly. Removal
+ * cooldown: when a cert name's last device is removed (DeviceRemoved, else the re-check finding it gone) its wallet
+ * steers stay refused until deps.deviceRemovalCooldownS (DEVICE_REMOVAL_COOLDOWN_S, default 86400) after the
+ * removal; the removal time is persisted. Activation delay: a device can't start a session until
+ * deps.deviceActivationDelayS (DEVICE_ACTIVATION_DELAY_S, default 900) after it was added: the DeviceAdded block
+ * time, else the time the server first saw the device, per passkey (a re-added device with a new passkey starts over;
+ * persisted). Both refusals name their times. DeviceAdded and
+ * DeviceRemoved are also broadcast as device.added / device.removed to every room where the cert name is an
+ * approved member or has steered (room history, so late joiners catch up).
+ *
  * Credits: a credit names a `finding.proven` (its id) that came from that steerer's steer in the
  * current job, was not already proven by the agent on its own (findings.ts), and was not credited
  * before. Credited finding ids are persisted with the room. The lead's Credit signs findingIdHash(id);
@@ -129,6 +142,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient } from "viem";
 import { namehash, normalize } from "viem/ens";
 import type { FleetAccountView } from "./fleet-account.js";
+import { isOwnerRelayPath, ownerRelayRoute, type OwnerRelay } from "./owner-relay.js";
 import { CERT_PARENT, TACHI_CHAIN_ID, acceptsToken, canApproveMembers, deviceKeeperAbi, agentRegistrationKey, cached, readTextFrom, isMember, readAgentProfile, type AgentProfile, meets, memberName, nameOwner, readCertification, readRoom, roleIn, splitDeviceName, type DeviceRecord, type RoomRules } from "@guildhall/ens";
 import {
   MAX_FEEDBACK_URI,
@@ -215,6 +229,8 @@ export type RoomServerDeps = {
   registrationRecord?: (ensName: string, agentId: bigint, resolver: Address | null) => Promise<string>;
   /** The fleet's Bloxchain account (agent/src/fleet-account.ts). Absent: GET /fleet/account is 404. Cached 30 s. */
   fleetAccount?: () => Promise<FleetAccountView>;
+  /** POST /fleet/account/meta-tx[/prepare]: relays the owner's browser-signed approve/cancel (agent/src/owner-relay.ts). Absent: 503. */
+  ownerRelay?: OwnerRelay;
   /** Bearer token for POST /jobs. Absent or empty: the route is disabled (404). */
   adminToken?: string;
   /** Minimum time between two steers of one member in one room. Default 30 s. */
@@ -237,36 +253,90 @@ export type RoomServerDeps = {
    * deps.devices; unsubscribed on close. Absent: device changes are seen by the 60 s re-check and list cache only.
    */
   deviceEvents?: DeviceEventSource;
+  /** Seconds after a device is added before it can start a session. Default 900 (DEVICE_ACTIVATION_DELAY_S); 0 = no delay. */
+  deviceActivationDelayS?: number;
+  /** Seconds after a cert name's last device is removed during which its wallet steers stay refused. Default 86400 (DEVICE_REMOVAL_COOLDOWN_S); 0 = none. */
+  deviceRemovalCooldownS?: number;
 };
 
-/** A DeviceKeeper event: `certLabel` is the cert name's label (`<certLabel>.CERT_PARENT`), `owner` the cert holder who sent it. */
-export type DeviceKeeperEvent = { kind: "added" | "removed"; certLabel: string; deviceLabel: string; owner: Address };
+export const DEVICE_ACTIVATION_DELAY_S = 900;
+export const DEVICE_REMOVAL_COOLDOWN_S = 86_400;
+
+/**
+ * A DeviceKeeper event: `certLabel` is the cert name's label (`<certLabel>.CERT_PARENT`), `owner` the cert holder who
+ * sent it, `at` the event's block time in ms (absent when the block couldn't be read).
+ */
+export type DeviceKeeperEvent = { kind: "added" | "removed"; certLabel: string; deviceLabel: string; owner: Address; at?: number };
 /** Subscribes `on` to DeviceKeeper events; returns the unsubscribe. */
 export type DeviceEventSource = (on: (e: DeviceKeeperEvent) => void) => () => void;
 
-/** DeviceKeeper's events on Sepolia through viem's watchContractEvent (polling, every `pollingIntervalMs`). */
+/** A DeviceKeeper log as viem's watchContractEvent delivers it (the fields used here). */
+export type DeviceKeeperLog = {
+  eventName?: string;
+  args?: { certLabel?: string; deviceLabel?: string; owner?: Address };
+  blockNumber?: bigint | null;
+  logIndex?: number | null;
+};
+
+/**
+ * Turns batches of DeviceKeeper logs into events, strictly in chain order: batches run one after another through one
+ * queue (a slow block-time read for batch N holds batch N+1 back), logs are sorted by (block, logIndex) within a
+ * batch, and a cursor of the last processed (block, logIndex) skips anything at or before it (a re-delivered or
+ * out-of-order log). Returns `push` (feed a batch) and `idle` (resolves once every pushed batch is processed).
+ */
+export function deviceLogProcessor(blockTime: (blockNumber: bigint) => Promise<number>, on: (e: DeviceKeeperEvent) => void) {
+  let queue: Promise<void> = Promise.resolve();
+  let cursor: { block: bigint; index: number } | undefined;
+  const after = (b: bigint, i: number) => !cursor || b > cursor.block || (b === cursor.block && i > cursor.index);
+  async function run(logs: DeviceKeeperLog[]) {
+    const sorted = [...logs].sort((x, y) => {
+      const bx = x.blockNumber ?? -1n, by = y.blockNumber ?? -1n;
+      return bx !== by ? (bx < by ? -1 : 1) : (x.logIndex ?? 0) - (y.logIndex ?? 0);
+    });
+    for (const log of sorted) {
+      const { eventName, args, blockNumber, logIndex } = log;
+      const positioned = blockNumber != null && logIndex != null;
+      if (positioned && !after(blockNumber, logIndex)) continue;
+      if (positioned) cursor = { block: blockNumber, index: logIndex };
+      if (eventName !== "DeviceAdded" && eventName !== "DeviceRemoved") continue;
+      if (!args?.certLabel || !args.deviceLabel || !args.owner) continue;
+      let at: number | undefined;
+      if (blockNumber != null) {
+        try {
+          at = await blockTime(blockNumber);
+        } catch (e) {
+          console.error("DeviceKeeper event block time unreadable:", e);
+        }
+      }
+      try {
+        on({ kind: eventName === "DeviceAdded" ? "added" : "removed", certLabel: args.certLabel, deviceLabel: args.deviceLabel, owner: args.owner, ...(at !== undefined ? { at } : {}) });
+      } catch (e) {
+        console.error("device event handler failed:", e);
+      }
+    }
+  }
+  return {
+    push(logs: DeviceKeeperLog[]) {
+      queue = queue.then(() => run(logs)).catch((e) => console.error("DeviceKeeper events failed:", e));
+    },
+    idle: () => queue,
+  };
+}
+
+/** DeviceKeeper's events on Sepolia through viem's watchContractEvent (polling, every `pollingIntervalMs`), in chain order. */
 export function deviceKeeperWatcher(client: PublicClient, keeper: Address, pollingIntervalMs = 4000): DeviceEventSource {
-  return (on) =>
-    client.watchContractEvent({
+  return (on) => {
+    const p = deviceLogProcessor(async (blockNumber) => Number((await client.getBlock({ blockNumber })).timestamp) * 1000, on);
+    return client.watchContractEvent({
       address: keeper,
       abi: deviceKeeperAbi,
       poll: true,
       pollingInterval: pollingIntervalMs,
-      onLogs: (logs) => {
-        for (const log of logs) {
-          const { eventName, args } = log as unknown as { eventName?: string; args?: { certLabel?: string; deviceLabel?: string; owner?: Address } };
-          if (eventName !== "DeviceAdded" && eventName !== "DeviceRemoved") continue;
-          if (!args?.certLabel || !args.deviceLabel || !args.owner) continue;
-          try {
-            on({ kind: eventName === "DeviceAdded" ? "added" : "removed", certLabel: args.certLabel, deviceLabel: args.deviceLabel, owner: args.owner });
-          } catch (e) {
-            console.error("device event handler failed:", e);
-          }
-        }
-      },
+      onLogs: (logs) => p.push(logs as unknown as DeviceKeeperLog[]),
       // missed polls are covered by the 60 s re-check and the list cache's expiry
       onError: (e) => console.error("DeviceKeeper watch failed:", e),
     });
+  };
 }
 
 const FAUCET_COOLDOWN_MS = 24 * 3600_000;
@@ -464,6 +534,21 @@ export function createRoomServer(deps: RoomServerDeps) {
    * start them again. Pruned once the pass has expired (verifyPass refuses it then anyway). Persisted with sessions.
    */
   const retiredKeys = store.retiredKeys();
+  /**
+   * cert name -> when (ms) its last device was removed. "<device name>|<passkey pubkey>" -> when (ms) that passkey was
+   * added as that device (the DeviceAdded block time, else first seen). Keyed by the passkey, not the name alone, so a
+   * device removed and re-added under the same label with another passkey (both events missed) starts its delay
+   * afresh instead of inheriting the old time. Persisted.
+   */
+  const removedAtOf = store.deviceRemovedAt();
+  const addedAtOf = store.deviceAddedAt();
+  const addedKey = (device: string, pubkey: string) => `${device}|${pubkey.toLowerCase()}`;
+  /** Forgets every passkey's add time for `device` (it was removed). */
+  const forgetAdded = (device: string) => {
+    for (const k of [...addedAtOf.keys()]) if (k.startsWith(`${device}|`) || k === device) addedAtOf.delete(k);
+  };
+  const activationDelayMs = (deps.deviceActivationDelayS ?? DEVICE_ACTIVATION_DELAY_S) * 1000;
+  const removalCooldownMs = (deps.deviceRemovalCooldownS ?? DEVICE_REMOVAL_COOLDOWN_S) * 1000;
   /** Rooms whose audit() is running (POST /jobs refuses them). */
   const auditing = new Set<string>();
   /** Finding ids whose credit is being relayed. */
@@ -568,6 +653,13 @@ export function createRoomServer(deps: RoomServerDeps) {
   const revokedNotes = new Map<string, { sessionKey: Hex; reason: string }>();
   /** certName -> when a DeviceAdded event for it arrived (ms): its wallet steers are refused for a minute regardless of the list. */
   const deviceAddedAt = new Map<string, number>();
+  const iso = (ms: number) => new Date(ms).toISOString();
+  /** The wallet-steer refusal while a cert name's last device removal is within the cooldown, else null. */
+  const cooldownRefusal = (certName: string): string | null => {
+    const at = removedAtOf.get(certName);
+    if (at === undefined || removalCooldownMs <= 0 || now() >= at + removalCooldownMs) return null;
+    return `devices were removed from ${certName} at ${iso(at)}; wallet steering resumes after ${iso(at + removalCooldownMs)}`;
+  };
   const revokedReason = (s: DeviceSession) => `device revoked: ${s.device} is no longer a device of ${s.certName}`;
 
   /** Ends a session whose device is gone or changed hands: retired like any dropped session, and the room sees device.revoked. */
@@ -590,12 +682,45 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (!certName || !isCertName(certName)) return;
     const device = normalized(`${e.deviceLabel}.${certName}`);
     d.invalidate?.(certName);
-    if (e.kind === "added") deviceAddedAt.set(certName, now());
-    else deviceAddedAt.delete(certName); // the list (read fresh now) decides whether a device is left
+    const at = e.at ?? now();
+    if (e.kind === "added") {
+      deviceAddedAt.set(certName, now());
+      // The event names no passkey: read the device now and stamp its passkey with the add time. The latest add wins (a
+      // late read can't move a passkey's time back); a failed read leaves the delay to count from first sight at the pass.
+      if (device) {
+        void d.read(device, certName).then((rec) => {
+          if (!rec.exists || !rec.pubkey) return;
+          const k = addedKey(device, rec.pubkey);
+          const prev = addedAtOf.get(k);
+          if (prev === undefined || at > prev) {
+            addedAtOf.set(k, at);
+            persist();
+          }
+        }, (err) => console.error(`device ${device} unreadable after DeviceAdded:`, err));
+      }
+      persist();
+      announceDevice(certName, { type: "device.added", by: certName, device: device ?? `${e.deviceLabel}.${certName}`, addedAt: at, ...(activationDelayMs > 0 ? { activeFrom: at + activationDelayMs } : {}) });
+    } else {
+      deviceAddedAt.delete(certName); // the list (read fresh now) decides whether a device is left
+      // Recorded now; it only holds while the cert name has no device left (a wallet steer with any device is refused anyway).
+      if (at > (removedAtOf.get(certName) ?? 0)) removedAtOf.set(certName, at);
+      if (device) forgetAdded(device);
+      persist();
+      announceDevice(certName, { type: "device.removed", by: certName, device: device ?? `${e.deviceLabel}.${certName}`, removedAt: at });
+    }
     if (e.kind !== "removed" || !device) return;
     for (const [key, s] of sessions) {
       if (s.certName !== certName || s.device !== device || !same(s.steerer, e.owner)) continue;
       revokedNotes.set(key, { sessionKey: s.sessionKey, reason: revokeSession(key, s) });
+    }
+  }
+
+  /** Room event for a device change: every room where the cert name is an approved member or has steered. */
+  function announceDevice(certName: string, event: { type: string; [k: string]: unknown }) {
+    for (const r of store.list()) {
+      const involved = r.applications.some((a) => a.certName === certName && a.status === "approved") ||
+        r.history.some((h) => (h.type === "steer.received" || h.type === "device.active") && h.by === certName);
+      if (involved) broadcast(r.name, event);
     }
   }
 
@@ -635,6 +760,8 @@ export function createRoomServer(deps: RoomServerDeps) {
       // A DeviceAdded seen in the last minute counts even if a lagging RPC still lists no device.
       const added = deviceAddedAt.get(certName);
       if (list.length || (added !== undefined && now() - added < DEVICE_RECHECK_MS)) return "this steerer steers from a device: start steering on a device";
+      const cooling = cooldownRefusal(certName);
+      if (cooling) return cooling;
     }
     return { signer: check.signer, certName };
   }
@@ -685,7 +812,15 @@ export function createRoomServer(deps: RoomServerDeps) {
         return "couldn't re-check this device in ENS; try again";
       }
       if (sessions.get(key) !== live) return `this session was replaced: ${START_DEVICE}`;
-      if (!deviceStillValid(rec, live, d.rpId)) return revokeSession(key, live);
+      if (!deviceStillValid(rec, live, d.rpId)) {
+        if (!rec.exists) {
+          // Found gone by the re-check, not by an event: the cooldown counts from now (the last removal wins).
+          removedAtOf.set(live.certName, now());
+          forgetAdded(live.device);
+          persist();
+        }
+        return revokeSession(key, live);
+      }
       live.checkedAt = now();
     }
     let check: ReturnType<typeof verifySessionSteer>;
@@ -734,6 +869,18 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (!rec.exists || !rec.pubkey) return refuse(`no such device: ${device}`);
     if (!rec.certOwner || !same(rec.owner ?? undefined, rec.certOwner)) return refuse(`${device} isn't held by the cert name's owner`);
     if (rec.rpId !== d.rpId) return refuse(`${device} is registered for another site (${rec.rpId || "none"})`);
+    if (activationDelayMs > 0) {
+      const k = addedKey(device, rec.pubkey);
+      let added = addedAtOf.get(k);
+      if (added === undefined) {
+        // No DeviceAdded seen for this passkey (it predates the watcher, was missed, or the device was re-added with another
+        // passkey): the delay counts from the first time the server sees this passkey as this device.
+        added = now();
+        addedAtOf.set(k, added);
+        persist();
+      }
+      if (now() < added + activationDelayMs) return refuse(`this device was added at ${iso(added)}; it can steer from ${iso(added + activationDelayMs)}`);
+    }
     const check = verifyPass(pass, assertion, { devicePubkey: rec.pubkey, rpId: d.rpId, origins: d.origins, now: now() / 1000 });
     if (!check.ok) return refuse(check.reason);
 
@@ -1893,6 +2040,10 @@ export function createRoomServer(deps: RoomServerDeps) {
       }
       if (req.method === "GET" && url.pathname === "/fleet") return await getFleet(res);
       if (req.method === "GET" && url.pathname === "/fleet/account") return await getFleetAccount(res);
+      if (req.method === "POST" && isOwnerRelayPath(url.pathname)) {
+        const r = await ownerRelayRoute(deps.ownerRelay, url.pathname, await readBody(req), req.socket.remoteAddress ?? "");
+        return json(res, r.status, r.body);
+      }
       if (req.method === "GET" && url.pathname === "/agents") return await getAgents(res, url.searchParams.get("capability"));
       if (req.method === "GET" && url.pathname === "/stats") return await getStats(res);
       if (req.method === "GET" && url.pathname === "/playbook") return await getPlaybook(res, url.searchParams.get("agent"));

@@ -19,6 +19,9 @@ export const DEPS = {
 /**
  * FLEET_ACCOUNT_ADDRESS and FLEET_BOT_ADDRESS (optional, not in DEPS): the fleet's Bloxchain account and its bot.
  * Both set: GET /fleet/account reads the account on Sepolia; else it is 404.
+ * BLOX_BROADCASTER_KEY (optional, with both): the account's broadcaster. Set: POST /fleet/account/meta-tx relays the
+ * owner's browser-signed approve/cancel of held requests (owner-relay.ts); unset: that route is 503 (use the CLI).
+ * The owner's key (DEPLOYER_KEY) is never needed by the server.
  */
 /**
  * DEVICE_KEEPER_ADDRESS (optional, not in DEPS): the DeviceKeeper on Sepolia. Set: steerers may steer from
@@ -45,7 +48,7 @@ export type Dep = keyof typeof DEPS;
  * Secrets in the shared .env that the room server never uses. server.ts deletes them from its own
  * process.env at startup, so nothing it runs (or imports) can read them.
  */
-export const UNUSED_SECRETS = /^(DEPLOYER_KEY|PLATFORM_KEY|AGENT_OWNER_KEY|BLOX_BROADCASTER_KEY|BLOX_RECOVERY_KEY|FLEET_BOT_KEY|E2E_\w+)$/;
+export const UNUSED_SECRETS = /^(DEPLOYER_KEY|PLATFORM_KEY|AGENT_OWNER_KEY|BLOX_RECOVERY_KEY|FLEET_BOT_KEY|E2E_\w+)$/;
 
 export type ConfigCheck = { missing: Record<Dep, string[]>; fake: Dep[] };
 

@@ -1,0 +1,37 @@
+# Room server with the forge OS network block enabled.
+# Run from the repo root:   docker compose -f agent/compose.yaml up -d --build
+# server.env is YOURS: only the room server's own variables (docs/DEPLOY.md), never DEPLOYER_KEY or the shared .env.
+services:
+  room:
+    image: guildhall-room
+    build:
+      context: ..
+      dockerfile: agent/Dockerfile
+    env_file: ../server.env
+    environment:
+      FORGE_SANDBOX: os          # refuse to start unless `unshare -rn` works
+      PORT: "8787"
+    ports: ["8787:8787"]
+    user: node
+    # Docker's default seccomp profile + unshare(CLONE_NEWUSER|CLONE_NEWNET) only. Path is relative to the
+    # directory compose is run from (the repo root), as in `docker run --security-opt seccomp=agent/seccomp-forge.json`.
+    security_opt:
+      - seccomp=./agent/seccomp-forge.json
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    volumes:
+      - guildhall-data:/data
+      - forge-out:/app/contracts/out
+      - forge-cache:/app/contracts/cache
+      - forge-generated:/app/contracts/test/generated
+      - forge-home:/home/node
+    restart: unless-stopped
+volumes:
+  guildhall-data:
+  forge-out:
+  forge-cache:
+  forge-generated:
+  forge-home:

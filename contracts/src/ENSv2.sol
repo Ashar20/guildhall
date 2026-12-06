@@ -15,6 +15,18 @@ interface IPermissionedResolver {
     function setAddress(bytes calldata name, uint256 coinType, bytes calldata addressBytes) external;
 }
 
+/// ENSIP-10 read path of the PermissionedResolver: `resolve(dnsName, abi.encodeCall(text, (node, key)))`
+/// returns the ABI-encoded result of the inner call (the resolver reverts on a bare `text(node, key)`; see
+/// readTextFrom in packages/ens/src/v2.ts).
+interface IExtendedResolver {
+    function resolve(bytes calldata name, bytes calldata data) external view returns (bytes memory);
+}
+
+/// The inner call passed to IExtendedResolver.resolve for a text record.
+interface ITextResolver {
+    function text(bytes32 node, string calldata key) external view returns (string memory);
+}
+
 /// The ENSv2 PermissionedRegistry surface beyond IUserRegistry (UserRegistry implements both). Every
 /// `anyId` accepts a labelhash, token id or resource; `findTokenId` is the registry's own label -> token id.
 interface IPermissionedRegistry is IUserRegistry {
@@ -72,5 +84,29 @@ library SubnameLabels {
     /// `label` + parent in DNS wire format (one length byte; valid labels are at most 32 bytes).
     function dnsName(string calldata label, bytes memory parentDns) internal pure returns (bytes memory) {
         return abi.encodePacked(uint8(bytes(label).length), label, parentDns);
+    }
+}
+
+/// ENS namehash of a DNS wire-format name ("\x05alice\x09certified..\x00"). Reverts on malformed input.
+library DnsNames {
+    error MalformedName();
+
+    function namehash(bytes memory dns) internal pure returns (bytes32 node) {
+        return _namehash(dns, 0);
+    }
+
+    function _namehash(bytes memory dns, uint256 offset) private pure returns (bytes32) {
+        if (offset >= dns.length) revert MalformedName();
+        uint256 len = uint8(dns[offset]);
+        if (len == 0) {
+            if (offset + 1 != dns.length) revert MalformedName();
+            return bytes32(0);
+        }
+        if (offset + 1 + len >= dns.length) revert MalformedName();
+        bytes32 labelHash;
+        assembly {
+            labelHash := keccak256(add(add(dns, 0x21), offset), len)
+        }
+        return keccak256(abi.encodePacked(_namehash(dns, offset + 1 + len), labelHash));
     }
 }

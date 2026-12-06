@@ -128,17 +128,50 @@ export const ethRegistrarAbi = parseAbi([
 ]);
 /** contracts/src/CertRegistrar.sol: steerer self-registration under certified.guildhall.eth. */
 export const certRegistrarAbi = parseAbi([
-  "function register(string label, string skills)",
+  "function register(string label, string skills, uint64 vouchExpiry, bytes vouchSig)",
   "function validLabel(string label) pure returns (bool)",
   "event Registered(string label, address indexed owner, string skills)",
+  "event Vouched(string label, address indexed owner, address indexed voucher, string voucherLabel)",
   "error InvalidLabel(string label)",
   "error LabelTaken(string label)",
   "error WalletHasCert(address owner)",
+  "error NotDeployer()",
+  "error AlreadySealed()",
+  "error LengthMismatch()",
+  "error VouchExpired(uint64 expiry)",
+  "error BadVouchSig()",
+  "error VouchUsed()",
+  "error VoucherHasNoCert(address voucher)",
+  "error VoucherNotHolder(address voucher, string label)",
+  "error VoucherInactive(address voucher, string status)",
+  "error VoucherScoreTooLow(address voucher, uint256 score, uint256 minScore)",
+  "error VoucherScoreInvalid(address voucher, string score)",
+  "error VoucherLimitReached(address voucher, uint256 maxVouches)",
   "function certOf(address owner) view returns (string)",
+  "function voucherOf(address owner) view returns (address)",
+  "function vouchesBy(address voucher) view returns (uint256)",
+  "function vouchUsed(bytes32 structHash) view returns (bool)",
+  "function checkVoucher(address voucher) view returns (string)",
+  "function MIN_VOUCH_SCORE() view returns (uint256)",
+  "function MAX_VOUCHES() view returns (uint256)",
   "function preload(address[] owners, string[] labels)",
   "function seal()",
   "function isSealed() view returns (bool)",
 ]);
+/**
+ * contracts/src/CertRegistrar.sol's vouch: an existing, active cert holder with guild.score >= MIN_VOUCH_SCORE
+ * signs this for (label, owner); the owner then registers with it. Keep in step with VOUCH_TYPEHASH.
+ */
+export const VOUCH_TYPES = {
+  Vouch: [
+    { name: "label", type: "string" },
+    { name: "owner", type: "address" },
+    { name: "expiry", type: "uint64" },
+  ],
+} as const;
+/** CertRegistrar's EIP-712 domain (chainId = the chain it is deployed on). */
+export const vouchDomain = (registrar: Address, chainId: number) =>
+  ({ name: "Guildhall CertRegistrar", version: "1", chainId, verifyingContract: registrar }) as const;
 /** contracts/src/RoomRegistrar.sol: a client opens <slug>.rooms.guildhall.eth with its member registry and guild.* rules. */
 export const roomRegistrarAbi = parseAbi([
   "function open(string slug, address memberRegistry, string[] keys, string[] values)",
@@ -270,9 +303,9 @@ export function grantResolverRolesCalldata(resolver: Address, roles: bigint, acc
   return { to: resolver, data: encodeFunctionData({ abi: resolverAbi, functionName: "grantRootRoles", args: [roles, account] }) };
 }
 
-/** CertRegistrar.register: mints `label` under the cert parent to the sender, skills comma-separated. */
-export function certRegisterCalldata(registrar: Address, label: string, skills: string): Call {
-  return { to: registrar, data: encodeFunctionData({ abi: certRegistrarAbi, functionName: "register", args: [label, skills] }) };
+/** CertRegistrar.register: mints `label` under the cert parent to the sender, skills comma-separated, with a Vouch for (label, sender). */
+export function certRegisterCalldata(registrar: Address, label: string, skills: string, vouchExpiry: bigint, vouchSig: Hex): Call {
+  return { to: registrar, data: encodeFunctionData({ abi: certRegistrarAbi, functionName: "register", args: [label, skills, vouchExpiry, vouchSig] }) };
 }
 
 /** RoomRegistrar.open: mints `slug` under the rooms parent to the sender, subregistry = `memberRegistry`, and writes `records` (guild.* keys only). */

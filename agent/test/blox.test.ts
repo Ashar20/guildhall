@@ -90,3 +90,43 @@ test("childFundingState: the four states", () => {
   assert.deepEqual(childFundingState({ ...base, records: [] }), { state: "unfunded" });
   assert.deepEqual(childFundingState({ ...base, records: [rec({ status: TxStatus.PENDING, to: other })] }), { state: "unfunded" });
 });
+
+test("dnsDecode reads DNS wire names and refuses anything else", async () => {
+  const { dnsDecode } = await import("../src/blox.js");
+  assert.equal(dnsDecode("0x05616c6963650365746800"), "alice.eth");
+  assert.equal(dnsDecode("0x05616c696365"), undefined);
+  assert.equal(dnsDecode("0x00"), undefined);
+  assert.equal(dnsDecode("0x"), undefined);
+});
+
+test("pendingRequests describes every pending request: native transfers, registered calls, unknown selectors", async () => {
+  const { pendingRequests } = await import("../src/blox.js");
+  const { encodeAbiParameters, parseAbiParameters } = await import("viem");
+  const resolver = "0x00000000000000000000000000000000000000e5" as Address;
+  const setText = encodeAbiParameters(parseAbiParameters("bytes, string, string"), ["0x05616c6963650365746800", "guild.status", "active"]);
+  const records = [
+    rec({ status: TxStatus.PENDING, txId: 1n }),
+    { ...rec({ status: TxStatus.PENDING, txId: 2n, to: resolver, selector: SET_TEXT_SELECTOR, value: 0n }), params: { ...rec({ status: 1 }).params, target: resolver, value: 0n, executionSelector: SET_TEXT_SELECTOR, executionParams: setText } },
+    rec({ status: TxStatus.PENDING, txId: 3n, selector: "0xdeadbeef", value: 0n }),
+    rec({ status: TxStatus.COMPLETED, txId: 4n }),
+  ];
+  const out = pendingRequests(records, new Map([[SET_TEXT_SELECTOR, SET_TEXT_SIGNATURE]]));
+  assert.deepEqual(out.map((r) => r.txId), [1n, 2n, 3n]);
+  assert.equal(out[0]!.fn, "native transfer");
+  assert.equal(out[0]!.args, `0.002 ETH to ${child}`);
+  assert.equal(out[1]!.fn, SET_TEXT_SIGNATURE);
+  assert.equal(out[1]!.target, resolver);
+  assert.equal(out[1]!.args, 'alice.eth, "guild.status", "active"');
+  assert.equal(out[2]!.fn, "0xdeadbeef");
+  assert.equal(out[2]!.args, "");
+});
+
+test("owner actions: approve and cancel handlers, and nothing else", async () => {
+  const { OWNER_ACTIONS, ownerActionOf } = await import("../src/blox.js");
+  const { TxAction } = await import("@bloxchain/sdk");
+  assert.equal(OWNER_ACTIONS.approve.handlerSelector, G.APPROVE_TIMELOCK_EXECUTION_META_SELECTOR);
+  assert.equal(ownerActionOf({ handlerSelector: G.APPROVE_TIMELOCK_EXECUTION_META_SELECTOR as Hex, action: TxAction.SIGN_META_APPROVE }), "approve");
+  assert.equal(ownerActionOf({ handlerSelector: G.CANCEL_TIMELOCK_EXECUTION_META_SELECTOR as Hex, action: TxAction.SIGN_META_CANCEL }), "cancel");
+  assert.equal(ownerActionOf({ handlerSelector: G.CANCEL_TIMELOCK_EXECUTION_META_SELECTOR as Hex, action: TxAction.SIGN_META_APPROVE }), undefined);
+  assert.equal(ownerActionOf({ handlerSelector: G.REQUEST_AND_APPROVE_EXECUTION_SELECTOR as Hex, action: TxAction.SIGN_META_REQUEST_AND_APPROVE }), undefined);
+});
