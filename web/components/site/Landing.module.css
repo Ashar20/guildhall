@@ -24,6 +24,9 @@
 .stripLabel { margin: 0; font: 400 0.72rem var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--lichen); max-width: none; }
 .stripList { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-5); }
 .stripList li { margin: 0; font: 400 var(--step-1) / 1 var(--font-display); letter-spacing: -0.02em; }
+.stripList { align-items: center; }
+.partner { display: inline-flex; align-items: center; gap: var(--s-2); }
+.logoTile { display: block; width: 2rem; height: 2rem; border: 1px solid var(--rule-strong); object-fit: cover; }
 
 /* Manifesto */
 .bigStatement { font-size: clamp(1.7rem, 1rem + 2.4vw, 3rem); line-height: 1.08; letter-spacing: -0.03em; margin: 0; max-width: 16ch; }

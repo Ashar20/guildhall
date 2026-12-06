@@ -1,0 +1,5 @@
+# TLS and the wss:// upgrade for the room server. Caddy gets and renews the certificate by itself;
+# ROOM_DOMAIN must already have an A record pointing at this instance's static IP.
+{$ROOM_DOMAIN} {
+	reverse_proxy room:8787
+}

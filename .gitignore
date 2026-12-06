@@ -20,3 +20,6 @@ next-env.d.ts
 web/tsconfig.tsbuildinfo
 agent/agent-keys.json
 agent/playbooks/
+
+# the room server's deploy secrets (deploy/lightsail/server.env.example lists the variables)
+server.env

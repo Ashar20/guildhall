@@ -1,0 +1,20 @@
+# Adds Caddy in front of the room server. Use it on top of agent/compose.yaml, from the repo root:
+#   export ROOM_DOMAIN=room.example.com
+#   docker compose -f agent/compose.yaml -f deploy/lightsail/compose.caddy.yaml up -d --build
+# Keep port 8787 closed in the Lightsail firewall: only 80 and 443 should be reachable from outside.
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      ROOM_DOMAIN: ${ROOM_DOMAIN:?set ROOM_DOMAIN to the room server's public host name}
+    volumes:
+      # relative paths in an override file resolve against the first compose file's directory (agent/)
+      - ../deploy/lightsail/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [room]
+volumes:
+  caddy-data:
+  caddy-config:
