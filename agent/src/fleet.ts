@@ -1,6 +1,36 @@
 import type { Address } from "viem";
 
-export const FLEET = { minRatings: 2, spawnAvg: 50, retireBelow: 0 } as const;
+/**
+ * An agent may spawn or retire only when its ratings come from at least `minJobs` distinct finished jobs AND at least
+ * `minClients` distinct escrow clients, so faking either outcome takes two real, fee-paying jobs from two wallets.
+ */
+export const FLEET = { minJobs: 2, minClients: 2, spawnAvg: 50, retireBelow: 0 } as const;
+
+/** The ratings given for one finished job of an agent (client's and/or lead's), with that job's escrow client. */
+export type JobRating = { jobId: bigint; client: Address; scores: number[] };
+
+export type Standing = { jobs: number; clients: number; avg: number };
+
+/** Each job counts once (the mean of its ratings); the average is the mean over jobs; clients are distinct addresses. */
+export function standing(ratings: JobRating[]): Standing {
+  const rated = ratings.filter((r) => r.scores.length > 0);
+  if (rated.length === 0) return { jobs: 0, clients: 0, avg: 0 };
+  const perJob = rated.map((r) => r.scores.reduce((a, b) => a + b, 0) / r.scores.length);
+  return {
+    jobs: rated.length,
+    clients: new Set(rated.map((r) => r.client.toLowerCase())).size,
+    avg: perJob.reduce((a, b) => a + b, 0) / rated.length,
+  };
+}
+
+/** Why the agent may not spawn or retire yet; undefined when it is eligible. */
+export function ineligibleReason(m: Pick<FleetMember, "ratings">): string | undefined {
+  const s = standing(m.ratings);
+  if (s.jobs === 0) return "no ratings yet";
+  if (s.jobs < FLEET.minJobs) return `needs ratings from ${FLEET.minJobs} jobs (has ${s.jobs})`;
+  if (s.clients < FLEET.minClients) return `needs ratings from ${FLEET.minClients} clients (has ${s.clients})`;
+  return undefined;
+}
 
 export type FleetMember = {
   agentId: bigint;
@@ -10,8 +40,8 @@ export type FleetMember = {
   generation: number;
   parent: string | null;
   status: "active" | "retired";
-  jobs: number;
-  scoreSum: number;
+  /** One entry per finished job that has at least one rating (FeedbackGiven), with the job's escrow client. */
+  ratings: JobRating[];
   /**
    * Its name's ENSIP-25 agent-registration record for this registry entry is readable. AgentRegistry.register is
    * permissionless, so without it the entry may be an impostor's: it is neither a spawn parent nor retired.
@@ -87,8 +117,8 @@ export function planFleet(members: FleetMember[], pending: PendingChild[]): Flee
   }
 
   for (const m of members.filter((m) => m.status === "active" && m.recorded).sort(byAgentId)) {
-    if (m.jobs < FLEET.minRatings) continue;
-    const avg = m.scoreSum / m.jobs;
+    if (ineligibleReason(m)) continue;
+    const { avg } = standing(m.ratings);
     if (avg < FLEET.retireBelow) {
       actions.push({ kind: "retire", agent: m });
       continue;

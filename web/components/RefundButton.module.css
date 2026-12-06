@@ -1,0 +1,5 @@
+.refund { padding: var(--s-4) var(--s-5); border-color: var(--gilt-deep); }
+.title { font-size: var(--step-2); margin: 0 0 var(--s-3); }
+.lede { margin: 0 0 var(--s-3); font-size: var(--step--1); color: var(--lichen); }
+.done { margin: 0; font-size: var(--step--1); color: var(--lichen); }
+.refund [role="alert"] { margin: var(--s-3) 0 0; font-size: var(--step--1); }

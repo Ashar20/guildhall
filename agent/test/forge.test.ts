@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { CONTRACTS_DIR, forgeEnv, rejectReason, runForge, runPoc } from "../src/forge.js";
+import { CONTRACTS_DIR, forgeEnv, parseSandboxSetting, probeOsIsolation, rejectReason, runForge, runPoc, selectSandbox, wrapCommand } from "../src/forge.js";
 
 const GEN = path.join(CONTRACTS_DIR, "test", "generated");
 const files: string[] = [];
@@ -111,4 +111,44 @@ contract GH_SandboxProbe is Test {
 test("a real exploit PoC still proves under the sandbox (VulnerableVault reentrancy)", { timeout: 300_000 }, async () => {
   const r = await runForge(path.join(CONTRACTS_DIR, "test", "exploits", "VulnerableVault.exploit.t.sol"));
   assert.ok(r.passed, r.output.slice(-2000));
+});
+
+test("wrapCommand builds the per-platform no-network prefix", () => {
+  assert.deepEqual(wrapCommand(null, "forge", ["test"]), { cmd: "forge", args: ["test"] });
+  assert.deepEqual(wrapCommand("unshare", "forge", ["test", "-vv"]), { cmd: "unshare", args: ["-rn", "forge", "test", "-vv"] });
+  const m = wrapCommand("sandbox-exec", "forge", ["test"]);
+  assert.equal(m.cmd, "/usr/bin/sandbox-exec");
+  assert.deepEqual(m.args.slice(0, 1), ["-p"]);
+  assert.match(m.args[1]!, /\(deny network\*\)/);
+  assert.deepEqual(m.args.slice(2), ["forge", "test"]);
+});
+
+test("FORGE_SANDBOX mode selection: os requires, auto falls back with a warning, proxy opts out", () => {
+  assert.equal(parseSandboxSetting(undefined), "auto");
+  assert.equal(parseSandboxSetting(" OS "), "os");
+  assert.throws(() => parseSandboxSetting("none"), /FORGE_SANDBOX/);
+  assert.deepEqual(selectSandbox("os", "unshare"), { mode: "os", tool: "unshare" });
+  assert.deepEqual(selectSandbox("auto", "sandbox-exec"), { mode: "os", tool: "sandbox-exec" });
+  assert.throws(() => selectSandbox("os", null), /no OS network isolation/);
+  const fb = selectSandbox("auto", null);
+  assert.equal(fb.mode, "proxy");
+  assert.match(fb.warning!, /proxy-only/);
+  assert.deepEqual(selectSandbox("proxy", "unshare"), { mode: "proxy", tool: null });
+  assert.equal(probeOsIsolation("win32"), null);
+});
+
+test("darwin: the sandbox profile blocks TCP while a local command still runs", { skip: process.platform !== "darwin" }, async () => {
+  const x = promisify(execFile);
+  const ok = wrapCommand("sandbox-exec", "/bin/echo", ["hi"]);
+  assert.match((await x(ok.cmd, ok.args)).stdout, /hi/);
+  const nc = wrapCommand("sandbox-exec", "/usr/bin/nc", ["-z", "-w1", "1.1.1.1", "443"]);
+  await assert.rejects(x(nc.cmd, nc.args), "connect must fail under the sandbox");
+  const srv = createServer((_q, r) => r.end("x"));
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const port = String((srv.address() as AddressInfo).port);
+  try {
+    await x("/usr/bin/nc", ["-z", "-w1", "127.0.0.1", port]); // control: reachable unsandboxed
+    const lo = wrapCommand("sandbox-exec", "/usr/bin/nc", ["-z", "-w1", "127.0.0.1", port]);
+    await assert.rejects(x(lo.cmd, lo.args), "even loopback is blocked");
+  } finally { srv.close(); }
 });

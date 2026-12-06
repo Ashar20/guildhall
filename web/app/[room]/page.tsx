@@ -17,6 +17,7 @@ import { Inbox } from "../../components/Inbox";
 import { CandidateAccept, LeadControls } from "../../components/LeadControls";
 import { ChainGuard } from "../../components/ChainGuard";
 import { RateAgent } from "../../components/RateAgent";
+import { RefundButton } from "../../components/RefundButton";
 import { browserEnsClient } from "../../lib/ens-client";
 import { getJson } from "../../lib/server";
 import { randomNonce, USD_DECIMALS } from "../../lib/post";
@@ -136,6 +137,7 @@ export default function RoomPage() {
             {address && (role === "client" || role === "lead") && (
               <Inbox live={live} feed={feed} me={address} canApprove={viewer.canApprove} lessons={allLessons} send={send} />
             )}
+            <RefundButton room={name} live={live} />
             {address && <RateAgent live={live} feed={feed} me={address} send={send} />}
             {address && role === "client" && (
               <LeadControls live={live} me={address} rules={rules} send={send} onRolesChanged={() => setRefresh((n) => n + 1)} />

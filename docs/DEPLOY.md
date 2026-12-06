@@ -262,10 +262,11 @@ Relay sender: `0xb24E634B1ad441A094765dEE1d340C17E112F95E`.
 The full hashes for each record write are in the seed's output. Look them up on
 `https://sepolia.etherscan.io/address/0x1Bc5504BDE0e36Be991daBc88af776323f238cBE`.
 
-**Renewal (not automated).** `guildhall.eth` was registered for the 28-day minimum and expires around
-**2027-01-02**. The 28-day grace period follows. Renew it before then with
-`ETHRegistrar.renew` (see `docs/superpowers/spikes/ens-v2.md`). If it lapses, every subname stops
-resolving.
+**Renewal.** `guildhall.eth` was registered for the 28-day minimum on 2026-12-05 and renewed for a year on 2026-12-06
+([`0x8d068c18…`](https://sepolia.etherscan.io/tx/0x8d068c1826d31b420d585a7ca44c7e3bd6f41a3a012641248cf56751ef72fb26)); it now
+expires **2028-01-02**, with a 28-day grace period after. To renew again: mint MockUSDC
+(`0x240b0316…14aa`, open `mint`), approve the ETHRegistrar (`0xf633e7fc…a3d3`), then call
+`renew(("guildhall", <seconds>, bytes32(0)), MockUSDC)`. If it lapses, every subname stops resolving.
 
 ## 2. Room server container
 

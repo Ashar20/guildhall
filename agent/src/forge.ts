@@ -8,16 +8,22 @@
  *     FOUNDRY_PROFILE (see `forgeEnv`), never process.env. env cheatcodes (vm.envString, envOr, …)
  *     need no permission, so this is what keeps TACHI_RELAY_KEY, SCORER_KEY, ANTHROPIC_API_KEY etc.
  *     out of reach. It also stops FOUNDRY_* variables from changing forge's config (ffi, fs_permissions).
- *  2. No network. vm.createSelectFork / vm.rpc make outbound HTTP requests from forge itself, and
- *     `--offline` does not stop them (it only stops compiler downloads). The child's HTTP(S)_PROXY /
- *     ALL_PROXY point at a closed local port, so every such request fails to connect.
+ *  2. No network, at two levels. vm.createSelectFork / vm.rpc make outbound HTTP requests from forge
+ *     itself, and `--offline` does not stop them (it only stops compiler downloads).
+ *     a. OS level (`osIsolation`): forge runs under `sandbox-exec` with `(deny network*)` on macOS, or
+ *        `unshare -rn` (new user + net namespace, no interfaces) on Linux. No socket can leave, however
+ *        the request is built. Probed once at first use and cached.
+ *     b. Proxy level, always on: the child's HTTP(S)_PROXY / ALL_PROXY point at a closed local port, so
+ *        proxy-honouring requests fail to connect. This alone does NOT stop a client that ignores the proxy.
+ *     FORGE_SANDBOX picks (a): `os` requires it (throws if unavailable), `auto` (default) uses it when
+ *     available and otherwise falls back to (b) with one warning, `proxy` opts out explicitly.
  *  3. No shell, no files: `ffi = false` (Foundry's default, and FOUNDRY_FFI=false here) and no
  *     fs_permissions in foundry.toml.
  *  4. A source check (`rejectReason`): forbidden cheatcodes, the cheatcode address, and imports other
  *     than forge-std and ../../src/. This is defence in depth only: a test can build a cheatcode call
  *     from string pieces, which no regex catches. Points 1-3 are what hold.
  */
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -27,6 +33,64 @@ export const CONTRACTS_DIR = path.resolve(process.env.CONTRACTS_DIR ?? path.join
 const GEN_DIR = path.join(CONTRACTS_DIR, "test", "generated");
 
 export type PocResult = { passed: boolean; output: string; file: string };
+
+export type SandboxSetting = "os" | "auto" | "proxy";
+export type OsTool = "sandbox-exec" | "unshare";
+export type SandboxPlan = { mode: "os" | "proxy"; tool: OsTool | null; warning?: string };
+
+const SB_PROFILE = "(version 1)(allow default)(deny network*)";
+
+/** Argv prefix that runs a command with no network, per tool. */
+export function wrapCommand(tool: OsTool | null, cmd: string, args: string[]): { cmd: string; args: string[] } {
+  if (tool === "sandbox-exec") return { cmd: "/usr/bin/sandbox-exec", args: ["-p", SB_PROFILE, cmd, ...args] };
+  if (tool === "unshare") return { cmd: "unshare", args: ["-rn", cmd, ...args] };
+  return { cmd, args };
+}
+
+export function parseSandboxSetting(v: string | undefined): SandboxSetting {
+  const s = (v ?? "auto").trim().toLowerCase();
+  if (s === "os" || s === "auto" || s === "proxy") return s;
+  throw new Error(`FORGE_SANDBOX must be os, auto or proxy (got "${v}")`);
+}
+
+/** Pure mode selection from the setting and what the platform offers. Throws for `os` with nothing available. */
+export function selectSandbox(setting: SandboxSetting, available: OsTool | null): SandboxPlan {
+  if (setting === "proxy") return { mode: "proxy", tool: null };
+  if (available) return { mode: "os", tool: available };
+  if (setting === "os") throw new Error("FORGE_SANDBOX=os but no OS network isolation is available (needs sandbox-exec on macOS, or unshare -rn with unprivileged user namespaces on Linux)");
+  return { mode: "proxy", tool: null, warning: "forge sandbox: no OS network isolation available, falling back to proxy-only (set FORGE_SANDBOX=os to require it)" };
+}
+
+/** Probe the platform with a trivial command under each wrapper. */
+export function probeOsIsolation(platform: string = process.platform): OsTool | null {
+  const tool: OsTool | null = platform === "darwin" ? "sandbox-exec" : platform === "linux" ? "unshare" : null;
+  if (!tool) return null;
+  const w = wrapCommand(tool, "true", []);
+  try {
+    execFileSync(w.cmd, w.args, { stdio: "ignore", timeout: 5000 });
+    return tool;
+  } catch {
+    return null;
+  }
+}
+
+let plan: SandboxPlan | undefined;
+/** The active sandbox plan, resolved once from FORGE_SANDBOX and the probe. Throws for an unmet `os`. */
+export function sandboxPlan(): SandboxPlan {
+  if (!plan) {
+    const setting = parseSandboxSetting(process.env.FORGE_SANDBOX);
+    const p = selectSandbox(setting, setting === "proxy" ? null : probeOsIsolation());
+    if (p.warning) console.warn(p.warning);
+    plan = p;
+  }
+  return plan;
+}
+
+/** One line for the startup log. */
+export function forgeSandboxMode(): string {
+  const p = sandboxPlan();
+  return p.mode === "os" ? `os (${p.tool}, network denied) + proxy block` : "proxy-only (no OS network isolation)";
+}
 
 /** A closed port: requests through this "proxy" fail with connection refused. */
 const DEAD_PROXY = "http://127.0.0.1:9";
@@ -87,8 +151,9 @@ export async function runPoc(id: string, solidity: string): Promise<PocResult> {
 
 /** forge test on one file, sandboxed (see the header). Exported for the sandbox test only. */
 export async function runForge(file: string): Promise<PocResult> {
+  const w = wrapCommand(sandboxPlan().tool, "forge", ["test", "--offline", "--match-path", file, "-vv"]);
   try {
-    const { stdout, stderr } = await run("forge", ["test", "--offline", "--match-path", file, "-vv"], {
+    const { stdout, stderr } = await run(w.cmd, w.args, {
       cwd: CONTRACTS_DIR,
       env: forgeEnv(),
       timeout: 90_000,

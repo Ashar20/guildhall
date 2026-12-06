@@ -6,11 +6,15 @@
 # room server's own variables (docs/DEPLOY.md), never DEPLOYER_KEY.
 # Runs as the unprivileged `node` user: the agent executes LLM-generated Foundry tests in the same
 # container that holds TACHI_RELAY_KEY, SCORER_KEY and ANTHROPIC_API_KEY. forge gets an empty
-# environment (PATH, HOME, FOUNDRY_DIR) and no network (agent/src/forge.ts).
+# environment (PATH, HOME, FOUNDRY_DIR) and no network (agent/src/forge.ts), the latter enforced by
+# `unshare -rn` (util-linux). That needs unprivileged user namespaces: Docker's default seccomp profile
+# blocks unshare(CLONE_NEWUSER), so run with `--security-opt seccomp=<profile allowing unshare/clone
+# namespaces>` (or `seccomp=unconfined`, weaker), or set FORGE_SANDBOX=proxy to opt out. Set
+# FORGE_SANDBOX=os to refuse to start without it.
 FROM node:22-bookworm-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git \
+ && apt-get install -y --no-install-recommends ca-certificates curl git util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 # Foundry: the agent proves findings by running generated exploit tests with `forge test`.

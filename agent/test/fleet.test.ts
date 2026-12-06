@@ -1,57 +1,106 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Address } from "viem";
-import { FLEET, SEEDED_AGENT, childName, founderName, founderTaken, planFleet, type FleetMember } from "../src/fleet.js";
+import { FLEET, SEEDED_AGENT, childName, founderName, founderTaken, ineligibleReason, planFleet, standing, type FleetMember, type JobRating } from "../src/fleet.js";
 
 const owner = "0x1111111111111111111111111111111111111111" as Address;
+const A = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa" as Address;
+const B = "0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB" as Address;
+const C = "0xcCcCCCcCcCCcCcCCCcCcCcCcCCCcCcCcCCCcCCCC" as Address;
+
+/** One finished job: its client and the scores given for it (the client's, and the lead's when it rated too). */
+const job = (jobId: number, client: Address, ...scores: number[]): JobRating => ({ jobId: BigInt(jobId), client, scores });
 
 function member(over: Partial<FleetMember> & Pick<FleetMember, "agentId" | "ensName">): FleetMember {
-  return { owner, capability: "audit", generation: 1, parent: null, status: "active", jobs: 2, scoreSum: 0, recorded: true, ...over };
+  return { owner, capability: "audit", generation: 1, parent: null, status: "active", ratings: [], recorded: true, ...over };
 }
 
+/** Two jobs from two clients, both scoring `score`. */
+const twoClients = (score: number): JobRating[] => [job(1, A, score), job(2, B, score)];
+
 test("fleet thresholds are the spec values", () => {
-  assert.deepEqual(FLEET, { minRatings: 2, spawnAvg: 50, retireBelow: 0 });
+  assert.deepEqual(FLEET, { minJobs: 2, minClients: 2, spawnAvg: 50, retireBelow: 0 });
 });
 
-test("spawns at exactly +50 with 2 ratings; not with 1 rating", () => {
-  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 2, scoreSum: 100 });
+test("standing: each job counts once (mean of its ratings); the average is over jobs; clients are distinct, case-insensitive", () => {
+  assert.deepEqual(standing([]), { jobs: 0, clients: 0, avg: 0 });
+  // job 1: client +100 and lead +50 -> 75; job 2: -25. avg (75 + -25) / 2 = 25, not (100+50-25)/3
+  assert.deepEqual(standing([job(1, A, 100, 50), job(2, B, -25)]), { jobs: 2, clients: 2, avg: 25 });
+  assert.deepEqual(standing([job(1, A, 100), job(2, A.toLowerCase() as Address, 100)]), { jobs: 2, clients: 1, avg: 100 });
+  assert.equal(standing([job(1, A, 100), job(2, B, 50), job(3, B, 0)]).avg, 50);
+});
+
+test("spawns at exactly +50 over 2 jobs from 2 clients; 2 jobs from the same client is not eligible", () => {
+  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, 100), job(2, B, 0)] });
   assert.deepEqual(planFleet([parent], []), [
     { kind: "spawn", parent, child: "audit-g2.agents.guildhall.eth", generation: 2, resume: false },
   ]);
-  const rookie = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 1, scoreSum: 100 });
+  const sameClient = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, 100), job(2, A, 100)] });
+  assert.deepEqual(planFleet([sameClient], []), []);
+  assert.equal(ineligibleReason(sameClient), "needs ratings from 2 clients (has 1)");
+  const rookie = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, 100)] });
   assert.deepEqual(planFleet([rookie], []), []);
+  assert.equal(ineligibleReason(rookie), "needs ratings from 2 jobs (has 1)");
+  assert.equal(ineligibleReason(member({ agentId: 1n, ensName: "x.agents.guildhall.eth" })), "no ratings yet");
+  assert.equal(ineligibleReason(parent), undefined);
+});
+
+test("2 jobs, 2 clients, avg +75 spawns", () => {
+  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, 100), job(2, B, 50)] });
+  assert.equal(standing(parent.ratings).avg, 75);
+  assert.equal(planFleet([parent], []).length, 1);
+});
+
+test("a client and a lead rating the same single job (avg -100) is not eligible to retire", () => {
+  const bad = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, -100, -100)] });
+  assert.deepEqual(planFleet([bad], []), []);
+});
+
+test("2 jobs from the same client with avg -100 is not eligible to retire", () => {
+  const bad = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, -100), job(2, A, -100)] });
+  assert.deepEqual(planFleet([bad], []), []);
+});
+
+test("2 jobs, 2 clients, avg -100 retires", () => {
+  const bad = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: twoClients(-100) });
+  assert.deepEqual(planFleet([bad], []), [{ kind: "retire", agent: bad }]);
+});
+
+test("per-job averaging decides: a lead's extra rating cannot outweigh another job", () => {
+  // by raw ratings (100+100+100-100)/4 = +50 would spawn; by job (100 and 0) = +50 also; use a case that differs:
+  // job 1 rated 100 by client and lead (100), job 2 rated -10 by client: per job avg +45, per rating avg +63
+  const m = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, 100, 100), job(2, B, -10)] });
+  assert.equal(standing(m.ratings).avg, 45);
+  assert.deepEqual(planFleet([m], []), []);
 });
 
 test("average just under +50 does not spawn", () => {
-  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 2, scoreSum: 99 });
+  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, 99), job(2, B, 0)] });
   assert.deepEqual(planFleet([parent], []), []);
 });
 
 test("retires below 0; average exactly 0 stays", () => {
-  const bad = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 2, scoreSum: -2 });
+  const bad = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, -2), job(2, B, 0)] });
   assert.deepEqual(planFleet([bad], []), [{ kind: "retire", agent: bad }]);
-  const zero = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 2, scoreSum: 0 });
+  const zero = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, -5), job(2, B, 5)] });
   assert.deepEqual(planFleet([zero], []), []);
-  const oneBad = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 1, scoreSum: -5 });
-  assert.deepEqual(planFleet([oneBad], []), []);
 });
 
 test("one child per parent, ever: a retired child blocks a second spawn", () => {
-  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 2, scoreSum: 100 });
+  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: twoClients(100) });
   const retiredChild = member({
     agentId: 2n,
     ensName: "audit-g2.agents.guildhall.eth",
     generation: 2,
     parent: parent.ensName,
     status: "retired",
-    jobs: 2,
-    scoreSum: -10,
+    ratings: twoClients(-10),
   });
   assert.deepEqual(planFleet([parent, retiredChild], []), []);
 });
 
 test("a pending child blocks a second spawn for its parent", () => {
-  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 2, scoreSum: 100 });
+  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: twoClients(100) });
   const pending = [{ ensName: "audit-g2.agents.guildhall.eth", parent: parent.ensName, generation: 2 }];
   assert.deepEqual(planFleet([parent], pending), [
     { kind: "spawn", parent, child: "audit-g2.agents.guildhall.eth", generation: 2, resume: true },
@@ -59,13 +108,13 @@ test("a pending child blocks a second spawn for its parent", () => {
 });
 
 test("retired members get no action", () => {
-  const retiredHigh = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", status: "retired", jobs: 2, scoreSum: 100 });
-  const retiredLow = member({ agentId: 2n, ensName: "lint.agents.guildhall.eth", status: "retired", jobs: 2, scoreSum: -10 });
+  const retiredHigh = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", status: "retired", ratings: twoClients(100) });
+  const retiredLow = member({ agentId: 2n, ensName: "lint.agents.guildhall.eth", status: "retired", ratings: twoClients(-10) });
   assert.deepEqual(planFleet([retiredHigh, retiredLow], []), []);
 });
 
 test("a pending child resumes under its stored name", () => {
-  const gen1Low = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 1, scoreSum: -10 });
+  const gen1Low = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: [job(1, A, -10)] });
   assert.deepEqual(
     planFleet([gen1Low], [{ ensName: "audit-g2.agents.guildhall.eth", parent: gen1Low.ensName, generation: 2 }]),
     [{ kind: "spawn", parent: gen1Low, child: "audit-g2.agents.guildhall.eth", generation: 2, resume: true }],
@@ -73,7 +122,7 @@ test("a pending child resumes under its stored name", () => {
 });
 
 test("a pending child resumes even when its retired parent is a member", () => {
-  const retiredParent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", status: "retired", jobs: 2, scoreSum: -10 });
+  const retiredParent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", status: "retired", ratings: twoClients(-10) });
   assert.deepEqual(
     planFleet([retiredParent], [{ ensName: "audit-g2.agents.guildhall.eth", parent: retiredParent.ensName, generation: 2 }]),
     [{ kind: "spawn", parent: retiredParent, child: "audit-g2.agents.guildhall.eth", generation: 2, resume: true }],
@@ -81,7 +130,7 @@ test("a pending child resumes even when its retired parent is a member", () => {
 });
 
 test("a pending child whose parent is not a member is skipped without throwing", () => {
-  const other = member({ agentId: 1n, ensName: "lint.agents.guildhall.eth", jobs: 0 });
+  const other = member({ agentId: 1n, ensName: "lint.agents.guildhall.eth" });
   assert.deepEqual(
     planFleet([other], [{ ensName: "audit-g2.agents.guildhall.eth", parent: "gone.agents.guildhall.eth", generation: 2 }]),
     [],
@@ -89,10 +138,10 @@ test("a pending child whose parent is not a member is skipped without throwing",
 });
 
 test("resumes come first, then per-member actions in agentId order", () => {
-  const high = member({ agentId: 7n, ensName: "high.agents.guildhall.eth", jobs: 2, scoreSum: 100 });
-  const low = member({ agentId: 3n, ensName: "low.agents.guildhall.eth", jobs: 2, scoreSum: -4 });
-  const mid = member({ agentId: 5n, ensName: "mid.agents.guildhall.eth", jobs: 3, scoreSum: 150 });
-  const resumeParent = member({ agentId: 9n, ensName: "resume.agents.guildhall.eth", jobs: 0 });
+  const high = member({ agentId: 7n, ensName: "high.agents.guildhall.eth", ratings: twoClients(100) });
+  const low = member({ agentId: 3n, ensName: "low.agents.guildhall.eth", ratings: twoClients(-4) });
+  const mid = member({ agentId: 5n, ensName: "mid.agents.guildhall.eth", ratings: [job(1, A, 100), job(2, B, 100), job(3, C, 100)] });
+  const resumeParent = member({ agentId: 9n, ensName: "resume.agents.guildhall.eth" });
   const actions = planFleet(
     [high, low, mid, resumeParent],
     [{ ensName: "resume-g2.agents.guildhall.eth", parent: resumeParent.ensName, generation: 2 }],
@@ -106,15 +155,15 @@ test("resumes come first, then per-member actions in agentId order", () => {
 });
 
 test("child generation is the parent's plus one", () => {
-  const gen2 = member({ agentId: 1n, ensName: "audit-g2.agents.guildhall.eth", generation: 2, jobs: 2, scoreSum: 100 });
+  const gen2 = member({ agentId: 1n, ensName: "audit-g2.agents.guildhall.eth", generation: 2, ratings: twoClients(100) });
   assert.deepEqual(planFleet([gen2], []), [
     { kind: "spawn", parent: gen2, child: "audit-g3.agents.guildhall.eth", generation: 3, resume: false },
   ]);
 });
 
 test("a spawned child name avoids names already taken by members", () => {
-  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 2, scoreSum: 100 });
-  const squatter = member({ agentId: 2n, ensName: "audit-g2.agents.guildhall.eth", jobs: 0 });
+  const parent = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: twoClients(100) });
+  const squatter = member({ agentId: 2n, ensName: "audit-g2.agents.guildhall.eth" });
   assert.deepEqual(planFleet([parent, squatter], []), [
     { kind: "spawn", parent, child: "audit-g2-2.agents.guildhall.eth", generation: 2, resume: false },
   ]);
@@ -134,9 +183,9 @@ test("childName strips -gN and avoids taken names", () => {
 });
 
 test("a member without a readable ENSIP-25 record is never a spawn parent and is never retired", () => {
-  const unverified = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", jobs: 2, scoreSum: 200, recorded: false });
+  const unverified = member({ agentId: 1n, ensName: "audit.agents.guildhall.eth", ratings: twoClients(100), recorded: false });
   assert.deepEqual(planFleet([unverified], []), []);
-  const bad = member({ agentId: 2n, ensName: "b.agents.guildhall.eth", jobs: 2, scoreSum: -200, recorded: false });
+  const bad = member({ agentId: 2n, ensName: "b.agents.guildhall.eth", ratings: twoClients(-100), recorded: false });
   assert.deepEqual(planFleet([bad], []), []);
 });
 

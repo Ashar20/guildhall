@@ -1,5 +1,7 @@
 /**
- * The fleet job (operator-run): reads every registered agent's on-chain ratings and ENS fleet records, then
+ * The fleet job (operator-run): reads every registered agent's on-chain ratings (FeedbackGiven logs, one score per job,
+ * each job's escrow client) and ENS fleet records. An agent is eligible only with ratings from >= 2 distinct finished
+ * jobs and >= 2 distinct clients; its average is the mean over jobs (+50 spawns, below 0 retires). Then
  *   - spawns one child for a well-rated parent (new key in the key store first, parent's lessons copied, a few sats
  *     from the relay key, the child registers itself on AgentRegistry, its ENS name under agents.guildhall.eth on its
  *     own resolver with the ENSIP-25 record), and finishes any child a crash left half-made;
@@ -22,12 +24,12 @@
  * refuses when the deployer or the relay (or, with the account, its treasury) is short of funds. Never prints keys.
  */
 import { pathToFileURL } from "node:url";
-import { encodeFunctionData, formatEther, getAddress, isAddressEqual, namehash, parseAbi, parseEther, parseEventLogs, zeroAddress, type Address, type PublicClient } from "viem";
+import { decodeEventLog, encodeEventTopics, encodeFunctionData, formatEther, getAddress, isAddressEqual, namehash, parseAbi, parseEther, parseEventLogs, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import { txStatusName } from "@bloxchain/sdk";
 import { AGENT_KEYS, ENS_V2, TACHI_CHAIN_ID, agentRegistrationKey, canSetText, readAgentProfile, readTextFrom, registryAbi, setTextCalldata, type AgentProfile } from "../packages/ens/src/index.js";
-import { agentDirectory, agentRegistryAbi, tachiLogSource, type AgentEntry } from "../agent/src/agents.js";
+import { MAX_LOG_RANGE, agentDirectory, agentRegistryAbi, tachiLogSource, type AgentEntry, type LogSource } from "../agent/src/agents.js";
 import { agentAddress, loadAgentKeys, newAgentKey, saveAgentKey, type AgentKeyStore } from "../agent/src/agent-keys.js";
-import { FLEET, SEEDED_AGENT, founderName, founderTaken, planFleet, type FleetAction, type FleetMember, type PendingChild } from "../agent/src/fleet.js";
+import { FLEET, SEEDED_AGENT, founderName, founderTaken, ineligibleReason, planFleet, standing, type FleetAction, type FleetMember, type JobRating, type PendingChild } from "../agent/src/fleet.js";
 import { copyPlaybook } from "../agent/src/playbook.js";
 import { childFundingState, heldPayments, type FundingState } from "../agent/src/blox.js";
 import {
@@ -46,8 +48,15 @@ const CHILD_FUNDING_SATS = 2_000n; // the child's register costs ~100 sats
 const CHILD_MIN_SATS = 500n;
 
 const registryAbiExtras = parseAbi([
-  "function agents(uint256) view returns (address owner, uint32 jobs, int64 scoreSum)",
   "function register(bytes32 node, string ensName, string capability, string endpoint) returns (uint256)",
+]);
+
+const feedbackAbi = parseAbi([
+  "event FeedbackGiven(uint256 indexed agentId, uint256 indexed jobId, address indexed from, int8 score, string uri)",
+]);
+const FEEDBACK_TOPIC = encodeEventTopics({ abi: feedbackAbi, eventName: "FeedbackGiven" })[0] as Hex;
+const escrowJobsAbi = parseAbi([
+  "function jobs(uint256 jobId) view returns (address client, address agentOwner, address evaluator, uint96 amount, uint64 deadline, uint8 status, uint32 totalPoints, uint16 leadBps)",
 ]);
 
 // ── pure pieces ──────────────────────────────────────────────────────────────
@@ -88,12 +97,44 @@ export const orderActions = (actions: FleetAction[]): FleetAction[] => [
   ...actions.filter((a) => a.kind === "retire"),
 ];
 
-/** "avg +75 over 2 ratings". */
-export function ratingReason(m: Pick<FleetMember, "jobs" | "scoreSum">): string {
-  if (m.jobs === 0) return "no ratings yet";
-  const avg = m.scoreSum / m.jobs;
-  const shown = Number.isInteger(avg) ? String(avg) : avg.toFixed(1);
-  return `avg ${avg > 0 ? "+" : ""}${shown} over ${m.jobs} rating${m.jobs === 1 ? "" : "s"}`;
+/** "avg +75 over 3 jobs (2 clients)", plus "; needs ratings from 2 clients (has 1)" while not yet eligible. */
+export function ratingReason(m: Pick<FleetMember, "ratings">): string {
+  const s = standing(m.ratings);
+  if (s.jobs === 0) return "no ratings yet";
+  const shown = Number.isInteger(s.avg) ? String(s.avg) : s.avg.toFixed(1);
+  const what = `avg ${s.avg > 0 ? "+" : ""}${shown} over ${s.jobs} job${s.jobs === 1 ? "" : "s"} (${s.clients} client${s.clients === 1 ? "" : "s"})`;
+  const why = ineligibleReason(m);
+  return why ? `${what}; ${why}` : what;
+}
+
+/**
+ * Every FeedbackGiven for `registry`, grouped by agent then by job: a job's ratings (the client's and the lead's) are
+ * its scores. Scans from `fromHeight` to the tip, like the agent directory.
+ */
+export async function readFeedback(source: LogSource, registry: Address, fromHeight: number): Promise<Map<bigint, Map<bigint, number[]>>> {
+  const out = new Map<bigint, Map<bigint, number[]>>();
+  const tip = await source.latestHeight();
+  for (let next = Math.max(1, fromHeight); next <= tip; ) {
+    const toHeight = Math.min(tip, next + MAX_LOG_RANGE - 1);
+    const r = await source.logs({ address: registry, topic0: FEEDBACK_TOPIC, fromHeight: next, toHeight });
+    for (const log of r.logs) {
+      const { args } = decodeEventLog({ abi: feedbackAbi, eventName: "FeedbackGiven", topics: log.topics as [Hex, ...Hex[]], data: log.data as Hex });
+      const jobs = out.get(args.agentId) ?? new Map<bigint, number[]>();
+      jobs.set(args.jobId, [...(jobs.get(args.jobId) ?? []), Number(args.score)]);
+      out.set(args.agentId, jobs);
+    }
+    if (r.scannedTo < next) throw new Error(`tachi_evmLogs made no progress at height ${next}`);
+    next = Math.min(r.scannedTo, toHeight) + 1;
+  }
+  return out;
+}
+
+/** Pairs each rated job with its escrow client (GuildEscrow.jobs(jobId).client), read once per job. */
+export async function jobRatings(
+  feedback: Map<bigint, number[]> | undefined,
+  clientOf: (jobId: bigint) => Promise<Address>,
+): Promise<JobRating[]> {
+  return Promise.all([...(feedback ?? [])].map(async ([jobId, scores]) => ({ jobId, client: await clientOf(jobId), scores })));
 }
 
 export function describe(a: FleetAction): string {
@@ -140,7 +181,12 @@ function fundingNote(child: string, f: Funding): string | undefined {
  * `waiting` (account path only): recorded children whose funding is held or cancelled, with the owner's next step.
  * They are neither complete nor resumed.
  */
-async function readFleet(d: Deployer, registry: Address, entries: AgentEntry[], store: AgentKeyStore, b?: FleetAccount) {
+async function readFleet(d: Deployer, registry: Address, entries: AgentEntry[], store: AgentKeyStore, feedback: Map<bigint, Map<bigint, number[]>>, escrow: Address, b?: FleetAccount) {
+  const clients = new Map<bigint, Promise<Address>>();
+  const clientOf = (jobId: bigint) => {
+    if (!clients.has(jobId)) clients.set(jobId, view<readonly [Address, ...unknown[]]>(escrow, escrowJobsAbi, "jobs", [jobId]).then((j) => j[0]));
+    return clients.get(jobId)!;
+  };
   const members: Member[] = [];
   const complete = new Set<string>();
   const waiting = new Map<string, string>();
@@ -151,7 +197,7 @@ async function readFleet(d: Deployer, registry: Address, entries: AgentEntry[], 
     } catch (err) {
       throw new Error(`cannot read the ENS profile of ${e.ensName} (nothing sent): ${(err as Error).message.split("\n")[0]}`);
     }
-    const [, jobs, scoreSum] = await view<readonly [Address, number, bigint]>(registry, registryAbiExtras, "agents", [e.agentId]);
+    const ratings = await jobRatings(feedback.get(e.agentId), clientOf);
     const key = agentRegistrationKey(TACHI_CHAIN_ID, registry, e.agentId);
     const recorded = !!profile.resolver && (await readTextFrom(profile.resolver, e.ensName, key, d.pub)) !== "";
     members.push({
@@ -162,8 +208,7 @@ async function readFleet(d: Deployer, registry: Address, entries: AgentEntry[], 
       generation: profile.generation,
       parent: profile.parent,
       status: profile.status,
-      jobs: Number(jobs),
-      scoreSum: Number(scoreSum),
+      ratings,
       recorded, // only a member whose ENS records name this entry can be a spawn parent (or be retired)
       profile,
     });
@@ -401,9 +446,13 @@ async function main() {
   const store = await loadAgentKeys();
   const b = process.env.FLEET_ACCOUNT_ADDRESS?.trim() ? fleetAccount() : undefined;
 
-  console.log(`== fleet (AgentRegistry ${registry}; spawn at avg >= +${FLEET.spawnAvg}, retire below ${FLEET.retireBelow}, min ${FLEET.minRatings} ratings) ==`);
+  console.log(`== fleet (AgentRegistry ${registry}; spawn at avg >= +${FLEET.spawnAvg}, retire below ${FLEET.retireBelow}, ratings from >= ${FLEET.minJobs} jobs and >= ${FLEET.minClients} clients) ==`);
   if (b) console.log(`fleet account ${b.address} (treasury ${formatEther(await accountBalance(b))} ETH): retires and child funding go through it`);
-  const { members, complete, waiting } = await readFleet(d, registry, await dir.list(), store, b);
+  const { members, complete, waiting } = await readFleet(
+    d, registry, await dir.list(), store,
+    await readFeedback(tachiLogSource(env("TACHI_RPC_URL")), registry, Number(env("AGENT_REGISTRY_FROM_HEIGHT"))),
+    getAddress(env("ESCROW_ADDRESS")), b,
+  );
   for (const m of members) console.log(`member #${m.agentId} ${m.ensName} gen ${m.generation} ${m.status}: ${ratingReason(m)}${m.recorded ? "" : " (no ENSIP-25 record: no action)"}`);
   for (const note of waiting.values()) console.log(note);
   const pending = pendingChildren(store, new Set([...complete, ...waiting.keys()]));

@@ -465,8 +465,8 @@ explorer page, where the listed tx appears; Sepolia links open the tx.)
 | The bot requests the child's 0.002 ETH: payment #13, **held**, and the child is reported as waiting | Sepolia | [`0x6b83a5e1…`](https://sepolia.etherscan.io/tx/0x6b83a5e16ac0dbad661fc0356c1dd7564612e4a775d5e90bbc7aa831a662f3d8) |
 | The owner **approves** #13 → the child is funded; a re-run of `npm run fleet` reports "nothing to do" | Sepolia | [`0xb7a725e7…`](https://sepolia.etherscan.io/tx/0xb7a725e7eff3b9a1421c7fa67b3f6745eb8156aaf65b8349bac7d6be990d3b30) |
 
-The fleet's retire path through the account (`botSetText`) is the same call as Demo 1; no agent has been retired through the
-account by `npm run fleet` yet. A founder's held funding shows in `--held` and the `--found` output, not in a plain
+The fleet's retire path through the account (`botSetText`) is the same call as Demo 1; Live run 8 retires an agent through it
+with `npm run fleet`. A founder's held funding shows in `--held` and the `--found` output, not in a plain
 `npm run fleet` run, and the founder can be hired while it waits; a cancelled one is re-requested with `--fund <name>`.
 
 ### Live run 7 (2026-12-06): a steerer steers from a device
@@ -494,6 +494,38 @@ An earlier run (job 6) proved the add, refusal, pass and session steer, then fai
 the job started, and the agent found the bug on its own first. The e2e now adds the device before the job starts, and cleans up
 its device on any failure (that run's leftover `e2e0821` was removed by the next run:
 [`0x72325cbe…`](https://sepolia.etherscan.io/tx/0x72325cbe317f56ff9b71d6ecd6e77a6e6e8a0cd267b22ccc63fe3a8119a86f19)).
+
+### Live run 8 (2026-12-06): the whole flow, chained (ENS + Tachi + Bloxchain)
+One chain of real actions, each step feeding the next, with nothing mocked except the passkey tap (a scripted P-256 signer, as in
+Live run 7): job A hires `sentinel-g2` with alice steering from an ENS device, the ratings make the fleet spawn `sentinel-g3`
+through the Bloxchain account, the owner approves its held funding, job B hires the new child and rejects it, and the fleet
+retires it through the account. Job A passed **32/32 in 5.5 min**, job B **30/30 in 4.0 min**; each fleet re-run reported
+"nothing to do". The room server picked up the new child's key without a restart.
+
+| Step | Tech | Chain | Tx |
+|---|---|---|---|
+| Treasury top-up, 0.003 ETH from the deployer to the fleet account | Bloxchain | Sepolia | [`0xf8db6952…`](https://sepolia.etherscan.io/tx/0xf8db6952e6826072ec3ecf641acc8b01c644b515d87a3bd6319faf37d85df609) |
+| Job A: room `vulnerablevault-lk2x.rooms.guildhall.eth` (`RoomRegistrar.open`) | ENS | Sepolia | [`0x208264bb…`](https://sepolia.etherscan.io/tx/0x208264bb1b1df42d8c941de0aba8797a0186525a48b66abea47bf0a7250cb32a) |
+| Job A: lead approves alice → member name `alice.vulnerablevault-lk2x.rooms.guildhall.eth` | ENS | Sepolia | [`0x98cfdfb9…`](https://sepolia.etherscan.io/tx/0x98cfdfb9089b99bc65c9bfcac497499199ee0a51cc51159991ec2c39aae357ea) |
+| Job A: alice adds device `e2e8678.alice.certified.guildhall.eth` (`DeviceKeeper.addDevice`) | ENS | Sepolia | [`0xaaf8e5c9…`](https://sepolia.etherscan.io/tx/0xaaf8e5c9848a4c12cbb4595ffb5068feb88146edec774e4125986a4edd70fdff) |
+| Job A: lead accepts → `createJobBySig`, job 10 funded | Tachi | Tachi | [`2625896289…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
+| Job A: alice's wallet steer refused; her device-session steer proven (`J10-1`); lead credits it, `guild.score` = 27 | ENS + Tachi | Tachi | [`13ab803924…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
+| Job A: alice removes the device → "device revoked" within the 60 s re-check | ENS | Sepolia | [`0xd0f181f4…`](https://sepolia.etherscan.io/tx/0xd0f181f4fb562f5d5d937b931d981610d225476fde90ebbcba750ccea4a17056) |
+| Job A: payout approved (`releaseBySig`), balances match the split | Tachi | Tachi | [`fb8ffe55e9…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
+| Job A: client 5/5, lead 4/5 → `sentinel-g2` avg +75 over 2 ratings; it writes `guild.rating` = 75; its `description` write reverts | Tachi + ENS | both | [`f9a979134f…`](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9), [`5628c440d7…`](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9), revert [`0x5b44c3f1…`](https://sepolia.etherscan.io/tx/0x5b44c3f1fc9e5f2fc7500f4df72ad1d93026a49e2a62a62a83beae182b67e412) |
+| `npm run fleet` spawns `sentinel-g3.agents.guildhall.eth` (gen 3, 2 lessons inherited): 2,000 sats, registers as agent #5 | Tachi | Tachi | [`ac4e94d3cb…`](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9), [`bf43363338…`](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9) |
+| Spawn: the child's resolver and name mint | ENS | Sepolia | resolver [`0x1d2a1b2a…`](https://sepolia.etherscan.io/tx/0x1d2a1b2a76ff65360d4ba005c04e237dcf9ddea51540a2d80b17b698dc498ff6), mint [`0xecddf70a…`](https://sepolia.etherscan.io/tx/0xecddf70a558b665a169b2ff1bee81670d1625874adff222e69b40d81a69f7f58) |
+| Spawn: the account gets the child's `guild.status`; the owner whitelists the child's resolver | Bloxchain + ENS | Sepolia | [`0xd7149201…`](https://sepolia.etherscan.io/tx/0xd7149201e7967e54438e84fdc9866498acd7022539890563a772e1f8f3deaa50), [`0xf40e5893…`](https://sepolia.etherscan.io/tx/0xf40e589397c059a6e39a15cff88f445bb18be10d3fbff370f313a9fce58cda44) |
+| Spawn: the bot requests the child's 0.002 ETH → payment #15, **held** | Bloxchain | Sepolia | [`0x1eb551e4…`](https://sepolia.etherscan.io/tx/0x1eb551e421f885a11719a14a6d092c4e603a6eb01ddd2cb0edf6c57f1390654a) |
+| The owner **approves** #15 (`npm run fleet -- --approve 15`) → the child is funded | Bloxchain | Sepolia | [`0x63754974…`](https://sepolia.etherscan.io/tx/0x63754974db72d8adc1eb3d8b43f029cbf983fcb768bfd5190d63ab797869b68d) |
+| Job B: hires `sentinel-g3` (room `vulnerablevault-lkne.rooms.guildhall.eth`, job 11); alice adds device `e2e0717` | ENS + Tachi | Sepolia | [`0xf0ba21d3…`](https://sepolia.etherscan.io/tx/0xf0ba21d372999c70d547b1b6b17936ce2a0e1971a5fb2c3c9caf3564be8607ac) |
+| Job B: device steer proven (`J11-1`); device removed → "device revoked" | ENS | Sepolia | [`0xf42e5be1…`](https://sepolia.etherscan.io/tx/0xf42e5be1f7b253855c5b50700113611a973338610f29e111d0c8aeabc951f83f) |
+| Job B: lead rejects (`releaseBySig` approve=false): fee to the lead, the rest refunded | Tachi | Tachi | [`d4a2a540b9…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
+| Job B: client and lead rate 1/5 → `sentinel-g3` avg −100 over 2 ratings; its `description` write reverts | Tachi + ENS | both | [`fecefe29e6…`](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9), [`7f71d0d64d…`](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9), revert [`0x6de4ce3f…`](https://sepolia.etherscan.io/tx/0x6de4ce3f317dcbb1fde169ca97d3a625c6a94b28c8dfb70e49424535201b4ef1) |
+| `npm run fleet` **retires `sentinel-g3` through the account** (bot-signed `setText guild.status = retired`, broadcaster-submitted); it leaves `GET /agents` and shows retired on `/fleet` | Bloxchain + ENS | Sepolia | [`0x4f77fdae…`](https://sepolia.etherscan.io/tx/0x4f77fdae87ca57682698e79982736c0c7157c12ecd2f50e3bab2119ac56dd714) |
+
+Cost: about 0.003 Sepolia ETH (the deployer's treasury top-up; the child's 0.002 ETH left the treasury on the owner's approval) and
+2,563 sats.
 
 ### Agentic Markets Finalist (top 10)
 Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.

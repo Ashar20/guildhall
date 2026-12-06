@@ -16,6 +16,7 @@
     "seed": "node --env-file=.env --import tsx scripts/seed.ts",
     "setup:scorer": "node --env-file=.env --import tsx scripts/setup-scorer.ts",
     "e2e": "node --env-file=.env --import tsx scripts/e2e.ts",
+    "keys:encrypt": "node --env-file=.env --import tsx scripts/encrypt-agent-keys.ts",
     "fleet": "node --env-file=.env --import tsx scripts/fleet.ts",
     "blox:setup": "node --env-file=.env --import tsx scripts/blox-setup.ts",
     "blox:demo": "node --env-file=.env --import tsx scripts/blox-demo.ts"
