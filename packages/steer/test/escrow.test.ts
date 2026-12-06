@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createWalletClient, http, namehash, recoverTypedDataAddress, type Address, type Hex } from "viem";
+import { createWalletClient, http, keccak256, namehash, recoverTypedDataAddress, toHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   ESCROW_TYPES,
@@ -16,11 +16,14 @@ import {
   recoverFeedback,
   recoverCreateJob,
   recoverCredit,
+  recoverCreditAttest,
   recoverRelease,
   recoverSetEvaluator,
   signAcceptLead,
   signCreateJob,
   signCredit,
+  signCreditAttest,
+  findingIdHash,
   signFeedback,
   signPermit,
   signRelease,
@@ -34,6 +37,7 @@ import {
 const client = privateKeyToAccount(`0x${"01".repeat(32)}`);
 const lead = privateKeyToAccount(`0x${"02".repeat(32)}`);
 const lead3 = privateKeyToAccount(`0x${"03".repeat(32)}`); // replacement lead
+const attestor = privateKeyToAccount(`0x${"04".repeat(32)}`); // the room server's credit-attestor (GuildEscrowRelay.attestor)
 const TOKEN: Address = "0x00000000000000000000000000000000000000A5";
 const ESCROW: Address = "0x00000000000000000000000000000000000000E4";
 const RELAY: Address = "0x00000000000000000000000000000000000000E5"; // verifies the escrow signatures
@@ -54,8 +58,8 @@ const job: CreateJobReq = {
   expiry: EXPIRY,
 };
 const accept = { roomNode: ROOM, client: client.address, leadBps: 500, nonce: 7n, expiry: EXPIRY };
-const credit = { jobId: 1n, steerer: "0x0000000000000000000000000000000000005678" as Address, points: 3, nonce: 2n, expiry: EXPIRY };
-// Fixture story: job 1 is created (client + lead accept), lead credits, client replaces lead with
+const credit = { jobId: 1n, steerer: "0x0000000000000000000000000000000000005678" as Address, points: 3, findingId: findingIdHash("J1-1"), nonce: 2n, expiry: EXPIRY };
+// Fixture story: job 1 is created (client + lead accept), lead credits finding J1-1 (attestor co-signs), client replaces lead with
 // lead3 (who accepts), lead3 releases.
 const setEval = { jobId: 1n, evaluator: lead3.address, nonce: 3n, expiry: EXPIRY };
 const accept3 = { roomNode: ROOM, client: client.address, leadBps: 500, nonce: 8n, expiry: EXPIRY };
@@ -79,7 +83,8 @@ test("type strings match the Solidity typehashes", () => {
   assert.equal(str("CreateJob"), "CreateJob(address agentOwner,address evaluator,uint96 amount,uint64 deadline,bytes32 roomNode,uint16 leadBps,uint256 nonce,uint64 expiry)");
   assert.equal(str("AcceptLead"), "AcceptLead(bytes32 roomNode,address client,uint16 leadBps,uint256 nonce,uint64 expiry)");
   assert.equal(str("SetEvaluator"), "SetEvaluator(uint256 jobId,address evaluator,uint256 nonce,uint64 expiry)");
-  assert.equal(str("Credit"), "Credit(uint256 jobId,address steerer,uint32 points,uint256 nonce,uint64 expiry)");
+  assert.equal(str("Credit"), "Credit(uint256 jobId,address steerer,uint32 points,bytes32 findingId,uint256 nonce,uint64 expiry)");
+  assert.equal(str("CreditAttest"), "CreditAttest(uint256 jobId,address steerer,uint32 points,bytes32 findingId,uint256 nonce,uint64 expiry)");
   assert.equal(str("Release"), "Release(uint256 jobId,bool approve,uint256 nonce,uint64 expiry)");
   const f = `Feedback(${FEEDBACK_TYPES.Feedback.map((x) => `${x.type} ${x.name}`).join(",")})`;
   // contracts/src/AgentRegistry.sol FEEDBACK_TYPEHASH
@@ -111,6 +116,7 @@ test("each type signs and recovers the signer", async () => {
   assert.equal(await recoverAcceptLead(domain, accept, await signAcceptLead(lead, domain, accept)), lead.address);
   assert.equal(await recoverSetEvaluator(domain, setEval, await signSetEvaluator(client, domain, setEval)), client.address);
   assert.equal(await recoverCredit(domain, credit, await signCredit(lead, domain, credit)), lead.address);
+  assert.equal(await recoverCreditAttest(domain, credit, await signCreditAttest(attestor, domain, credit)), attestor.address);
   assert.equal(await recoverRelease(domain, release, await signRelease(lead3, domain, release)), lead3.address);
 });
 
@@ -122,6 +128,19 @@ test("a WalletClient signs the same bytes as its account", async () => {
 test("a signature over another salt recovers someone else", async () => {
   const sig = await signCredit(lead, escrowDomain(RELAY, SEPOLIA_SALT), credit);
   assert.notEqual(await recoverCredit(domain, credit, sig), lead.address);
+});
+
+test("findingIdHash is keccak256 of the id string; Credit and CreditAttest are different messages", async () => {
+  // cast keccak "J1-1"
+  assert.equal(findingIdHash("J1-1"), keccak256(toHex("J1-1")));
+  assert.notEqual(findingIdHash("J1-1"), findingIdHash("J1-2"));
+  // the lead's Credit signature is not an attestation (and vice versa): own typehash
+  const leadSig = await signCredit(lead, domain, credit);
+  assert.notEqual(await recoverCreditAttest(domain, credit, leadSig), lead.address);
+  const att = await signCreditAttest(attestor, domain, credit);
+  assert.notEqual(await recoverCredit(domain, credit, att), attestor.address);
+  // the finding id is signed
+  assert.notEqual(await recoverCredit(domain, { ...credit, findingId: findingIdHash("J1-2") }, leadSig), lead.address);
 });
 
 test("permit signature recovers the owner", async () => {
@@ -146,7 +165,8 @@ test("permit signature recovers the owner", async () => {
 const FIXTURE = {
   createJob: "0xcc9cb3739b31228d55c70586ad61c59009e445e1162fc0ffe700568387e902a47d9c5c573cb2ae7f03a8f1f57ed7c6462c53a87512bb26083fb7b927614d9b531c",
   acceptLead: "0x0530f4978859a5ff4da1df57abd5cba98b53c11f17893da52572660621f355604324c0a5e193c25ffcc5ccfad93cfc075fee9ca0d9ce2aa630c0d3571eb6e3551b",
-  credit: "0xd4c162533b315bf1c0e9b8f7b9fe4908a336fd7594407fe28aeb468369d2746f59f333bed06d60001cb318db44670837c9d605d8706e3c8d0cdde9bb6304c5681c",
+  credit: "0x3ffdf789a40f897fbb4e78e851ad344dae18486307a171be93b2134ad4c1f6f35d4ab8516c132d019cc8d9303ae191f8efc874bb5b146cb1e4e68f71392275191c",
+  creditAttest: "0x0d43ce70cb3f9c4ee24828bad833e0f8337a0333354bd275ae510fe9ce43c5aa58a184d3e25af674891cbf34d3130eb7c98e2ac479cadd859b1c7f2170dc08111c",
   setEvaluator: "0x8fbd408b8057da38c3df3ca54efebef8f4c3af49ab87adc67f5412bd3247fc3e26d7fb9140d01523cf246473a83ce6162e994bfc84b22e90d75edf7a601895ad1b",
   acceptLead3: "0xe609c80dfd4e0e92ac3eff824454860812ce63327d7bbe02f1c73eab72a1edf7176c79ccb5840c7e46ef0e8b2f690b0acea02a4e0f9d39fd6d7167ca5a8bd6811c",
   release: "0x6e3fedc2ae0735b82b40b48df937de64230a3caf9d5072318014aec87fee13234da7e1310c2d040ffe691699521d4792ccfc1812a316e6716a7ec8ee7200259d1b",
@@ -159,6 +179,7 @@ test("fixtures for the Solidity cross-check", async () => {
   const createJob = await signCreateJob(client, domain, job);
   const acceptLead = await signAcceptLead(lead, domain, accept);
   const creditSig = await signCredit(lead, domain, credit);
+  const creditAttestSig = await signCreditAttest(attestor, domain, credit);
   const setEvaluator = await signSetEvaluator(client, domain, setEval);
   const acceptLead3 = await signAcceptLead(lead3, domain, accept3);
   const releaseSig = await signRelease(lead3, domain, release);
@@ -171,10 +192,11 @@ test("fixtures for the Solidity cross-check", async () => {
     nonce: 0n,
     deadline: EXPIRY,
   });
-  console.log(JSON.stringify({ client: client.address, lead: lead.address, lead3: lead3.address, ROOM, TACHI_SALT, createJob, acceptLead, credit: creditSig, setEvaluator, acceptLead3, release: releaseSig, clientFeedback: clientFeedbackSig, leadFeedback: leadFeedbackSig, permit: { v: permit.v, r: permit.r, s: permit.s } }, null, 2));
+  console.log(JSON.stringify({ client: client.address, lead: lead.address, lead3: lead3.address, attestor: attestor.address, ROOM, TACHI_SALT, findingId: credit.findingId, createJob, acceptLead, credit: creditSig, creditAttest: creditAttestSig, setEvaluator, acceptLead3, release: releaseSig, clientFeedback: clientFeedbackSig, leadFeedback: leadFeedbackSig, permit: { v: permit.v, r: permit.r, s: permit.s } }, null, 2));
   assert.equal(createJob, FIXTURE.createJob);
   assert.equal(acceptLead, FIXTURE.acceptLead);
   assert.equal(creditSig, FIXTURE.credit);
+  assert.equal(creditAttestSig, FIXTURE.creditAttest);
   assert.equal(setEvaluator, FIXTURE.setEvaluator);
   assert.equal(acceptLead3, FIXTURE.acceptLead3);
   assert.equal(releaseSig, FIXTURE.release);

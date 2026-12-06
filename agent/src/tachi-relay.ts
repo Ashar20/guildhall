@@ -11,12 +11,17 @@
  *
  * Reconciliation: every *BySig call burns the signer's nonce on the relay in the same tx, and a
  * revert undoes that. The nonce space is shared by all of a signer's messages, so a burned nonce
- * alone only proves that SOME message with that nonce landed. A credit, release or lead change that
+ * alone only proves that SOME message with that nonce landed. A release or lead change that
  * times out or reverts is reported as success only when the nonce is burned AND the escrow shows
  * this message's effect (release: job status Approved/Rejected as asked; lead change: the job's
- * evaluator is the new lead; credit: the steerer holds at least these points). So a
+ * evaluator is the new lead). A credit is the exception: it is reconciled by creditedFinding(jobId, findingId)
+ * plus the steerer's points alone, whatever nonce landed (see `credit`). So a
  * landed-but-timed-out tx, or a copy someone else submitted first, never wedges the room.
  * createJob is reconciled by the server through findJob.
+ *
+ * Credits: the relay signs each credit's CreditAttest with `attestorKey` (CREDIT_ATTESTOR_KEY; its address
+ * is GuildEscrowRelay.attestor) and submits it beside the lead's Credit. The room server calls `credit`
+ * only after its finding checks. The key is never logged.
  *
  * Agent feedback goes to the AgentRegistry (`registry`), which keeps its own per-signer nonces: a
  * feedback is reconciled when the registry burned the signer's nonce AND records feedbackGiven(job, signer).
@@ -33,6 +38,7 @@ import {
   type EVMReceipt,
   type TachiClient,
 } from "@tachibtc/tachi-sdk-ts";
+import { privateKeyToAccount } from "viem/accounts";
 import {
   bytesToHex,
   decodeFunctionResult,
@@ -52,6 +58,7 @@ import {
   registryDomain,
   recoverCredit,
   recoverRelease,
+  signCreditAttest,
   recoverSetEvaluator,
   type Credit,
   type Release,
@@ -68,7 +75,9 @@ export const relayAbi = parseAbi([
   "struct PermitSig { uint256 value; uint256 deadline; uint8 v; bytes32 r; bytes32 s; }",
   "function createJobBySig(CreateJobReq req, bytes clientSig, PermitSig permit, bytes leadSig, uint256 leadNonce, uint64 leadExpiry) returns (uint256 jobId)",
   "function setEvaluatorBySig(uint256 jobId, address evaluator, uint256 nonce, uint64 expiry, bytes clientSig, uint256 leadNonce, uint64 leadExpiry, bytes leadSig)",
-  "function creditBySig(uint256 jobId, address steerer, uint32 points, uint256 nonce, uint64 expiry, bytes sig)",
+  "function creditBySig(uint256 jobId, address steerer, uint32 points, bytes32 findingId, uint256 nonce, uint64 expiry, bytes leadSig, bytes attestorSig)",
+  "function creditedFinding(uint256 jobId, bytes32 findingId) view returns (bool)",
+  "function attestor() view returns (address)",
   "function releaseBySig(uint256 jobId, bool approve, uint256 nonce, uint64 expiry, bytes sig)",
   "function usedNonce(address signer, uint256 nonce) view returns (bool)",
   "function roomOf(uint256 jobId) view returns (bytes32)",
@@ -104,6 +113,8 @@ export type TachiRelayOptions = {
   client: TachiLike;
   /** TACHI_RELAY_KEY: 32-byte secp256k1 secret (hex, 0x optional). Pays gas; never logged. */
   key: string;
+  /** CREDIT_ATTESTOR_KEY: 32-byte secp256k1 secret (hex, 0x optional), GuildEscrowRelay.attestor's key. Signs CreditAttest; never logged. */
+  attestorKey: string;
   /** GuildEscrowRelay on Tachi (also the EIP-712 verifyingContract). */
   relay: Address;
   /** AgentRegistry on Tachi (verifyingContract of feedback). Absent: feedback and reputation throw RelayError("rpc"). */
@@ -141,6 +152,7 @@ export function tachiRelay(opts: TachiRelayOptions) {
   const pubKey = bytesToHex(schnorr.getPublicKey(sk)).slice(2); // x-only, no 0x
   const sender = evmAddressFromPubKey(pubKey) as Address;
   const signer = (h: Uint8Array) => schnorr.sign(h, sk);
+  const attestor = privateKeyToAccount(`0x${opts.attestorKey.replace(/^0x/, "")}`);
 
   // ---- reads ----
 
@@ -267,6 +279,10 @@ export function tachiRelay(opts: TachiRelayOptions) {
 
   const impl = {
     sender,
+    /** The credit-attestor's address (must equal GuildEscrowRelay.attestor, see `attestorOnChain`). */
+    attestor: attestor.address,
+    /** GuildEscrowRelay.attestor(): if it is not `attestor`, every credit reverts BadSig. */
+    attestorOnChain: () => view<Address>(relay, relayAbi, "attestor"),
     async createJob(p: PendingJob, leadSig: Hex, leadNonce: bigint, leadExpiry: bigint) {
       const data = encodeFunctionData({
         abi: relayAbi,
@@ -307,11 +323,23 @@ export function tachiRelay(opts: TachiRelayOptions) {
         async () => same((await jobRow(c.jobId))[2], c.evaluator),
       );
     },
-    credit(c: Credit, sig: Hex) {
-      const data = encodeFunctionData({ abi: relayAbi, functionName: "creditBySig", args: [c.jobId, c.steerer, c.points, c.nonce, c.expiry, sig] });
-      // pointsOf only grows, so this is necessary but not sufficient; unique nonces (see EscrowRelay) close the gap.
-      const effect = async () => BigInt(await view<number>(await escrow(), escrowAbi, "pointsOf", [c.jobId, c.steerer])) >= BigInt(c.points);
-      return reconciled("credit", () => send("creditBySig", relay, data), () => recoverCredit(domain, c, sig), c.nonce, effect);
+    async credit(c: Credit, sig: Hex) {
+      const attestorSig = await signCreditAttest(attestor, domain, c);
+      const data = encodeFunctionData({
+        abi: relayAbi,
+        functionName: "creditBySig",
+        args: [c.jobId, c.steerer, c.points, c.findingId, c.nonce, c.expiry, sig, attestorSig],
+      });
+      // Every on-chain credit of (job, finding) carries this server's attestation, and the relay credits a finding
+      // once. So creditedFinding (with the steerer holding at least these points) proves an attested credit for this
+      // finding landed, whichever attempt it was: a timed-out first submit that lands late makes the retry revert
+      // AlreadyCredited, and that retry must reconcile even though its own nonce was never burned. The room server
+      // keeps a finding's points fixed across attempts (ProvenFinding.attested), so the recorded points match.
+      const effect = async () =>
+        (await view<boolean>(relay, relayAbi, "creditedFinding", [c.jobId, c.findingId])) &&
+        BigInt(await view<number>(await escrow(), escrowAbi, "pointsOf", [c.jobId, c.steerer])) >= BigInt(c.points);
+      const anyAttempt = async () => true; // the finding, not this nonce, is what must have landed
+      return reconciled("credit", () => send("creditBySig", relay, data), () => recoverCredit(domain, c, sig), c.nonce, effect, anyAttempt);
     },
     release(r: Release, sig: Hex) {
       const data = encodeFunctionData({ abi: relayAbi, functionName: "releaseBySig", args: [r.jobId, r.approve, r.nonce, r.expiry, sig] });

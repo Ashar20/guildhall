@@ -3,7 +3,8 @@
  * escrow relay (Tachi) and the score writer (Sepolia). Routes and checks live in room-server.ts
  * (importable by tests without starting a listener).
  *
- * Relay: TACHI_RPC_URL + TACHI_RELAY_KEY + ESCROW_RELAY_ADDRESS → tachiRelay.
+ * Relay: TACHI_RPC_URL + TACHI_RELAY_KEY + ESCROW_RELAY_ADDRESS + CREDIT_ATTESTOR_KEY → tachiRelay. CREDIT_ATTESTOR_KEY's
+ * address is GuildEscrowRelay.attestor: it co-signs each credit after the server's finding checks.
  * Scores: SCORER_KEY + SEPOLIA_RPC_URL → ensScores. SCORER_KEY is a wallet that only holds
  * ROLE_SET_TEXT on the platform resolver (scripts/setup-scorer.ts); the server never reads DEPLOYER_KEY.
  * Agents: TACHI_RPC_URL + AGENT_REGISTRY_ADDRESS + AGENT_REGISTRY_FROM_HEIGHT → AgentRegistered logs; the same
@@ -72,9 +73,24 @@ const ens = ensClient();
 let relay: EscrowRelay;
 const relayMissing = config.missing.relay;
 if (relayMissing.length === 0) {
-  const real = tachiRelay({ client: new TachiClient({ baseUrl: env.TACHI_RPC_URL! }), key: secret("TACHI_RELAY_KEY"), relay: escrow!.relay, registry: registry?.address });
+  const real = tachiRelay({
+    client: new TachiClient({ baseUrl: env.TACHI_RPC_URL! }),
+    key: secret("TACHI_RELAY_KEY"),
+    attestorKey: secret("CREDIT_ATTESTOR_KEY"),
+    relay: escrow!.relay,
+    registry: registry?.address,
+  });
   relay = real;
-  console.log(`escrow relay: Tachi (${env.TACHI_RPC_URL}), relay ${escrow!.relay}, registry ${registry?.address ?? "none (feedback unavailable)"}, sender ${real.sender}`);
+  console.log(`escrow relay: Tachi (${env.TACHI_RPC_URL}), relay ${escrow!.relay}, registry ${registry?.address ?? "none (feedback unavailable)"}, sender ${real.sender}, credit attestor ${real.attestor}`);
+  // A relay deployed for another attestor reverts every credit (BadSig): say so at startup, not at the first credit.
+  real.attestorOnChain().then(
+    (onChain) => {
+      if (onChain.toLowerCase() !== real.attestor.toLowerCase()) {
+        console.error(`CREDIT_ATTESTOR_KEY is ${real.attestor} but GuildEscrowRelay.attestor is ${onChain}: credits will revert (redeploy with npm run seed, or set the matching key)`);
+      }
+    },
+    (e) => console.warn(`could not read GuildEscrowRelay.attestor: ${e instanceof Error ? e.message : String(e)}`),
+  );
 } else {
   relay = fakeRelay();
   console.warn(`escrow relay: FAKE (ALLOW_FAKE=1), in-memory, nothing reaches Tachi (missing ${relayMissing.join(", ")})`);

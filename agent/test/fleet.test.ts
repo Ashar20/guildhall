@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Address } from "viem";
-import { FLEET, SEEDED_AGENT, childName, founderName, founderTaken, ineligibleReason, planFleet, standing, type FleetMember, type JobRating } from "../src/fleet.js";
+import { FLEET, SEEDED_AGENT, childName, founderName, founderTaken, ineligibleReason, namesToMigrate, planFleet, splitUnmigrated, staleRegistrationKeys, standing, type FleetMember, type JobRating } from "../src/fleet.js";
 
 const owner = "0x1111111111111111111111111111111111111111" as Address;
 const A = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa" as Address;
@@ -218,4 +218,44 @@ test("founderTaken: only a half-made founder (parent-less gen 1 in the key store
   assert.ok(taken.has("x-g2.agents.guildhall.eth"), "a pending child in the key store");
   assert.ok(taken.has("other.agents.guildhall.eth"));
   assert.throws(() => founderName("audit", taken), /already/);
+});
+
+const P = (n: string) => `${n}.agents.guildhall.eth`;
+const probe = (n: string, generation: number, hasFleetRecords: boolean, registeredNow: boolean) => ({ ensName: P(n), generation, hasFleetRecords, registeredNow });
+
+test("namesToMigrate: fleet records on ENS and not registered now; retired included; oldest generation first", () => {
+  const store = [P("sentinel-g3"), P("audit"), P("audit-g2"), P("sentinel"), P("sentinel-g2"), P("nofleet"), "other.example.eth"];
+  const probes = [
+    probe("audit", 1, true, true), // seed already registered it
+    probe("audit-g2", 2, true, false),
+    probe("sentinel", 1, true, false),
+    probe("sentinel-g2", 2, true, false),
+    probe("sentinel-g3", 3, true, false),
+    probe("nofleet", 1, false, false), // key store only, nothing on ENS
+  ];
+  assert.deepEqual(namesToMigrate(store, probes), [P("sentinel"), P("audit-g2"), P("sentinel-g2"), P("sentinel-g3")]);
+  // idempotent: once all are registered nothing is left
+  assert.deepEqual(namesToMigrate(store, probes.map((p) => ({ ...p, registeredNow: true }))), []);
+  // a name in the store without a probe is not planned
+  assert.deepEqual(namesToMigrate([P("ghost")], probes), []);
+});
+
+test("staleRegistrationKeys: dedupes, drops empties and the new key", () => {
+  const n = "agent-registration[0xnew][3]";
+  assert.deepEqual(staleRegistrationKeys(n, ["agent-registration[0xold][1]", n, "", "agent-registration[0xold][1]", "agent-registration[0xold][4]"]), [
+    "agent-registration[0xold][1]",
+    "agent-registration[0xold][4]",
+  ]);
+  assert.deepEqual(staleRegistrationKeys(n, []), []);
+});
+
+test("splitUnmigrated: unregistered key-store children with ENS fleet records are not resumed; half-made ones still are", () => {
+  const pend = [
+    { ensName: P("a-g2"), parent: P("a"), generation: 2 }, // old registry, has records
+    { ensName: P("b-g2"), parent: P("b"), generation: 2 }, // crashed before anything on ENS
+    { ensName: P("c-g2"), parent: P("c"), generation: 2 }, // a member (registered), name incomplete
+  ];
+  const r = splitUnmigrated(pend, new Set([P("c-g2")]), new Set([P("a-g2"), P("c-g2")]));
+  assert.deepEqual(r.unmigrated.map((p) => p.ensName), [P("a-g2")]);
+  assert.deepEqual(r.resume.map((p) => p.ensName), [P("b-g2"), P("c-g2")]);
 });

@@ -9,6 +9,7 @@ import {
     ACCEPT_LEAD_TYPEHASH,
     SET_EVALUATOR_TYPEHASH,
     CREDIT_TYPEHASH,
+    CREDIT_ATTEST_TYPEHASH,
     RELEASE_TYPEHASH
 } from "./EscrowSigs.sol";
 
@@ -31,20 +32,28 @@ contract GuildEscrowRelay {
     address private immutable deployer;
     /// @notice chainId is constructor-given (Sepolia, where users' wallets are), not block.chainid.
     bytes32 public immutable DOMAIN_SEPARATOR;
+    /// @notice The room server's credit-attestor key. A credit needs its CreditAttest beside the lead's
+    ///         Credit: the server signs only after checking the finding is proven and is the steerer's.
+    address public immutable attestor;
 
     mapping(address => mapping(uint256 => bool)) public usedNonce;
     /// @notice jobId => room namehash, recorded at createJobBySig (with a relay bound, the escrow only
     ///         creates jobs through it). A replacement lead accepts for this room.
     mapping(uint256 => bytes32) public roomOf;
+    /// @notice jobId => findingId (keccak256 of the server's finding id) => credited. Once per finding.
+    mapping(uint256 => mapping(bytes32 => bool)) public creditedFinding;
 
     error BadSig();
     error Expired();
     error NonceUsed();
     error NotDeployer();
+    error AlreadyCredited();
 
     /// @dev Deploy order: relay, then GuildEscrow(..., relay), then relay.init(escrow).
-    constructor(uint256 sigChainId, bytes32 domainSalt) {
+    /// @param _attestor the room server's credit-attestor address (CREDIT_ATTESTOR_KEY).
+    constructor(uint256 sigChainId, bytes32 domainSalt, address _attestor) {
         deployer = msg.sender;
+        attestor = _attestor;
         DOMAIN_SEPARATOR = keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract,bytes32 salt)"),
@@ -63,7 +72,7 @@ contract GuildEscrowRelay {
     function init(GuildEscrow _escrow) external {
         if (msg.sender != deployer || address(escrow) != address(0)) revert NotDeployer();
         escrow = _escrow;
-        token = IPermit(address(_escrow.token()));
+        token = IPermit(address(uint160(_escrowWord(abi.encodeWithSelector(_escrow.token.selector), 0))));
     }
 
     /// @notice Lock a job's fee: client's CreateJob + TestUSD permit, and the named lead's AcceptLead.
@@ -103,13 +112,48 @@ contract GuildEscrowRelay {
         _call(abi.encodeCall(GuildEscrow.setEvaluator, (jobId, evaluator)), client);
     }
 
-    /// @notice Evaluator credits points to a steerer.
-    function creditBySig(uint256 jobId, address steerer, uint32 points, uint256 nonce, uint64 expiry, bytes calldata sig)
-        external
-    {
+    /// @notice Evaluator credits points to a steerer for one finding; the attestor co-signs the same
+    ///         fields (CreditAttest). Each finding is credited once per job. Both signers burn `nonce`.
+    function creditBySig(
+        uint256 jobId,
+        address steerer,
+        uint32 points,
+        bytes32 findingId,
+        uint256 nonce,
+        uint64 expiry,
+        bytes calldata leadSig,
+        bytes calldata attestorSig
+    ) external {
+        if (creditedFinding[jobId][findingId]) revert AlreadyCredited();
+        creditedFinding[jobId][findingId] = true;
         address evaluator = _evaluator(jobId);
-        _expect(evaluator, keccak256(abi.encode(CREDIT_TYPEHASH, jobId, steerer, points, nonce, expiry)), nonce, expiry, sig);
+        _expectCredit(
+            evaluator,
+            abi.encode(CREDIT_TYPEHASH, jobId, steerer, points, findingId, nonce, expiry),
+            nonce,
+            expiry,
+            leadSig,
+            attestorSig
+        );
         _call(abi.encodeCall(GuildEscrow.creditSteer, (jobId, steerer, points)), evaluator);
+    }
+
+    /// @dev `m` is the lead's abi-encoded Credit; the attestor's CreditAttest differs only in the
+    ///      typehash (the first word), so the same buffer is reused (code size).
+    function _expectCredit(
+        address lead,
+        bytes memory m,
+        uint256 nonce,
+        uint64 expiry,
+        bytes calldata leadSig,
+        bytes calldata attestorSig
+    ) private {
+        _expect(lead, keccak256(m), nonce, expiry, leadSig);
+        bytes32 attestType = CREDIT_ATTEST_TYPEHASH;
+        assembly ("memory-safe") {
+            mstore(add(m, 32), attestType)
+        }
+        _expect(attestor, keccak256(m), nonce, expiry, attestorSig);
     }
 
     /// @notice Evaluator approves (pays out) or rejects (lead fee, rest refunded) the job.
@@ -127,9 +171,8 @@ contract GuildEscrowRelay {
         private
         returns (address client)
     {
-        uint16 leadBps;
-        (client,,,,,,, leadBps) = escrow.jobs(jobId);
-        _expect(lead, _acceptHash(roomOf[jobId], client, leadBps, nonce, expiry), nonce, expiry, sig);
+        client = address(uint160(_jobWord(jobId, 0)));
+        _expect(lead, _acceptHash(roomOf[jobId], client, uint16(_jobWord(jobId, 7)), nonce, expiry), nonce, expiry, sig);
     }
 
     function _acceptHash(bytes32 roomNode, address client, uint16 leadBps, uint256 nonce, uint64 expiry)
@@ -146,8 +189,24 @@ contract GuildEscrowRelay {
         );
     }
 
-    function _evaluator(uint256 jobId) private view returns (address e) {
-        (,, e,,,,,) = escrow.jobs(jobId);
+    function _evaluator(uint256 jobId) private view returns (address) {
+        return address(uint160(_jobWord(jobId, 2)));
+    }
+
+    /// @dev Word `i` of escrow.jobs(jobId): 0 client, 2 evaluator, 7 leadBps.
+    function _jobWord(uint256 jobId, uint256 i) private view returns (uint256) {
+        return _escrowWord(abi.encodeWithSelector(bytes4(keccak256("jobs(uint256)")), jobId), i);
+    }
+
+    /// @dev Word `i` of an escrow view's return data, read raw instead of ABI-decoding: the escrow is
+    ///      ours, and the decoders cost deploy bytes (Tachi cap).
+    function _escrowWord(bytes memory data, uint256 i) private view returns (uint256 w) {
+        address e = address(escrow);
+        assembly ("memory-safe") {
+            if iszero(staticcall(gas(), e, add(data, 32), mload(data), 0, 0)) { revert(0, 0) }
+            returndatacopy(0, shl(5, i), 32) // reverts past the end of the return data (e.g. no escrow bound yet)
+            w := mload(0)
+        }
     }
 
     function _expect(address expected, bytes32 structHash, uint256 nonce, uint64 expiry, bytes calldata sig) private {
@@ -158,10 +217,16 @@ contract GuildEscrowRelay {
     function _signer(bytes32 structHash, uint256 nonce, uint64 expiry, bytes calldata sig) private returns (address s) {
         if (block.timestamp > expiry) revert Expired();
         if (sig.length != 65) revert BadSig();
-        bytes32 r = bytes32(sig[0:32]);
-        bytes32 sv = bytes32(sig[32:64]);
+        bytes32 r;
+        bytes32 sv;
+        uint8 v;
+        assembly ("memory-safe") { // length checked above; raw reads instead of bounds-checked slices (code size)
+            r := calldataload(sig.offset)
+            sv := calldataload(add(sig.offset, 32))
+            v := byte(0, calldataload(add(sig.offset, 64)))
+        }
         if (uint256(sv) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) revert BadSig();
-        s = ecrecover(keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR, structHash)), uint8(sig[64]), r, sv);
+        s = ecrecover(keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR, structHash)), v, r, sv);
         if (s == address(0)) revert BadSig();
         if (usedNonce[s][nonce]) revert NonceUsed();
         usedNonce[s][nonce] = true;

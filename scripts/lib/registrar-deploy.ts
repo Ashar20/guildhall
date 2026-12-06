@@ -128,7 +128,18 @@ const registrarViews = [
  */
 export async function deployRegistrar(
   d: Deployer,
-  o: { contract: string; envKeys: string[]; registry: Address; resolver: Address; parent: string; resolverRoles: bigint },
+  o: {
+    contract: string;
+    envKeys: string[];
+    registry: Address;
+    resolver: Address;
+    parent: string;
+    resolverRoles: bigint;
+    /** A view only the current version has (an older deployment at envKeys[0] then counts as not deployed). */
+    requireView?: string;
+    /** Runs after deploy/reuse and before any role is granted (e.g. preload + seal while nobody can register yet). */
+    beforeGrant?: (registrar: Address) => Promise<void>;
+  },
 ): Promise<Address> {
   const { pub, wallet, send } = d;
   const parentDns = dnsEncode(o.parent);
@@ -137,6 +148,10 @@ export async function deployRegistrar(
 
   const matches = async (addr: Address) => {
     if (!(await pub.getCode({ address: addr }))) return false;
+    if (o.requireView) {
+      const abi = [{ type: "function", name: o.requireView, stateMutability: "view", inputs: [], outputs: [{ type: "bool" }] }] as const;
+      try { await pub.readContract({ address: addr, abi, functionName: o.requireView }); } catch { return false; }
+    }
     const [reg, res, dns] = await Promise.all(registrarViews.map((f) => pub.readContract({ address: addr, abi: registrarViews, functionName: f.name })));
     return isAddressEqual(reg as Address, o.registry) && isAddressEqual(res as Address, o.resolver) && (dns as Hex).toLowerCase() === parentDns.toLowerCase();
   };
@@ -156,6 +171,8 @@ export async function deployRegistrar(
     save(registrar);
     console.log(`deploy ${o.contract} ${registrar}: ${hash}`);
   }
+
+  await o.beforeGrant?.(registrar);
 
   if (await pub.readContract({ address: o.registry, abi: registryAbi, functionName: "hasRootRoles", args: [ROLE_REGISTRAR, registrar] })) {
     console.log("skip ROLE_REGISTRAR (already done)");

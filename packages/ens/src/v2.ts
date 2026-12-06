@@ -133,6 +133,11 @@ export const certRegistrarAbi = parseAbi([
   "event Registered(string label, address indexed owner, string skills)",
   "error InvalidLabel(string label)",
   "error LabelTaken(string label)",
+  "error WalletHasCert(address owner)",
+  "function certOf(address owner) view returns (string)",
+  "function preload(address[] owners, string[] labels)",
+  "function seal()",
+  "function isSealed() view returns (bool)",
 ]);
 /** contracts/src/RoomRegistrar.sol: a client opens <slug>.rooms.guildhall.eth with its member registry and guild.* rules. */
 export const roomRegistrarAbi = parseAbi([
@@ -156,6 +161,8 @@ const salt = (tag: string, keyType: "bytes32" | "address", key: Hex, version = 0
   );
 export const userRegistrySalt = (name: string, version = 0n) => salt("UserRegistry", "bytes32", namehash(normalize(name)), version);
 export const resolverSalt = (owner: Address, version = 0n) => salt("OwnedResolver", "address", owner, version);
+/** A room's member resolver (one per room, deployed by its client): keyed by the room's namehash. */
+export const roomResolverSalt = (room: string, version = 0n) => salt("RoomResolver", "bytes32", namehash(normalize(room)), version);
 
 const grantTuples = (grants: Grant[]) => grants.map((g) => ({ account: g.account, roleBitmap: g.roles }));
 
@@ -170,11 +177,25 @@ export function deploySubregistryCalldata(parent: string, grants: Grant[]): Call
 
 /** Deploy `owner`'s PermissionedResolver (one per account). Address = factory.predictProxyAddress(sender, resolverSalt(owner)). */
 export function deployResolverCalldata(owner: Address, grants: Grant[] = [{ account: owner, roles: ALL_ROLES }]): Call {
+  return deployResolverProxy(resolverSalt(owner), grants);
+}
+
+function deployResolverProxy(proxySalt: bigint, grants: Grant[]): Call {
   const init = encodeFunctionData({ abi: resolverAbi, functionName: "initialize", args: [grantTuples(grants), []] });
   return {
     to: ENS_V2.factory,
-    data: encodeFunctionData({ abi: factoryAbi, functionName: "deployProxy", args: [ENS_V2.resolverImpl, resolverSalt(owner), init] }),
+    data: encodeFunctionData({ abi: factoryAbi, functionName: "deployProxy", args: [ENS_V2.resolverImpl, proxySalt, init] }),
   };
+}
+
+/**
+ * A room's member resolver: the PermissionedResolver every member name of the room points at, deployed
+ * by the room's client (client = admin, every role). Whoever approves members needs ROLE_SET_ADDRESS on
+ * it: the client has it; a lead gets it at hand-off and loses it at take-back, so a replaced lead can no
+ * longer touch member records. Address = predictProxy(client, roomResolverSalt(room)).
+ */
+export function roomResolverCalldata(room: string, client: Address): Call {
+  return deployResolverProxy(roomResolverSalt(room), [{ account: client, roles: ALL_ROLES }]);
 }
 
 /** Where `deployer`'s factory proxy with `salt` lands (deployed or not). */
@@ -239,6 +260,11 @@ export function revokeRegistrarCalldata(registry: Address, account: Address): Ca
   return { to: registry, data: encodeFunctionData({ abi: registryAbi, functionName: "revokeRootRoles", args: [ROLE_REGISTRAR, account] }) };
 }
 
+/** Revoke resolver-wide roles (e.g. a retired registrar's ROLE_SET_TEXT | ROLE_SET_ADDRESS). Caller needs their admin roles. */
+export function revokeResolverRolesCalldata(resolver: Address, roles: bigint, account: Address): Call {
+  return { to: resolver, data: encodeFunctionData({ abi: resolverAbi, functionName: "revokeRootRoles", args: [roles, account] }) };
+}
+
 /** Grant resolver-wide roles (e.g. ROLE_SET_TEXT | ROLE_SET_ADDRESS) to `account`. Caller needs their admin roles. */
 export function grantResolverRolesCalldata(resolver: Address, roles: bigint, account: Address): Call {
   return { to: resolver, data: encodeFunctionData({ abi: resolverAbi, functionName: "grantRootRoles", args: [roles, account] }) };
@@ -289,6 +315,21 @@ export async function memberRegistryOf(room: string, client: PublicClient = ensC
   if (missing) return null;
   const sub = await client.readContract({ address: registry, abi: registryAbi, functionName: "getSubregistry", args: [label] });
   return sub.toLowerCase() === ZERO_ADDRESS ? null : sub;
+}
+
+/**
+ * A room's member resolver (roomResolverCalldata) once deployed: predicted from the room's holder (its
+ * client) and roomResolverSalt(room). Null for a missing room and for rooms opened before room
+ * resolvers existed (no code there): those keep member records in the approver's own resolver. Read
+ * errors throw.
+ */
+export async function roomResolverOf(room: string, client: PublicClient = ensClient()): Promise<Address | null> {
+  const owner = await nameOwner(room, client);
+  if (!owner) return null;
+  const resolver = await predictProxy(owner, roomResolverSalt(room), client);
+  // errors propagate: an RPC failure must not read as "old room" (isMember would skip the resolver check)
+  const code = await client.getCode({ address: resolver });
+  return code && code !== "0x" ? resolver : null;
 }
 
 /**

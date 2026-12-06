@@ -10,6 +10,11 @@
  * for the Tachi deployment; the `salt` pins the deployment (TACHI_SALT on Tachi, SEPOLIA_SALT on
  * the Sepolia mirror). TestUSD permits use `tokenDomain` with the TestUSD address and same salt.
  *
+ * Credits need two signatures over the same fields: the lead's `Credit` and the room server's
+ * `CreditAttest` (its credit-attestor key, GuildEscrowRelay.attestor), which the server signs only after
+ * checking the finding is proven, is the steerer's and is not yet credited. `findingId` is
+ * `findingIdHash(<the server's finding id, e.g. "J12-1">)`; the relay credits each finding once.
+ *
  * Agent feedback (AgentRegistry.giveFeedbackBySig) uses `registryDomain`: verifyingContract is the
  * **AgentRegistry**, same chainId and salt convention. The signer must be the finished job's client or
  * evaluator; the room server relays it.
@@ -93,6 +98,16 @@ export const ESCROW_TYPES = {
     { name: "jobId", type: "uint256" },
     { name: "steerer", type: "address" },
     { name: "points", type: "uint32" },
+    { name: "findingId", type: "bytes32" },
+    { name: "nonce", type: "uint256" },
+    { name: "expiry", type: "uint64" },
+  ],
+  /** Same fields as Credit, signed by the relay's attestor (the room server). */
+  CreditAttest: [
+    { name: "jobId", type: "uint256" },
+    { name: "steerer", type: "address" },
+    { name: "points", type: "uint32" },
+    { name: "findingId", type: "bytes32" },
     { name: "nonce", type: "uint256" },
     { name: "expiry", type: "uint64" },
   ],
@@ -141,8 +156,11 @@ export type CreateJobReq = {
 export type AcceptLead = { roomNode: Hex; client: Address; leadBps: number; nonce: bigint; expiry: bigint };
 /** Signed by the client. */
 export type SetEvaluator = { jobId: bigint; evaluator: Address; nonce: bigint; expiry: bigint };
-/** Signed by the evaluator. */
-export type Credit = { jobId: bigint; steerer: Address; points: number; nonce: bigint; expiry: bigint };
+/** Signed by the evaluator, and (as CreditAttest, same fields) by the relay's attestor. findingId = findingIdHash(id). */
+export type Credit = { jobId: bigint; steerer: Address; points: number; findingId: Hex; nonce: bigint; expiry: bigint };
+
+/** keccak256 of the room server's finding id string (e.g. "J12-1"): the Credit's `findingId`. */
+export const findingIdHash = (id: string): Hex => keccak256(toHex(id));
 /** Signed by the evaluator; approve = false rejects. */
 export type Release = { jobId: bigint; approve: boolean; nonce: bigint; expiry: bigint };
 
@@ -191,6 +209,8 @@ export const signCreateJob = (s: Signer, d: EscrowDomain, m: CreateJobReq) => si
 export const signAcceptLead = (s: Signer, d: EscrowDomain, m: AcceptLead) => sign(s, d, "AcceptLead", m);
 export const signSetEvaluator = (s: Signer, d: EscrowDomain, m: SetEvaluator) => sign(s, d, "SetEvaluator", m);
 export const signCredit = (s: Signer, d: EscrowDomain, m: Credit) => sign(s, d, "Credit", m);
+/** The room server's attestation for a lead's Credit (same message). */
+export const signCreditAttest = (s: Signer, d: EscrowDomain, m: Credit) => sign(s, d, "CreditAttest", m);
 export const signRelease = (s: Signer, d: EscrowDomain, m: Release) => sign(s, d, "Release", m);
 /** Domain from `registryDomain`. */
 export const signFeedback = (s: Signer, d: EscrowDomain, m: Feedback) => sign(s, d, "Feedback", m);
@@ -205,5 +225,6 @@ export const recoverCreateJob = (d: EscrowDomain, m: CreateJobReq, sig: Hex) => 
 export const recoverAcceptLead = (d: EscrowDomain, m: AcceptLead, sig: Hex) => recover(d, "AcceptLead", m, sig);
 export const recoverSetEvaluator = (d: EscrowDomain, m: SetEvaluator, sig: Hex) => recover(d, "SetEvaluator", m, sig);
 export const recoverCredit = (d: EscrowDomain, m: Credit, sig: Hex) => recover(d, "Credit", m, sig);
+export const recoverCreditAttest = (d: EscrowDomain, m: Credit, sig: Hex) => recover(d, "CreditAttest", m, sig);
 export const recoverRelease = (d: EscrowDomain, m: Release, sig: Hex) => recover(d, "Release", m, sig);
 export const recoverFeedback = (d: EscrowDomain, m: Feedback, sig: Hex) => recover(d, "Feedback", m, sig);

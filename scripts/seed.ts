@@ -12,7 +12,9 @@
  * ENSIP-25 agent-registration record is cleared on Sepolia). The same holds when only AgentRegistry's code
  * changed (e.g. giveFeedbackBySig): a registry counts as existing only if its code is current:
  *   1. TestUSD(11155111, TACHI_SALT)
- *   2. GuildEscrowRelay(11155111, TACHI_SALT)
+ *   2. GuildEscrowRelay(11155111, TACHI_SALT, attestor): attestor = the address of CREDIT_ATTESTOR_KEY (the room
+ *      server's credit co-signer; generated into .env if missing, never printed). A relay whose attestor() is
+ *      another address is stale and redeployed (with a new escrow and registry, as for a code change).
  *   3. GuildEscrow(TestUSD, PLATFORM_ADDRESS, 1000, 3000, relay)
  *   4. relay.init(escrow)
  *   5. AgentRegistry(escrow, 11155111, TACHI_SALT): kept only if its runtime code is the current build
@@ -57,6 +59,7 @@ import {
   type Address,
   type Hex,
 } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { TACHI_SALT, SEPOLIA_CHAIN_ID } from "@guildhall/steer";
 import { TACHI_CHAIN_ID, agentRegistrationKey } from "../packages/ens/src/erc7930.js";
 import { ENS_V2, readTextFrom, registryAbi } from "../packages/ens/src/v2.js";
@@ -130,6 +133,7 @@ const tachiAbi = parseAbi([
   "function relay() view returns (address)",
   "function platform() view returns (address)",
   "function escrow() view returns (address)",
+  "function attestor() view returns (address)",
   "function init(address escrow)",
   "function balanceOf(address) view returns (uint256)",
   "function register(bytes32 node, string ensName, string capability, string endpoint) returns (uint256)",
@@ -143,6 +147,23 @@ const domainSeparator = (name: string, at: Address) =>
     ),
   );
 const domainArgs = encodeAbiParameters([{ type: "uint256" }, { type: "bytes32" }], [BigInt(SEPOLIA_CHAIN_ID), TACHI_SALT]);
+
+/**
+ * The credit-attestor's address: CREDIT_ATTESTOR_KEY from .env, generated into .env when missing (the key is
+ * never printed). The room server signs each credit's CreditAttest with it; the relay is deployed for its address.
+ */
+function creditAttestor(): Address {
+  let key = process.env.CREDIT_ATTESTOR_KEY?.trim();
+  if (!key) {
+    key = generatePrivateKey();
+    save({ CREDIT_ATTESTOR_KEY: key });
+    done("generated CREDIT_ATTESTOR_KEY (written to .env, not printed); give it to the room server");
+  }
+  if (!/^(0x)?[0-9a-fA-F]{64}$/.test(key)) throw new Error("CREDIT_ATTESTOR_KEY must be a 32-byte hex key");
+  const addr = privateKeyToAccount(`0x${key.replace(/^0x/, "")}`).address;
+  if (process.env.CREDIT_ATTESTOR_ADDRESS?.trim() !== addr) save({ CREDIT_ATTESTOR_ADDRESS: addr });
+  return addr;
+}
 
 async function seedTachi() {
   console.log(`\n== Tachi Signet (sender ${relayKey.address}) ==`);
@@ -160,8 +181,10 @@ async function seedTachi() {
   }
   const usdAddr = getAddress(usd!);
 
-  // 2. GuildEscrowRelay. Kept only if its code is current AND it is unbound or bound to a current escrow
-  //    (init binds once: an escrow with old code needs a fresh relay).
+  // 2. GuildEscrowRelay. Kept only if its code is current, its attestor is CREDIT_ATTESTOR_KEY's address AND it
+  //    is unbound or bound to a current escrow (init binds once: an escrow with old code needs a fresh relay).
+  const attestor = creditAttestor();
+  console.log(`credit attestor ${attestor}`);
   let relay = process.env.ESCROW_RELAY_ADDRESS;
   let escrow = process.env.ESCROW_ADDRESS;
   const escrowOk = async (a: string | undefined, relayAt: Address) =>
@@ -178,6 +201,11 @@ async function seedTachi() {
       console.log(`stale:  GuildEscrowRelay ${r} (code differs from the current build): redeploying`);
       return false;
     }
+    const onChain = await view<Address>(r, tachiAbi, "attestor");
+    if (!isAddressEqual(onChain, attestor)) {
+      console.log(`stale:  GuildEscrowRelay ${r} trusts attestor ${onChain}, not CREDIT_ATTESTOR_KEY's ${attestor}: redeploying`);
+      return false;
+    }
     const bound = await view<Address>(r, tachiAbi, "escrow");
     if (isAddressEqual(bound, zeroAddress)) return true;
     if (await escrowOk(bound, r)) return true;
@@ -186,7 +214,11 @@ async function seedTachi() {
   })();
   if (relayKept) exists(`GuildEscrowRelay ${relay}`);
   else {
-    relay = await deploy(relayKey, "GuildEscrowRelay", "GuildEscrowRelay", domainArgs);
+    const relayArgs = encodeAbiParameters(
+      [{ type: "uint256" }, { type: "bytes32" }, { type: "address" }],
+      [BigInt(SEPOLIA_CHAIN_ID), TACHI_SALT, attestor],
+    );
+    relay = await deploy(relayKey, "GuildEscrowRelay", "GuildEscrowRelay", relayArgs);
     save({ ESCROW_RELAY_ADDRESS: relay, NEXT_PUBLIC_ESCROW_RELAY: relay });
   }
   const relayAddr = getAddress(relay!);

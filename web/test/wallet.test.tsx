@@ -34,7 +34,7 @@ beforeEach(() => {
   signTypedData.mockClear();
 });
 
-const credit = { jobId: 1n, steerer: "0x00000000000000000000000000000000000000bb", points: 5, nonce: 1n, expiry: 99n } as const;
+const credit = { jobId: 1n, steerer: "0x00000000000000000000000000000000000000bb", points: 5, findingId: `0x${"11".repeat(32)}`, nonce: 1n, expiry: 99n } as const;
 
 describe("<ChainGuard>", () => {
   it("off Sepolia renders Switch to Sepolia instead of the child", () => {

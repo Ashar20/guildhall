@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Address, PublicClient } from "viem";
-import { ROLE_REGISTRAR, ROOM_KEYS, cached, canApproveMembers, isMember, memberName, memberRegistryOf, primaryProfile, readRoom } from "../src/index.js";
+import { ROLE_REGISTRAR, ROOM_KEYS, cached, canApproveMembers, dnsEncode, isMember, memberName, memberRegistryOf, primaryProfile, readRoom, roomResolverSalt } from "../src/index.js";
 
 /** Fake PublicClient backed by maps (name -> addr, "name|key" -> text, addr -> name, name -> avatar). */
 function fakeEns(init: {
@@ -20,6 +20,8 @@ function fakeEns(init: {
     getEnsText: async ({ name: n, key }: { name: string; key: string }) => text.get(`${n}|${key}`) ?? null,
     getEnsName: async ({ address }: { address: Address }) => name.get(address.toLowerCase()) ?? null,
     getEnsAvatar: async ({ name: n }: { name: string }) => avatar.get(n) ?? null,
+    // no registry holds the room: no room resolver, so isMember keeps its plain resolves-to check
+    readContract: async () => "0x0000000000000000000000000000000000000000",
   } as unknown as PublicClient;
   return { client, addr, text, name, avatar, calls };
 }
@@ -40,6 +42,51 @@ test("isMember is true only when the member name resolves to that wallet", async
   assert.equal(await isMember(f.client, ROOM, CERT, ALICE), true);
   assert.equal(await isMember(f.client, ROOM, CERT, ALICE.toLowerCase() as Address), true);
   assert.equal(await isMember(f.client, ROOM, CERT, BOB), false);
+});
+
+/**
+ * A room on chain for isMember: ROOMS holds "demo" (held by CLIENT), MEMBERS (its member registry) holds
+ * member labels with an owner and a resolver; the room's member resolver exists when `roomResolver` is set.
+ */
+function memberChain(o: { roomResolver: boolean; owner: Address; resolver: Address }) {
+  const ROOMS: Address = "0x00000000000000000000000000000000000000a1";
+  const MEMBERS: Address = "0x00000000000000000000000000000000000000f1";
+  const client = {
+    getEnsAddress: async () => ALICE,
+    getCode: async ({ address }: { address: Address }) => (o.roomResolver && address === ROOM_RESOLVER ? "0x6000" : undefined),
+    readContract: async ({ address, functionName, args }: { address: Address; functionName: string; args: unknown[] }) => {
+      if (functionName === "findParentRegistry") return args[0] === dnsEncode(ROOM) ? ROOMS : MEMBERS;
+      if (functionName === "findOwner") return address === ROOMS ? CLIENT : o.owner;
+      if (functionName === "getResolver" && address === MEMBERS) return o.resolver;
+      if (functionName === "predictProxyAddress") {
+        assert.equal(args[1], roomResolverSalt(ROOM));
+        return ROOM_RESOLVER;
+      }
+      throw new Error(`unexpected ${functionName}`);
+    },
+  } as unknown as PublicClient;
+  return client;
+}
+const CLIENT: Address = "0x00000000000000000000000000000000000000C0";
+const LEAD_RESOLVER: Address = "0x00000000000000000000000000000000000000B1";
+const ROOM_RESOLVER: Address = "0x00000000000000000000000000000000000000F2";
+
+test("new room: the member name must point at the room's member resolver and be held by the wallet", async () => {
+  assert.equal(await isMember(memberChain({ roomResolver: true, owner: ALICE, resolver: ROOM_RESOLVER }), ROOM, CERT, ALICE), true);
+  // a lead (while holding ROLE_REGISTRAR) minted the name with its own resolver: not a member, though it resolves to alice
+  assert.equal(await isMember(memberChain({ roomResolver: true, owner: ALICE, resolver: LEAD_RESOLVER }), ROOM, CERT, ALICE), false);
+  // ... or kept the token itself (it could repoint the resolver later): not a member either
+  assert.equal(await isMember(memberChain({ roomResolver: true, owner: BOB, resolver: ROOM_RESOLVER }), ROOM, CERT, ALICE), false);
+});
+
+test("old room (no room resolver): a member name on any resolver still counts", async () => {
+  assert.equal(await isMember(memberChain({ roomResolver: false, owner: BOB, resolver: LEAD_RESOLVER }), ROOM, CERT, ALICE), true);
+});
+
+test("isMember is false when the room resolver can't be read (an RPC error is not an old room)", async () => {
+  const c = memberChain({ roomResolver: true, owner: ALICE, resolver: ROOM_RESOLVER });
+  (c as unknown as { getCode: () => Promise<never> }).getCode = async () => { throw new Error("rpc down"); };
+  assert.equal(await isMember(c, ROOM, CERT, ALICE), false);
 });
 
 test("isMember is false when the lookup throws", async () => {

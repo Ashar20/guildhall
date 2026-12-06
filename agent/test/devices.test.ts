@@ -57,6 +57,7 @@ function fakeEns() {
     getEnsAddress: async ({ name }: { name: string }) => addrs.get(name) ?? null,
     getEnsText: async ({ name, key }: { name: string; key: string }) => text.get(`${name}|${key}`) ?? null,
     readContract: async ({ functionName }: { functionName: string }) => {
+      if (functionName === "findParentRegistry") return "0x0000000000000000000000000000000000000000"; // no registry holds the room: no room resolver (isMember's plain check)
       throw new Error(`fakeEns: unexpected ${functionName}`);
     },
   } as unknown as PublicClient;
@@ -92,20 +93,23 @@ type Ev = { type: string; [k: string]: unknown };
 async function connect(port: number) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/rooms/${ROOM}`);
   const events: Ev[] = [];
+  // each event is consumed by exactly one next() call, matched by type, in any order:
+  // waiting for X never skips an unrelated Y that arrived earlier or in the same tick.
+  const taken = new Set<Ev>();
   const waiters: { type: string; resolve: (e: Ev) => void }[] = [];
   ws.on("message", (raw) => {
     const e = JSON.parse(String(raw)) as Ev;
     events.push(e);
-    for (const w of [...waiters]) if (w.type === e.type) { waiters.splice(waiters.indexOf(w), 1); w.resolve(e); }
+    const w = waiters.find((x) => x.type === e.type);
+    if (w) { waiters.splice(waiters.indexOf(w), 1); taken.add(e); w.resolve(e); }
   });
   await new Promise((r, j) => { ws.once("open", r); ws.once("error", j); });
-  let seen = 0;
-  const next = (type: string, ms = 2000): Promise<Ev> => {
-    const i = events.findIndex((e, k) => k >= seen && e.type === type);
-    if (i >= 0) { seen = i + 1; return Promise.resolve(events[i]!); }
+  const next = (type: string, ms = 5000): Promise<Ev> => {
+    const found = events.find((e) => e.type === type && !taken.has(e));
+    if (found) { taken.add(found); return Promise.resolve(found); }
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error(`timed out waiting for ${type}; got ${events.map((e) => e.type).join(",")}`)), ms);
-      waiters.push({ type, resolve: (e) => { clearTimeout(t); seen = events.length; resolve(e); } });
+      waiters.push({ type, resolve: (e) => { clearTimeout(t); resolve(e); } });
     });
   };
   const send = (o: unknown) => ws.send(wire(o));

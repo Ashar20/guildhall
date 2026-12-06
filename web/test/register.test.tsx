@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { decodeFunctionData } from "viem";
+import { decodeFunctionData, encodeErrorResult } from "viem";
 import { certRegistrarAbi } from "@guildhall/ens";
 
 const WALLET = "0x00000000000000000000000000000000000000aa" as const;
@@ -9,6 +9,8 @@ const REGISTRAR = "0x00000000000000000000000000000000000000c7";
 const sendTransaction = vi.fn(async (_tx: unknown) => "0xhash" as const);
 const waitForTransactionReceipt = vi.fn(async (_a: unknown) => ({ status: "success" }));
 let owner: string | null = null;
+let held = "";
+const readContract = vi.fn(async (_a: unknown) => held);
 
 vi.mock("wagmi", async (orig) => ({
   ...(await orig<typeof import("wagmi")>()),
@@ -22,9 +24,9 @@ vi.mock("@guildhall/ens", async (orig) => ({
   primaryProfile: async () => ({ name: "alice.eth", avatar: null }),
   nameOwner: async () => owner,
 }));
-vi.mock("../lib/ens-client", () => ({ browserEnsClient: () => ({ waitForTransactionReceipt }) }));
+vi.mock("../lib/ens-client", () => ({ browserEnsClient: () => ({ waitForTransactionReceipt, readContract }) }));
 
-import { checkAvailable, labelError, registerTxs } from "../lib/register";
+import { certOfWallet, checkAvailable, labelError, registerErrorMessage, registerTxs } from "../lib/register";
 import RegisterPage from "../app/register/page";
 
 const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({ ok: true }) }));
@@ -40,6 +42,8 @@ beforeEach(() => {
   process.env.NEXT_PUBLIC_ROOM_REGISTRAR = "0x00000000000000000000000000000000000000c8";
   process.env.NEXT_PUBLIC_ESCROW = "0x00000000000000000000000000000000000000e2";
   owner = null;
+  held = "";
+  readContract.mockClear();
   sendTransaction.mockClear();
   waitForTransactionReceipt.mockClear();
   fetchMock.mockClear();
@@ -119,5 +123,39 @@ describe("/register page", () => {
     fireEvent.change(input, { target: { value: "Al" } });
     expect(await screen.findByText(/3.32 characters/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Register" })).toBeDisabled();
+  });
+
+  it("a wallet that already holds a cert shows it and offers no Register", async () => {
+    held = "carol";
+    render(<RegisterPage />);
+    expect(await screen.findByText("This wallet already holds carol.certified.guildhall.eth")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Register" })).toBeNull();
+    expect(sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("a WalletHasCert revert is shown as such", async () => {
+    sendTransaction.mockRejectedValueOnce({
+      shortMessage: "The contract function reverted",
+      cause: { data: encodeErrorResult({ abi: certRegistrarAbi, errorName: "WalletHasCert", args: [WALLET] }) },
+    });
+    render(<RegisterPage />);
+    await screen.findByDisplayValue("alice");
+    fireEvent.click(screen.getByLabelText("security"));
+    const btn = screen.getByRole("button", { name: "Register" });
+    await waitFor(() => expect(btn).toBeEnabled());
+    fireEvent.click(btn);
+    expect(await screen.findByText("This wallet already holds a certification name")).toBeInTheDocument();
+  });
+});
+
+describe("certOfWallet / registerErrorMessage", () => {
+  it("certOfWallet is null for an empty label, the label otherwise", async () => {
+    expect(await certOfWallet({ readContract } as never, WALLET)).toBeNull();
+    held = "carol";
+    expect(await certOfWallet({ readContract } as never, WALLET)).toBe("carol");
+  });
+  it("registerErrorMessage passes other errors through", () => {
+    expect(registerErrorMessage({ shortMessage: "User rejected" })).toBe("User rejected");
+    expect(registerErrorMessage(new Error("execution reverted: WalletHasCert(0x1)"))).toBe("This wallet already holds a certification name");
   });
 });

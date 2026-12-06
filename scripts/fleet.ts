@@ -19,17 +19,25 @@
  *                         made like a child: own key, Tachi registration, own resolver; on the account path its ETH is
  *                         a held payment too. It then earns ratings like any agent and spawns by the fleet rules.
  *
+ *   ... --migrate [--old-registry <addr>] [--old-from <height>] [--dry-run]
+ *                         after AgentRegistry is redeployed (npm run seed re-registers only generation 1): every key-store
+ *                         agent with fleet records on ENS that is not registered on the CURRENT registry is funded with
+ *                         sats if short, registers itself, gets the new ENSIP-25 record on its own resolver, and has the
+ *                         old registry's record cleared (the old registry is AGENT_REGISTRATION_PREVIOUS's, or
+ *                         --old-registry / OLD_AGENT_REGISTRY_ADDRESS; its entries are scanned from --old-from /
+ *                         OLD_AGENT_REGISTRY_FROM_HEIGHT, default 1). Retired agents too; parent/generation/status untouched.
+ *
  * Idempotent and resumable: every step already done on chain (or on disk) is reported as "exists" and costs nothing.
  * --dry-run prints the plan and sends nothing. With nothing to do it exits 0 without sending. Before any spawn it
  * refuses when the deployer or the relay (or, with the account, its treasury) is short of funds. Never prints keys.
  */
 import { pathToFileURL } from "node:url";
-import { decodeEventLog, encodeEventTopics, encodeFunctionData, formatEther, getAddress, isAddressEqual, namehash, parseAbi, parseEther, parseEventLogs, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
+import { decodeEventLog, encodeEventTopics, encodeFunctionData, formatEther, getAddress, isAddressEqual, namehash, parseAbi, isAddress, parseEther, parseEventLogs, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import { txStatusName } from "@bloxchain/sdk";
-import { AGENT_KEYS, ENS_V2, TACHI_CHAIN_ID, agentRegistrationKey, canSetText, readAgentProfile, readTextFrom, registryAbi, setTextCalldata, type AgentProfile } from "../packages/ens/src/index.js";
+import { AGENT_KEYS, ENS_V2, TACHI_CHAIN_ID, agentRegistrationKey, canSetText, nameResolver, readAgentProfile, readTextFrom, registryAbi, setTextCalldata, type AgentProfile } from "../packages/ens/src/index.js";
 import { MAX_LOG_RANGE, agentDirectory, agentRegistryAbi, tachiLogSource, type AgentEntry, type LogSource } from "../agent/src/agents.js";
 import { agentAddress, loadAgentKeys, newAgentKey, saveAgentKey, type AgentKeyStore } from "../agent/src/agent-keys.js";
-import { FLEET, SEEDED_AGENT, founderName, founderTaken, ineligibleReason, planFleet, standing, type FleetAction, type FleetMember, type JobRating, type PendingChild } from "../agent/src/fleet.js";
+import { FLEET, SEEDED_AGENT, founderName, founderTaken, ineligibleReason, namesToMigrate, planFleet, splitUnmigrated, staleRegistrationKeys, standing, type FleetAction, type FleetMember, type JobRating, type MigrationProbe, type PendingChild } from "../agent/src/fleet.js";
 import { copyPlaybook } from "../agent/src/playbook.js";
 import { childFundingState, heldPayments, type FundingState } from "../agent/src/blox.js";
 import {
@@ -249,6 +257,28 @@ async function spawn(c: Ctx, byName: Map<string, Member>, a: Extract<FleetAction
   await makeAgent(c, byName, { child: a.child, generation: a.generation, parent: a.parent.ensName, capability: a.parent.capability });
 }
 
+type Registrar = Pick<Ctx, "relay" | "registry" | "usd" | "findRegistration">;
+
+/** Registration on the current AgentRegistry by the agent's own key (sats from the relay when short); returns its id. */
+async function registerAgent(c: Registrar, name: string, key: Hex, capability: string): Promise<bigint> {
+  const k = tachiKey(key, name);
+  let agentId = await c.findRegistration(k.address, name);
+  if (agentId !== undefined) {
+    exists(`agent #${agentId} ${name} (owner ${k.address})`);
+    return agentId;
+  }
+  if ((await sats(k)) < CHILD_MIN_SATS) await fundSats(c.relay, k, CHILD_FUNDING_SATS, c.usd);
+  else exists(`${name} Tachi key holds sats`);
+  const receipt = await sendEvm(k, `register ${name}`, {
+    to: c.registry,
+    data: encodeFunctionData({ abi: registryAbiExtras, functionName: "register", args: [namehash(name), name, capability, publicUrl() ?? ""] }),
+  });
+  const ev = parseEventLogs({ abi: agentRegistryAbi, eventName: "AgentRegistered", logs: receipt.logs as never })[0];
+  agentId = ev?.args.agentId ?? (await c.findRegistration(k.address, name));
+  if (agentId === undefined) throw new Error(`register ${name}: no AgentRegistered event`);
+  return agentId;
+}
+
 /** A new agent: a spawned child (parent set, inherits the parent's lessons) or an operator-founded generation 1 (none). */
 type NewAgent = { child: string; generation: number; parent: string | null; capability: string };
 
@@ -271,20 +301,7 @@ async function makeAgent(c: Ctx, byName: Map<string, Member>, { child, generatio
   } else console.log(`note:   ${child} is a founder: no parent, starts with an empty playbook`);
 
   // 3. registration on Tachi by the child's own key
-  const k = tachiKey(key, child);
-  let agentId = await c.findRegistration(k.address, child);
-  if (agentId !== undefined) exists(`agent #${agentId} ${child} (owner ${k.address})`);
-  else {
-    if ((await sats(k)) < CHILD_MIN_SATS) await fundSats(c.relay, k, CHILD_FUNDING_SATS, c.usd);
-    else exists(`${child} Tachi key holds sats`);
-    const receipt = await sendEvm(k, `register ${child}`, {
-      to: c.registry,
-      data: encodeFunctionData({ abi: registryAbiExtras, functionName: "register", args: [namehash(child), child, capability, publicUrl() ?? ""] }),
-    });
-    const ev = parseEventLogs({ abi: agentRegistryAbi, eventName: "AgentRegistered", logs: receipt.logs as never })[0];
-    agentId = ev?.args.agentId ?? (await c.findRegistration(k.address, child));
-    if (agentId === undefined) throw new Error(`register ${child}: no AgentRegistered event`);
-  }
+  const agentId = await registerAgent(c, child, key, capability);
 
   // 4. the ENS name on its own resolver, records first; a resume never un-retires a child
   const retired = byName.get(child)?.profile.status === "retired";
@@ -435,10 +452,141 @@ async function review(argv: string[]): Promise<boolean> {
   return true;
 }
 
+// ── --migrate ────────────────────────────────────────────────────────────────
+
+type MigrationItem = { name: string; key: Hex; resolver: Address; capability: string; oldKeys: string[] };
+
+/** True when `name` has fleet records on ENS (guild.generation set on its resolver). */
+async function hasFleetRecords(pub: PublicClient, name: string): Promise<boolean> {
+  const resolver = await nameResolver(name, pub);
+  return !!resolver && (await readTextFrom(resolver, name, AGENT_KEYS.generation, pub)) !== "";
+}
+
+async function migrate(argv: string[]) {
+  const dryRun = argv.includes("--dry-run");
+  const flag = (f: string) => (argv.includes(f) ? argv[argv.indexOf(f) + 1] : undefined);
+  const registry = getAddress(env("AGENT_REGISTRY_ADDRESS"));
+  const fromHeight = Number(env("AGENT_REGISTRY_FROM_HEIGHT"));
+  const source = tachiLogSource(env("TACHI_RPC_URL"));
+  const dir = agentDirectory({ source, registry, fromHeight });
+  const d = deployer();
+  const store = await loadAgentKeys();
+  const entries = await dir.list();
+  const registeredNow = (name: string) => {
+    const owner = agentAddress(store[name]!.key);
+    return entries.some((e) => isAddressEqual(e.owner, owner) && e.node === namehash(name));
+  };
+
+  console.log(`== fleet --migrate (current AgentRegistry ${registry}) ==`);
+  const probes: MigrationProbe[] = [];
+  for (const name of Object.keys(store).filter((n) => n.endsWith(`.${AGENTS_PARENT}`))) {
+    const records = await hasFleetRecords(d.pub, name).catch((e) => {
+      throw new Error(`cannot read the ENS records of ${name} (nothing sent): ${(e as Error).message.split("\n")[0]}`);
+    });
+    const registered = registeredNow(name);
+    if (registered) exists(`${name} registered on the current registry`);
+    else if (!records) console.log(`note:   ${name} has no fleet records on ENS: not a migration candidate`);
+    probes.push({ ensName: name, generation: store[name]!.generation, hasFleetRecords: records, registeredNow: registered });
+  }
+  const names = namesToMigrate(Object.keys(store), probes);
+  if (names.length === 0) {
+    console.log("nothing to migrate");
+    return;
+  }
+
+  // the old registry's entries give each agent's old ids, hence the old ENSIP-25 keys to clear
+  const prevPair = (process.env.AGENT_REGISTRATION_PREVIOUS ?? "").split(":");
+  const oldRaw = flag("--old-registry") ?? process.env.OLD_AGENT_REGISTRY_ADDRESS?.trim() ?? (isAddress(prevPair[0] ?? "") ? prevPair[0] : undefined);
+  const oldRegistry = oldRaw ? getAddress(oldRaw) : undefined;
+  let oldEntries: AgentEntry[] = [];
+  if (oldRegistry && !isAddressEqual(oldRegistry, registry)) {
+    const oldFrom = Number(flag("--old-from") ?? process.env.OLD_AGENT_REGISTRY_FROM_HEIGHT ?? 1);
+    console.log(`old registry ${oldRegistry} (scanning from height ${oldFrom})`);
+    oldEntries = await agentDirectory({ source, registry: oldRegistry, fromHeight: oldFrom }).list();
+  } else console.warn("warn:   no old registry known (AGENT_REGISTRATION_PREVIOUS, --old-registry, OLD_AGENT_REGISTRY_ADDRESS): old ENSIP-25 records will not be cleared");
+
+  const items: MigrationItem[] = [];
+  for (const name of names) {
+    const profile = await readAgentProfile(d.pub, name);
+    if (!profile.resolver) throw new Error(`${name} has no resolver (nothing sent)`);
+    if (!profile.capability) throw new Error(`${name} has no ${AGENT_KEYS.capability} record (nothing sent)`);
+    const key = store[name]!.key;
+    const owner = agentAddress(key);
+    const candidates = oldRegistry
+      ? [
+          ...oldEntries.filter((e) => isAddressEqual(e.owner, owner) && e.node === namehash(name)).map((e) => agentRegistrationKey(TACHI_CHAIN_ID, oldRegistry, e.agentId)),
+          ...(prevPair[0] && prevPair[1] && isAddress(prevPair[0]) && isAddressEqual(prevPair[0], oldRegistry) && /^\d+$/.test(prevPair[1]) && name === SEEDED_AGENT
+            ? [agentRegistrationKey(TACHI_CHAIN_ID, oldRegistry, BigInt(prevPair[1]))] : []),
+        ]
+      : [];
+    items.push({ name, key, resolver: profile.resolver, capability: profile.capability, oldKeys: staleRegistrationKeys("", candidates) });
+  }
+
+  console.log("\nplan:");
+  let fundCount = 0;
+  const short = (k: string) => (k.length > 60 ? `${k.slice(0, 60)}…` : k);
+  for (const it of items) {
+    const k = tachiKey(it.key, it.name);
+    const needsFunds = (await sats(k)) < CHILD_MIN_SATS;
+    if (needsFunds) fundCount++;
+    const stale: string[] = [];
+    for (const old of it.oldKeys) if ((await readTextFrom(it.resolver, it.name, old, d.pub)) !== "") stale.push(old);
+    it.oldKeys = stale;
+    console.log(`  migrate ${it.name} (gen ${store[it.name]!.generation}, ${it.capability}): ${needsFunds ? `fund ${CHILD_FUNDING_SATS} sats, ` : ""}register, set the new ENSIP-25 record${stale.length ? `, clear ${stale.length} old record(s): ${stale.map(short).join(", ")}` : ""}`);
+  }
+  if (dryRun) {
+    console.log("\n--dry-run: nothing sent");
+    return;
+  }
+
+  const relay = tachiKey("TACHI_RELAY_KEY");
+  const startEth = await d.pub.getBalance({ address: d.account.address });
+  const startSats = await sats(relay);
+  const needSats = MIN_RELAY_SATS + CHILD_FUNDING_SATS * BigInt(fundCount);
+  const lacking: string[] = [];
+  if (startEth < MIN_DEPLOYER_ETH) lacking.push(`deployer ${d.account.address} has ${formatEther(startEth)} ETH, needs ${formatEther(MIN_DEPLOYER_ETH)}`);
+  if (startSats < needSats) lacking.push(`relay ${relay.address} has ${startSats} sats, needs ${needSats} (${fundCount} agent(s) to fund)`);
+  if (lacking.length) throw new Error(`refusing to migrate, top up first: ${lacking.join("; ")}`);
+
+  const ctx: Registrar = {
+    relay,
+    registry,
+    usd: getAddress(env("USD_ADDRESS")),
+    findRegistration: async (owner, name) => (await dir.list()).find((e) => isAddressEqual(e.owner, owner) && e.node === namehash(name))?.agentId,
+  };
+  try {
+    for (const it of items) {
+      console.log(`\n== migrate ${it.name} ==`);
+      const agentId = await registerAgent(ctx, it.name, it.key, it.capability);
+      const newKey = agentRegistrationKey(TACHI_CHAIN_ID, registry, agentId);
+      if ((await readTextFrom(it.resolver, it.name, newKey, d.pub)) === "1") exists(`${it.name} text ${short(newKey)}`);
+      else await d.send(`set ${it.name} text ${short(newKey)}`, setTextCalldata(it.resolver, it.name, newKey, "1"));
+      for (const old of staleRegistrationKeys(newKey, it.oldKeys)) {
+        if ((await readTextFrom(it.resolver, it.name, old, d.pub)) === "") exists(`${it.name} old record ${short(old)} cleared`);
+        else {
+          await d.send(`clear ${it.name} old text ${short(old)}`, setTextCalldata(it.resolver, it.name, old, ""));
+          done(`${it.name} old record cleared`);
+        }
+      }
+      done(`${it.name} migrated to agent #${agentId}`);
+    }
+  } finally {
+    console.log(`\n== spent ==`);
+    for (const t of txs) console.log(`Tachi  ${t.what}: ${t.hash}`);
+    const [endEth, endSats] = await Promise.all([d.pub.getBalance({ address: d.account.address }), sats(relay)]).catch(() => [undefined, undefined] as const);
+    if (endEth === undefined || endSats === undefined) console.log("balances: could not be read");
+    else {
+      console.log(`deployer ${formatEther(endEth)} ETH (spent ${formatEther(startEth - endEth)} this run; Sepolia tx hashes above)`);
+      console.log(`relay    ${endSats} sats (spent ${startSats - endSats} this run)`);
+    }
+  }
+}
+
 // ── main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
   if (await review(process.argv)) return;
+  if (process.argv.includes("--migrate")) return migrate(process.argv);
   const dryRun = process.argv.includes("--dry-run");
   const registry = getAddress(env("AGENT_REGISTRY_ADDRESS"));
   const dir = agentDirectory({ source: tachiLogSource(env("TACHI_RPC_URL")), registry, fromHeight: Number(env("AGENT_REGISTRY_FROM_HEIGHT")) });
@@ -455,8 +603,14 @@ async function main() {
   );
   for (const m of members) console.log(`member #${m.agentId} ${m.ensName} gen ${m.generation} ${m.status}: ${ratingReason(m)}${m.recorded ? "" : " (no ENSIP-25 record: no action)"}`);
   for (const note of waiting.values()) console.log(note);
-  const pending = pendingChildren(store, new Set([...complete, ...waiting.keys()]));
   const names = new Set(members.map((m) => m.ensName));
+  // Key-store children missing from the current registry that still have fleet records on ENS predate a registry
+  // redeploy: --migrate re-registers them; a plain run must not resume them as half-made spawns.
+  const maybePending = pendingChildren(store, new Set([...complete, ...waiting.keys()]));
+  const withRecords = new Set<string>();
+  for (const p of maybePending) if (!names.has(p.ensName) && (await hasFleetRecords(d.pub, p.ensName).catch(() => false))) withRecords.add(p.ensName);
+  const { resume: pending, unmigrated } = splitUnmigrated(maybePending, names, withRecords);
+  for (const p of unmigrated) console.log(`note:   ${p.ensName} is not on the current registry (older registry): ignored until npm run fleet -- --migrate`);
   for (const p of pending) if (!names.has(p.parent)) console.warn(`warn:   pending child ${p.ensName}: parent ${p.parent} is not a member, skipped`);
 
   // --found <label>: one new generation-1 agent instead of the rule-based plan. A founder this command left half-made

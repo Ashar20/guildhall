@@ -14,15 +14,17 @@ import {IERC20Min} from "../src/IERC20Min.sol";
 /// the bytecode from `FOUNDRY_PROFILE=tachi forge build` (out-tachi/, fits the 1M gas cap) via the Tachi SDK, in the same order (relay, escrow, relay.init,
 /// registry) with SIG_CHAIN_ID=11155111 DOMAIN_SALT_NAME=tachi-signet. See README "Deploying".
 /// Env: PLATFORM_ADDRESS; SIG_CHAIN_ID (default 11155111, Sepolia: where users' wallets sign);
-///      DOMAIN_SALT_NAME (default "sepolia"; the EIP-712 salt is keccak256 of it).
+///      DOMAIN_SALT_NAME (default "sepolia"; the EIP-712 salt is keccak256 of it);
+///      CREDIT_ATTESTOR_ADDRESS (the room server's credit-attestor, address of CREDIT_ATTESTOR_KEY).
 contract Deploy is Script {
     function run() external {
         address platform = vm.envAddress("PLATFORM_ADDRESS");
         uint256 sigChainId = vm.envOr("SIG_CHAIN_ID", uint256(11155111));
         bytes32 salt = keccak256(bytes(vm.envOr("DOMAIN_SALT_NAME", string("sepolia"))));
+        address attestor = vm.envAddress("CREDIT_ATTESTOR_ADDRESS");
         vm.startBroadcast();
         TestUSD usd = new TestUSD(sigChainId, salt);
-        GuildEscrowRelay relay = new GuildEscrowRelay(sigChainId, salt);
+        GuildEscrowRelay relay = new GuildEscrowRelay(sigChainId, salt, attestor);
         GuildEscrow escrow = new GuildEscrow(IERC20Min(address(usd)), platform, 1000, 3000, address(relay));
         require(escrow.relay() == address(relay), "relay");
         relay.init(escrow);

@@ -14,6 +14,7 @@ import {
     ACCEPT_LEAD_TYPEHASH,
     SET_EVALUATOR_TYPEHASH,
     CREDIT_TYPEHASH,
+    CREDIT_ATTEST_TYPEHASH,
     RELEASE_TYPEHASH
 } from "../src/EscrowSigs.sol";
 
@@ -37,13 +38,18 @@ contract GuildEscrowSigTest is Test {
     uint256 clientKey = 0xC11E;
     uint256 leadKey = 0x1EAD;
     uint256 lead2Key = 0x1EAD2;
+    uint256 attestorKey = 0xA77E57;
     address client;
     address lead;
     address lead2;
+    address attestor;
+    bytes32 constant F1 = keccak256("J1-1");
+    bytes32 constant F2 = keccak256("J1-2");
 
     function setUp() public {
+        attestor = vm.addr(attestorKey);
         usd = new TestUSD(SIG_CHAIN, SALT);
-        relay = new GuildEscrowRelay(SIG_CHAIN, SALT);
+        relay = new GuildEscrowRelay(SIG_CHAIN, SALT, attestor);
         escrow = new GuildEscrow(IERC20Min(address(usd)), platform, 1000, 3000, address(relay));
         relay.init(escrow);
         client = vm.addr(clientKey);
@@ -118,12 +124,41 @@ contract GuildEscrowSigTest is Test {
         return relay.createJobBySig(req, clientSig, _permit(20e6), _accept(leadKey, client, 9, leadExpiry), 9, leadExpiry);
     }
 
-    function _creditSig(uint256 key, uint256 jobId, address steerer, uint32 points, uint256 nonce, uint64 expiry)
+    /// @dev Credit / CreditAttest fields, in typehash order (a static struct abi-encodes as its fields).
+    struct C {
+        uint256 jobId;
+        address steerer;
+        uint32 points;
+        bytes32 findingId;
+        uint256 nonce;
+        uint64 expiry;
+    }
+
+    function _c(uint256 jobId, address steerer, uint32 points, bytes32 findingId, uint256 nonce)
         internal
         view
-        returns (bytes memory)
+        returns (C memory)
     {
-        return _sign(key, keccak256(abi.encode(CREDIT_TYPEHASH, jobId, steerer, points, nonce, expiry)));
+        return C(jobId, steerer, points, findingId, nonce, uint64(block.timestamp + 1 hours));
+    }
+
+    /// @dev The lead's Credit (or anyone's, under the Credit type).
+    function _creditSig(uint256 key, C memory c) internal view returns (bytes memory) {
+        return _sign(key, keccak256(abi.encode(CREDIT_TYPEHASH, c)));
+    }
+
+    /// @dev The attestor's CreditAttest (or anyone's, under the CreditAttest type).
+    function _attestSig(uint256 key, C memory c) internal view returns (bytes memory) {
+        return _sign(key, keccak256(abi.encode(CREDIT_ATTEST_TYPEHASH, c)));
+    }
+
+    function _submit(C memory c, bytes memory leadSig, bytes memory attestorSig) internal {
+        relay.creditBySig(c.jobId, c.steerer, c.points, c.findingId, c.nonce, c.expiry, leadSig, attestorSig);
+    }
+
+    /// @dev The lead's Credit and the attestor's CreditAttest for the same fields, submitted together.
+    function _credit(C memory c) internal {
+        _submit(c, _creditSig(leadKey, c), _attestSig(attestorKey, c));
     }
 
     function _releaseSig(uint256 key, uint256 jobId, bool ok, uint256 nonce, uint64 expiry)
@@ -206,8 +241,10 @@ contract GuildEscrowSigTest is Test {
     function test_creditAndReleaseBySig() public {
         uint256 id = _create();
         uint64 exp = uint64(block.timestamp + 1 hours);
-        relay.creditBySig(id, alice, 3, 1, exp, _creditSig(leadKey, id, alice, 3, 1, exp));
-        relay.creditBySig(id, bob, 1, 2, exp, _creditSig(leadKey, id, bob, 1, 2, exp));
+        _credit(_c(id, alice, 3, F1, 1));
+        _credit(_c(id, bob, 1, F2, 2));
+        assertTrue(relay.creditedFinding(id, F1));
+        assertTrue(relay.usedNonce(attestor, 1));
         relay.releaseBySig(id, true, 3, exp, _releaseSig(leadKey, id, true, 3, exp));
 
         // same split as GuildEscrowLeadTest.test_approvePaysLeadFromOwnerShare
@@ -253,16 +290,22 @@ contract GuildEscrowSigTest is Test {
         assertEq(e, lead2);
 
         // the old lead is out, by signature and directly
-        bytes memory oldCredit = _creditSig(leadKey, id, alice, 1, 7, exp);
-        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
-        relay.creditBySig(id, alice, 1, 7, exp, oldCredit);
+        _expectOldLeadCreditRefused(id);
         vm.prank(lead);
-        vm.expectRevert(GuildEscrow.NotEvaluator.selector);
+        vm.expectRevert(GuildEscrow.NotRelay.selector);
         escrow.creditSteer(id, alice, 1);
 
         relay.releaseBySig(id, true, 8, exp, _releaseSig(lead2Key, id, true, 8, exp));
         assertEq(usd.balanceOf(lead2), 1e6);
         assertEq(usd.balanceOf(lead), 0);
+    }
+
+    function _expectOldLeadCreditRefused(uint256 id) internal {
+        C memory c = _c(id, alice, 1, F1, 7);
+        bytes memory oldCredit = _creditSig(leadKey, c);
+        bytes memory att = _attestSig(attestorKey, c);
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, oldCredit, att);
     }
 
     function test_revert_setEvaluatorBySigNotClient() public {
@@ -277,10 +320,13 @@ contract GuildEscrowSigTest is Test {
     function test_revert_nonceReplay() public {
         uint256 id = _create();
         uint64 exp = uint64(block.timestamp + 1 hours);
-        bytes memory sig = _creditSig(leadKey, id, alice, 1, 1, exp);
-        relay.creditBySig(id, alice, 1, 1, exp, sig);
+        _credit(_c(id, alice, 1, F1, 1));
+        // same nonce, another finding: the lead's nonce is burnt
+        C memory c = _c(id, alice, 1, F2, 1);
+        bytes memory sig = _creditSig(leadKey, c);
+        bytes memory att = _attestSig(attestorKey, c);
         vm.expectRevert(GuildEscrowRelay.NonceUsed.selector);
-        relay.creditBySig(id, alice, 1, 1, exp, sig);
+        _submit(c, sig, att);
         // a different message under a nonce the lead already used is also refused
         bytes memory sig2 = _releaseSig(leadKey, id, true, 9, exp); // 9 was used by the lead's accept
         vm.expectRevert(GuildEscrowRelay.NonceUsed.selector);
@@ -290,30 +336,34 @@ contract GuildEscrowSigTest is Test {
     function test_revert_expired() public {
         uint256 id = _create();
         uint64 exp = uint64(block.timestamp + 1 hours);
-        bytes memory sig = _creditSig(leadKey, id, alice, 1, 1, exp);
+        C memory c = _c(id, alice, 1, F1, 1);
+        bytes memory sig = _creditSig(leadKey, c);
+        bytes memory att = _attestSig(attestorKey, c);
         vm.warp(uint256(exp) + 1);
         vm.expectRevert(GuildEscrowRelay.Expired.selector);
-        relay.creditBySig(id, alice, 1, 1, exp, sig);
+        _submit(c, sig, att);
     }
 
     function test_revert_signatureFromWrongDomainSalt() public {
         uint256 id = _create();
-        uint64 exp = uint64(block.timestamp + 1 hours);
-        bytes32 structHash = keccak256(abi.encode(CREDIT_TYPEHASH, id, alice, uint32(1), uint256(1), exp));
+        C memory c = _c(id, alice, 1, F1, 1);
+        bytes32 structHash = keccak256(abi.encode(CREDIT_TYPEHASH, c));
+        bytes memory att = _attestSig(attestorKey, c);
         bytes memory sig =
             _sign(leadKey, _domain(address(relay), SIG_CHAIN, keccak256("sepolia"), "Guildhall Escrow"), structHash);
         vm.expectRevert(GuildEscrowRelay.BadSig.selector);
-        relay.creditBySig(id, alice, 1, 1, exp, sig);
+        _submit(c, sig, att);
         // and the real block.chainid instead of the signing chain id
         sig = _sign(leadKey, _domain(address(relay), block.chainid, SALT, "Guildhall Escrow"), structHash);
         vm.expectRevert(GuildEscrowRelay.BadSig.selector);
-        relay.creditBySig(id, alice, 1, 1, exp, sig);
+        _submit(c, sig, att);
     }
 
     function test_revert_malformedSignature() public {
         uint256 id = _create();
-        uint64 exp = uint64(block.timestamp + 1 hours);
-        bytes memory sig = _creditSig(leadKey, id, alice, 1, 1, exp);
+        C memory c = _c(id, alice, 1, F1, 1);
+        bytes memory sig = _creditSig(leadKey, c);
+        bytes memory att = _attestSig(attestorKey, c);
         // high-s twin of a valid signature
         bytes32 r;
         bytes32 s;
@@ -325,9 +375,15 @@ contract GuildEscrowSigTest is Test {
         bytes32 highS =
             bytes32(uint256(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141) - uint256(s));
         vm.expectRevert(GuildEscrowRelay.BadSig.selector);
-        relay.creditBySig(id, alice, 1, 1, exp, abi.encodePacked(r, highS, v == 27 ? uint8(28) : uint8(27)));
+        _submit(c, abi.encodePacked(r, highS, v == 27 ? uint8(28) : uint8(27)), att);
         vm.expectRevert(GuildEscrowRelay.BadSig.selector);
-        relay.creditBySig(id, alice, 1, 1, exp, abi.encodePacked(r, s)); // 64 bytes
+        _submit(c, abi.encodePacked(r, s), att); // 64 bytes
+        // v outside {27, 28}: ecrecover yields address(0)
+        uint8[3] memory badV = [0, 1, 29];
+        for (uint256 k; k < 3; ++k) {
+            vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+            _submit(c, abi.encodePacked(r, s, badV[k]), att);
+        }
     }
 
     // ---------- the escrow only trusts the relay ----------
@@ -349,16 +405,109 @@ contract GuildEscrowSigTest is Test {
 
     function test_appendedSignerIgnoredUnlessFromRelay() public {
         uint256 id = _create();
-        // a stranger appends the lead's address to creditSteer calldata: still the stranger
-        (bool ok, bytes memory ret) = address(escrow).call(
-            abi.encodePacked(abi.encodeCall(GuildEscrow.creditSteer, (id, alice, 1)), lead)
-        );
+        // a stranger appends the lead's address to approve calldata: still the stranger
+        (bool ok, bytes memory ret) =
+            address(escrow).call(abi.encodePacked(abi.encodeCall(GuildEscrow.approve, (id)), lead));
         assertFalse(ok);
         assertEq(bytes4(ret), GuildEscrow.NotEvaluator.selector);
     }
 
+    // ---------- credits need the lead and the attestor, once per finding ----------
+
+    function test_revert_directCreditSteerWithRelayBound() public {
+        uint256 id = _create();
+        vm.prank(lead);
+        vm.expectRevert(GuildEscrow.NotRelay.selector);
+        escrow.creditSteer(id, alice, 3);
+    }
+
+    function test_revert_creditWithoutAttestor() public {
+        uint256 id = _create();
+        C memory c = _c(id, alice, 3, F1, 5); // a nonce nobody used yet (the client used 1)
+        bytes memory sig = _creditSig(leadKey, c);
+        // no attestation: the lead's own signature in its place, an empty one, a stranger's
+        bytes memory bad = _attestSig(leadKey, c);
+        vm.expectRevert(GuildEscrowRelay.NonceUsed.selector); // recovers the lead, whose nonce the Credit just burnt
+        _submit(c, sig, bad);
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, sig, "");
+        bad = _attestSig(clientKey, c);
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, sig, bad);
+        // the attestor signed the lead's Credit type instead of CreditAttest
+        bad = _creditSig(attestorKey, c);
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, sig, bad);
+        assertEq(escrow.pointsOf(id, alice), 0);
+        assertFalse(relay.creditedFinding(id, F1));
+    }
+
+    function test_revert_attestationForOtherFields() public {
+        uint256 id = _create();
+        C memory c = _c(id, alice, 3, F1, 1);
+        bytes memory sig = _creditSig(leadKey, c);
+        // the attestor vouched for 1 point, another finding, another steerer
+        bytes memory bad = _attestSig(attestorKey, _c(id, alice, 1, F1, 1));
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, sig, bad);
+        bad = _attestSig(attestorKey, _c(id, alice, 3, F2, 1));
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, sig, bad);
+        bad = _attestSig(attestorKey, _c(id, bob, 3, F1, 1));
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, sig, bad);
+    }
+
+    function test_revert_attestorAloneCannotCredit() public {
+        uint256 id = _create();
+        C memory c = _c(id, alice, 3, F1, 1);
+        bytes memory att = _attestSig(attestorKey, c);
+        // attestor in the lead's slot (as Credit and as CreditAttest)
+        bytes memory asLead = _creditSig(attestorKey, c);
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, asLead, att);
+        vm.expectRevert(GuildEscrowRelay.BadSig.selector);
+        _submit(c, att, att);
+        // and directly
+        vm.prank(attestor);
+        vm.expectRevert(GuildEscrow.NotRelay.selector);
+        escrow.creditSteer(id, alice, 3);
+    }
+
+    function test_revert_sameFindingTwice() public {
+        uint256 id = _create();
+        _credit(_c(id, alice, 2, F1, 1));
+        // fresh nonces, fresh signatures from both: the finding is spent
+        C memory c = _c(id, alice, 2, F1, 2);
+        bytes memory sig = _creditSig(leadKey, c);
+        bytes memory att = _attestSig(attestorKey, c);
+        vm.expectRevert(GuildEscrowRelay.AlreadyCredited.selector);
+        _submit(c, sig, att);
+        // to another steerer too
+        c = _c(id, bob, 2, F1, 3);
+        sig = _creditSig(leadKey, c);
+        att = _attestSig(attestorKey, c);
+        vm.expectRevert(GuildEscrowRelay.AlreadyCredited.selector);
+        _submit(c, sig, att);
+        assertEq(escrow.pointsOf(id, alice), 2);
+        assertEq(escrow.pointsOf(id, bob), 0);
+        // the same finding id on another job is its own finding
+        assertFalse(relay.creditedFinding(id + 1, F1));
+    }
+
+    function test_creditCheckedByEscrowRulesToo() public {
+        uint256 id = _create();
+        // both signed 4 points: the escrow's 1-3 rule still applies (and the revert undoes creditedFinding)
+        C memory c = _c(id, alice, 4, F1, 1);
+        bytes memory sig = _creditSig(leadKey, c);
+        bytes memory att = _attestSig(attestorKey, c);
+        vm.expectRevert(GuildEscrow.BadPoints.selector);
+        _submit(c, sig, att);
+        assertFalse(relay.creditedFinding(id, F1));
+    }
+
     function test_revert_relayInitOnceByDeployerForItsEscrow() public {
-        GuildEscrowRelay r = new GuildEscrowRelay(SIG_CHAIN, SALT);
+        GuildEscrowRelay r = new GuildEscrowRelay(SIG_CHAIN, SALT, attestor);
         GuildEscrow e = new GuildEscrow(IERC20Min(address(usd)), platform, 1000, 3000, address(r));
         vm.prank(alice);
         vm.expectRevert(GuildEscrowRelay.NotDeployer.selector);
@@ -377,6 +526,8 @@ contract GuildEscrowSigTest is Test {
     address constant FX_RELAY = 0x00000000000000000000000000000000000000E5;
     address constant FX_REGISTRY = 0x00000000000000000000000000000000000000E6;
     uint64 constant FX_EXPIRY = 2_000_000_000;
+    bytes32 constant FX_FINDING = keccak256("J1-1"); // finding id "J1-1"
+    address constant FX_ATTESTOR = 0xc48B812bB43401392c037381AcA934F4069C0517; // viem privateKeyToAccount("0x04…04")
     bytes32 constant FX_ROOM = 0xcccc6a1f69952b14d6e4b1070b7c9f9e2771bfcba18d4f16a4fa624745a406b7; // namehash demo.guildhall.eth
     // Printed by `npm test -w @guildhall/steer` (escrow.test.ts "fixtures for the Solidity cross-check").
     bytes constant FX_CREATE_JOB =
@@ -384,7 +535,7 @@ contract GuildEscrowSigTest is Test {
     bytes constant FX_ACCEPT_LEAD =
         hex"0530f4978859a5ff4da1df57abd5cba98b53c11f17893da52572660621f355604324c0a5e193c25ffcc5ccfad93cfc075fee9ca0d9ce2aa630c0d3571eb6e3551b";
     bytes constant FX_CREDIT =
-        hex"d4c162533b315bf1c0e9b8f7b9fe4908a336fd7594407fe28aeb468369d2746f59f333bed06d60001cb318db44670837c9d605d8706e3c8d0cdde9bb6304c5681c";
+        hex"3ffdf789a40f897fbb4e78e851ad344dae18486307a171be93b2134ad4c1f6f35d4ab8516c132d019cc8d9303ae191f8efc874bb5b146cb1e4e68f71392275191c";
     bytes constant FX_SET_EVALUATOR =
         hex"8fbd408b8057da38c3df3ca54efebef8f4c3af49ab87adc67f5412bd3247fc3e26d7fb9140d01523cf246473a83ce6162e994bfc84b22e90d75edf7a601895ad1b";
     bytes constant FX_ACCEPT_LEAD3 =
@@ -395,13 +546,15 @@ contract GuildEscrowSigTest is Test {
         hex"d7bdce4bb8426ab17cca731e126daf0c109d56574a2a9a36539436f9f11cfe123c349ccf863b86340b9cdf11a6cd1c16eaa127b4af072f5018e8d62406bf81cb1c";
     bytes constant FX_LEAD_FEEDBACK =
         hex"8b288deaecbe0980daefd8490a4137e6d073ca9d58db1d7284499c147d7a198d01a809af5a775ad7fa62b8d8f6995ffec252b180624cb2fe4c1055df795e7a901c";
+    bytes constant FX_CREDIT_ATTEST =
+        hex"0d43ce70cb3f9c4ee24828bad833e0f8337a0333354bd275ae510fe9ce43c5aa58a184d3e25af674891cbf34d3130eb7c98e2ac479cadd859b1c7f2170dc08111c";
     uint8 constant FX_PERMIT_V = 28;
     bytes32 constant FX_PERMIT_R = 0x8600900852e661c8d12e088975cebf3c3d35990dba3cc3d4114429cbacbfa1a3;
     bytes32 constant FX_PERMIT_S = 0x04277b1e56610755ff83beb701c5ed8cc0a5ff7da35469aeb56d9a97e0ea8470;
 
     function test_tsFixtureRecovers() public {
         deployCodeTo("TestUSD.sol:TestUSD", abi.encode(SIG_CHAIN, SALT), FX_TOKEN);
-        deployCodeTo("GuildEscrowRelay.sol:GuildEscrowRelay", abi.encode(SIG_CHAIN, SALT), FX_RELAY);
+        deployCodeTo("GuildEscrowRelay.sol:GuildEscrowRelay", abi.encode(SIG_CHAIN, SALT, FX_ATTESTOR), FX_RELAY);
         deployCodeTo(
             "GuildEscrow.sol:GuildEscrow", abi.encode(FX_TOKEN, platform, uint16(1000), uint16(3000), FX_RELAY), FX_ESCROW
         );
@@ -411,6 +564,8 @@ contract GuildEscrowSigTest is Test {
         address fxLead = vm.addr(uint256(0x0202020202020202020202020202020202020202020202020202020202020202));
         assertEq(fxClient, 0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1); // viem privateKeyToAccount("0x01…01")
         assertEq(fxLead, 0x5050A4F4b3f9338C3472dcC01A87C76A144b3c9c);
+        assertEq(vm.addr(uint256(0x0404040404040404040404040404040404040404040404040404040404040404)), FX_ATTESTOR);
+        assertEq(FX_FINDING, 0x388e13314f8b0f50e60b20f7aa5799f5cef885b02c5aa57fd1df9c24a723d27c); // viem findingIdHash("J1-1")
         TestUSD(FX_TOKEN).mint(fxClient, 20e6);
 
         CreateJobReq memory req = CreateJobReq({
@@ -432,8 +587,10 @@ contract GuildEscrowSigTest is Test {
         assertEq(TestUSD(FX_TOKEN).nonces(fxClient), 1, "viem permit accepted by TestUSD");
         assertEq(TestUSD(FX_TOKEN).balanceOf(FX_ESCROW), 20e6);
 
-        GuildEscrowRelay(FX_RELAY).creditBySig(id, address(0x5678), 3, 2, FX_EXPIRY, FX_CREDIT);
-        assertEq(GuildEscrow(FX_ESCROW).pointsOf(id, address(0x5678)), 3, "Credit signer");
+        GuildEscrowRelay(FX_RELAY).creditBySig(
+            id, address(0x5678), 3, FX_FINDING, 2, FX_EXPIRY, FX_CREDIT, FX_CREDIT_ATTEST
+        );
+        assertEq(GuildEscrow(FX_ESCROW).pointsOf(id, address(0x5678)), 3, "Credit + CreditAttest signers");
 
         // client replaces the lead with lead3 (who accepts), lead3 releases
         address fxLead3 = vm.addr(uint256(0x0303030303030303030303030303030303030303030303030303030303030303));
@@ -482,9 +639,9 @@ contract GuildEscrowSigTest is Test {
         _assertUnderCap("TestUSD", used, type(TestUSD).creationCode.length + 64);
 
         g = gasleft();
-        GuildEscrowRelay r = new GuildEscrowRelay(SIG_CHAIN, SALT);
+        GuildEscrowRelay r = new GuildEscrowRelay(SIG_CHAIN, SALT, attestor);
         used = g - gasleft();
-        _assertUnderCap("GuildEscrowRelay", used, type(GuildEscrowRelay).creationCode.length + 64);
+        _assertUnderCap("GuildEscrowRelay", used, type(GuildEscrowRelay).creationCode.length + 96);
 
         g = gasleft();
         GuildEscrow e = new GuildEscrow(IERC20Min(address(u)), platform, 1000, 3000, address(r));

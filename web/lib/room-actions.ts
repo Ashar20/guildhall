@@ -6,18 +6,23 @@
 import type { Address, Hex, PublicClient, WalletClient } from "viem";
 import { namehash, normalize } from "viem/ens";
 import {
+  ROLE_SET_ADDRESS,
   deployResolverCalldata,
   grantRegistrarCalldata,
+  grantResolverRolesCalldata,
   memberName,
   memberRegistryOf,
   predictProxy,
   registerSubnameCalldata,
   resolverSalt,
   revokeRegistrarCalldata,
+  resolverAbi,
+  revokeResolverRolesCalldata,
+  roomResolverOf,
   setAddrCalldata,
   type Call,
 } from "@guildhall/ens";
-import { buildFeedback, type AcceptLead, type Credit, type Feedback, type Release, type ServerEvent, type SetEvaluator } from "@guildhall/steer";
+import { buildFeedback, findingIdHash, type AcceptLead, type Credit, type Feedback, type Release, type ServerEvent, type SetEvaluator } from "@guildhall/steer";
 import { randomNonce, type AgentEntry } from "./post";
 import { WrongChain } from "./wallet-signer";
 import { SEPOLIA_CHAIN_ID } from "./wagmi";
@@ -52,25 +57,54 @@ async function registryOf(room: string, c: PublicClient): Promise<Address> {
 /**
  * Approve = mint `<label>.<room>` (label = the applicant's cert label) to the applicant in the room's
  * member registry, with its address record pointing at the applicant (membership = the name resolves
- * to the wallet). Records go in the approver's own PermissionedResolver: one per account, deployed
- * by the first approval (the platform resolver only lets RoomRegistrar write guild.* text).
+ * to the wallet). Records go in the room's member resolver (deployed by the client at room creation;
+ * the approver holds ROLE_SET_ADDRESS there: the client as admin, a lead from the hand-off):
+ *   register, setAddress
+ * Rooms opened before room resolvers existed keep the old path: the approver's own PermissionedResolver,
+ * one per account, deployed by the first approval:
  *   [deploy resolver (first time only)], register, setAddress
  */
 export async function memberMintTxs(room: string, certName: string, applicant: Address, approver: Address, c: PublicClient): Promise<Call[]> {
   const registry = await registryOf(room, c);
+  const label = normalize(certName).split(".")[0]!;
+  const member = memberName(room, certName);
+  const shared = await roomResolverOf(room, c);
+  // No token roles for the holder (registerSubnameCalldata's default roles = 0): nobody can repoint the
+  // name's resolver away from the room's, where only the client and the current lead write addresses.
+  if (shared) return [registerSubnameCalldata(registry, label, applicant, shared, { roles: 0n }), setAddrCalldata(shared, member, applicant)];
   const resolver = await predictProxy(approver, resolverSalt(approver), c);
   const code = await c.getCode({ address: resolver }).catch(() => undefined);
-  const label = normalize(certName).split(".")[0]!;
   return [
     ...(code && code !== "0x" ? [] : [deployResolverCalldata(approver)]),
     registerSubnameCalldata(registry, label, applicant, resolver),
-    setAddrCalldata(resolver, memberName(room, certName), applicant),
+    setAddrCalldata(resolver, member, applicant),
   ];
 }
 
-/** Hand decisions to the lead: ROLE_REGISTRAR on the member registry. Take back: revoke it. */
-export const handOffTx = async (room: string, lead: Address, c: PublicClient) => grantRegistrarCalldata(await registryOf(room, c), lead);
-export const takeBackTx = async (room: string, lead: Address, c: PublicClient) => revokeRegistrarCalldata(await registryOf(room, c), lead);
+/**
+ * Hand decisions to the lead: ROLE_SET_ADDRESS on the room's member resolver, then ROLE_REGISTRAR on the
+ * member registry (registrar last, so holding it implies both). Take back: revoke the resolver role first,
+ * then the registrar (until the second lands the lead still shows as holding, so [Take back] stays to
+ * retry). Rooms without a room resolver: the registrar role only, as before.
+ */
+export async function handOffTxs(room: string, lead: Address, c: PublicClient): Promise<Call[]> {
+  const [registry, resolver] = await Promise.all([registryOf(room, c), roomResolverOf(room, c)]);
+  return [...(resolver ? [grantResolverRolesCalldata(resolver, ROLE_SET_ADDRESS, lead)] : []), grantRegistrarCalldata(registry, lead)];
+}
+/**
+ * Whether `lead` holds any decision role to take back: ROLE_REGISTRAR (`approves`, cached), or, in a room
+ * with its own member resolver, ROLE_SET_ADDRESS there (left over by a half-done hand-off or take-back).
+ */
+export async function holdsLeadRoles(room: string, lead: Address, approves: boolean, c: PublicClient): Promise<boolean> {
+  if (approves) return true;
+  const resolver = await roomResolverOf(room, c);
+  if (!resolver) return false;
+  return c.readContract({ address: resolver, abi: resolverAbi, functionName: "hasRootRoles", args: [ROLE_SET_ADDRESS, lead] });
+}
+export async function takeBackTxs(room: string, lead: Address, c: PublicClient): Promise<Call[]> {
+  const [registry, resolver] = await Promise.all([registryOf(room, c), roomResolverOf(room, c)]);
+  return [...(resolver ? [revokeResolverRolesCalldata(resolver, ROLE_SET_ADDRESS, lead)] : []), revokeRegistrarCalldata(registry, lead)];
+}
 
 /**
  * Sends txs one by one from the wallet, waiting for each receipt; resolves with their hashes. Off
@@ -104,7 +138,10 @@ export const leadOffer = (room: RoomSnapshot): AcceptLead => ({
 });
 
 export const setEvaluatorMsg = (jobId: string, evaluator: Address): SetEvaluator => ({ jobId: BigInt(jobId), evaluator, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) });
-export const creditMsg = (jobId: string, steerer: Address, points: number): Credit => ({ jobId: BigInt(jobId), steerer, points, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) });
+/** The lead's Credit for one proven finding (`findingId`: the server's id, e.g. "J12-1"; signed as its keccak256). */
+export const creditMsg = (jobId: string, steerer: Address, points: number, findingId: string): Credit => ({
+  jobId: BigInt(jobId), steerer, points, findingId: findingIdHash(findingId), nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S),
+});
 export const releaseMsg = (jobId: string, approve: boolean): Release => ({ jobId: BigInt(jobId), approve, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) });
 
 // ---- agent feedback (AgentRegistry.giveFeedbackBySig, relayed by the room server) ----

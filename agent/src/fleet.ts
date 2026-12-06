@@ -132,3 +132,37 @@ export function planFleet(members: FleetMember[], pending: PendingChild[]): Flee
   }
   return actions;
 }
+
+// ── migration to a redeployed AgentRegistry (npm run fleet -- --migrate) ─────────────────────────────
+
+/** What the fleet job read about one key-store name: its ENS fleet records and its registration on the CURRENT registry. */
+export type MigrationProbe = { ensName: string; generation: number; hasFleetRecords: boolean; registeredNow: boolean };
+
+/**
+ * Key-store names to migrate: a fleet name (under `parent`, e.g. agents.guildhall.eth) that has fleet records on ENS
+ * and is not registered on the current registry. Retired agents are included (history). Oldest generation first,
+ * then by name. A name already registered (seed did generation 1; a finished earlier --migrate) is not listed.
+ */
+export function namesToMigrate(storeNames: string[], probes: MigrationProbe[], parent = "agents.guildhall.eth"): string[] {
+  const byName = new Map(probes.map((p) => [p.ensName, p] as const));
+  return storeNames
+    .filter((n) => n.endsWith(`.${parent}`))
+    .map((n) => byName.get(n))
+    .filter((p): p is MigrationProbe => !!p && p.hasFleetRecords && !p.registeredNow)
+    .sort((a, b) => a.generation - b.generation || (a.ensName < b.ensName ? -1 : a.ensName > b.ensName ? 1 : 0))
+    .map((p) => p.ensName);
+}
+
+/** The ENSIP-25 keys to set to "": every candidate old key (deduplicated) except the new one. */
+export function staleRegistrationKeys(newKey: string, candidates: string[]): string[] {
+  return [...new Set(candidates)].filter((k) => k !== "" && k !== newKey);
+}
+
+/**
+ * Pending children (key store, not complete) that are really unmigrated: not members of the current registry but
+ * with fleet records on ENS. A plain fleet run leaves them to --migrate instead of resuming them as half-made spawns.
+ */
+export function splitUnmigrated(pending: PendingChild[], memberNames: Set<string>, withFleetRecords: Set<string>): { resume: PendingChild[]; unmigrated: PendingChild[] } {
+  const unmigrated = pending.filter((p) => !memberNames.has(p.ensName) && withFleetRecords.has(p.ensName));
+  return { resume: pending.filter((p) => !unmigrated.includes(p)), unmigrated };
+}

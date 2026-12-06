@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeFunctionData, getAddress, type Address, type Hex } from "viem";
 import { namehash } from "viem/ens";
 import { privateKeyToAccount } from "viem/accounts";
-import { ALL_ROLES, ENS_V2, TACHI_CHAIN_ID, factoryAbi, registryAbi, roomRegistrarAbi, userRegistrySalt } from "@guildhall/ens";
+import { ALL_ROLES, ENS_V2, TACHI_CHAIN_ID, factoryAbi, registryAbi, resolverAbi, roomRegistrarAbi, roomResolverSalt, userRegistrySalt } from "@guildhall/ens";
 import { TACHI_SALT, escrowDomain, recoverCreateJob, signCreateJob, signPermit, type CreateJobReq } from "@guildhall/steer";
 
 const me = privateKeyToAccount(`0x${"0c".repeat(32)}`);
@@ -142,9 +142,9 @@ describe("roomSlug", () => {
 
 describe("roomTxs", () => {
   const rules = { target: VAULT, steer: "certified:security", split: "owner=60,steerers=30,platform=10", escrow: ESCROW };
-  it("deploys the client's member registry, then RoomRegistrar.open with it and the guild.* records", async () => {
+  it("deploys the client's member registry and the room's member resolver, then RoomRegistrar.open with the registry and the guild.* records", async () => {
     const txs = await roomTxs("vulnerablevault-k3f9", WALLET, rules, fakeEns as never);
-    expect(txs).toHaveLength(2);
+    expect(txs).toHaveLength(3);
     const room = "vulnerablevault-k3f9.rooms.guildhall.eth";
 
     expect(txs[0]!.to).toBe(ENS_V2.factory);
@@ -156,8 +156,18 @@ describe("roomTxs", () => {
     expect(decodeFunctionData({ abi: registryAbi, data: init }).args).toEqual([[{ account: WALLET, roleBitmap: ALL_ROLES }]]);
     expect(readContract).toHaveBeenCalledWith(expect.objectContaining({ functionName: "predictProxyAddress", args: [WALLET, userRegistrySalt(room)] }));
 
-    expect(txs[1]!.to).toBe(ROOM_REGISTRAR);
-    const open = decodeFunctionData({ abi: roomRegistrarAbi, data: txs[1]!.data });
+    // the room's member resolver: a PermissionedResolver at the room's salt, client = admin (every role)
+    expect(txs[1]!.to).toBe(ENS_V2.factory);
+    const res = decodeFunctionData({ abi: factoryAbi, data: txs[1]!.data });
+    expect(res.functionName).toBe("deployProxy");
+    const [rImpl, rSalt, rInit] = res.args as [Address, bigint, Hex];
+    expect(rImpl.toLowerCase()).toBe(ENS_V2.resolverImpl.toLowerCase());
+    expect(rSalt).toBe(roomResolverSalt(room));
+    expect(rSalt).not.toBe(roomResolverSalt("other-k3f9.rooms.guildhall.eth"));
+    expect(decodeFunctionData({ abi: resolverAbi, data: rInit }).args).toEqual([[{ account: WALLET, roleBitmap: ALL_ROLES }], []]);
+
+    expect(txs[2]!.to).toBe(ROOM_REGISTRAR);
+    const open = decodeFunctionData({ abi: roomRegistrarAbi, data: txs[2]!.data });
     const [slug, members, keys, values] = open.args as [string, Address, string[], string[]];
     expect(slug).toBe("vulnerablevault-k3f9");
     expect(members).toBe(MEMBERS);
@@ -266,13 +276,13 @@ describe("/post page", () => {
     await waitFor(() => expect(btn).toBeEnabled());
     fireEvent.click(btn);
     const retry = await screen.findByRole("button", { name: "Retry" }, { timeout: 8000 });
-    expect(sendTransaction).toHaveBeenCalledTimes(2);
+    expect(sendTransaction).toHaveBeenCalledTimes(3);
     const drafts = () => fetchMock.mock.calls.filter(([u]) => u.endsWith("/jobs/draft"));
     const firstBody = drafts()[0]![1]!.body;
     server.draftStatus = 202;
     fireEvent.click(retry);
     expect(await screen.findByText("Waiting for bob.eth to accept")).toBeInTheDocument();
-    expect(sendTransaction).toHaveBeenCalledTimes(2);
+    expect(sendTransaction).toHaveBeenCalledTimes(3);
     expect(signTypedData).toHaveBeenCalledTimes(2);
     expect(drafts().at(-1)![1]!.body).toBe(firstBody);
   }, 15_000);
@@ -290,11 +300,12 @@ describe("/post page", () => {
     fireEvent.click(btn);
 
     expect(await screen.findByText("Waiting for bob.eth to accept")).toBeInTheDocument();
-    expect(sendTransaction).toHaveBeenCalledTimes(2);
+    expect(sendTransaction).toHaveBeenCalledTimes(3);
     // both signatures come before the first room tx: a rejected signature leaves no room behind
     expect(Math.max(...signTypedData.mock.invocationCallOrder)).toBeLessThan(Math.min(...sendTransaction.mock.invocationCallOrder));
-    const [deployTx, openTx] = sendTransaction.mock.calls.map((c) => c[0] as { to: Address; data: Hex });
+    const [deployTx, resolverTx, openTx] = sendTransaction.mock.calls.map((c) => c[0] as { to: Address; data: Hex });
     expect(deployTx!.to).toBe(ENS_V2.factory);
+    expect(resolverTx!.to).toBe(ENS_V2.factory);
     expect(openTx!.to).toBe(ROOM_REGISTRAR);
     const [slug, , keys, values] = decodeFunctionData({ abi: roomRegistrarAbi, data: openTx!.data }).args as [string, Address, string[], string[]];
     expect(values[keys.indexOf("guild.target")]).toBe(VAULT);
@@ -360,7 +371,7 @@ describe("/post page", () => {
     await waitFor(() => expect(btn).toBeEnabled());
     fireEvent.click(btn);
     expect(await screen.findByText("Waiting for bob.eth to accept")).toBeInTheDocument();
-    const openTx = sendTransaction.mock.calls[1]![0] as { data: Hex };
+    const openTx = sendTransaction.mock.calls[2]![0] as { data: Hex };
     const [, , keys, values] = decodeFunctionData({ abi: roomRegistrarAbi, data: openTx.data }).args as [string, Address, string[], string[]];
     expect(values[keys.indexOf("guild.split")]).toBe("owner=60,steerers=30,platform=10");
   });

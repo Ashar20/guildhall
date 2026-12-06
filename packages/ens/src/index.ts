@@ -12,6 +12,7 @@
 import { createPublicClient, http, type Address, type PublicClient } from "viem";
 import { sepolia } from "viem/chains";
 import { normalize } from "viem/ens";
+import { nameOwner, nameResolver, roomResolverOf } from "./v2.js";
 
 export const CERT_PARENT = process.env.CERT_PARENT ?? "certified.guildhall.eth";
 
@@ -109,10 +110,25 @@ export function memberName(room: string, certName: string): string {
   return `${certName.split(".")[0]}.${room}`;
 }
 
-/** Membership = the member name exists under the room AND resolves to this wallet. Lookup errors count as "no". */
+/**
+ * Membership = the member name exists under the room AND resolves to this wallet. In a room with its own
+ * member resolver (roomResolverOf), the name must also point at that resolver and be held by the wallet:
+ * a lead holding ROLE_REGISTRAR could otherwise mint member names whose records live in a resolver it
+ * keeps writing after take-back (or whose holder could repoint them). Rooms opened before room resolvers
+ * keep the resolves-to check alone. Lookup errors count as "no".
+ */
 export async function isMember(c: PublicClient, room: string, certName: string, wallet: Address): Promise<boolean> {
-  const addr = await c.getEnsAddress({ name: normalize(memberName(room, certName)) }).catch(() => null);
-  return !!addr && addr.toLowerCase() === wallet.toLowerCase();
+  const same = (a: string | null | undefined) => !!a && a.toLowerCase() === wallet.toLowerCase();
+  try {
+    const name = normalize(memberName(room, certName));
+    if (!same(await c.getEnsAddress({ name }))) return false;
+    const shared = await roomResolverOf(room, c);
+    if (!shared) return true;
+    const [resolver, owner] = await Promise.all([nameResolver(name, c), nameOwner(name, c)]);
+    return !!resolver && resolver.toLowerCase() === shared.toLowerCase() && same(owner);
+  } catch {
+    return false;
+  }
 }
 
 /** Primary ENS name (reverse record) and its avatar, for showing people instead of addresses. */

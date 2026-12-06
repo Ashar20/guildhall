@@ -70,12 +70,79 @@ contract CertRegistrarTest is Test {
     }
 
     function test_validLabelEdges() public {
+        string[4] memory ok = ["a-1", "abcdefghijklmnopqrstuvwxyz012345", "a--bc", "abc--d"]; // 32 chars, "--" elsewhere
+        for (uint256 i; i < ok.length; i++) {
+            vm.prank(makeAddr(ok[i]));
+            reg.register(ok[i], "gas");
+            assertEq(registry.owners(ok[i]), makeAddr(ok[i]));
+        }
+    }
+
+    function test_secondRegisterBySameWalletReverts() public {
         vm.startPrank(alice);
-        reg.register("a-1", "gas");
-        reg.register("abcdefghijklmnopqrstuvwxyz012345", "gas"); // 32 chars
-        reg.register("a--bc", "gas"); // "--" elsewhere is fine
-        reg.register("abc--d", "gas");
+        reg.register("alice", "security");
+        assertEq(reg.certOf(alice), "alice");
+        vm.expectRevert(abi.encodeWithSelector(CertRegistrar.WalletHasCert.selector, alice));
+        reg.register("alice2", "gas");
         vm.stopPrank();
-        assertEq(registry.owners("a-1"), alice);
+        assertEq(registry.owners("alice2"), address(0));
+    }
+
+    function test_preloadCountsAsHavingACert() public {
+        address[] memory o = new address[](2);
+        string[] memory l = new string[](2);
+        (o[0], l[0]) = (alice, "alice");
+        (o[1], l[1]) = (bob, "bobby");
+        reg.preload(o, l);
+        assertEq(reg.certOf(alice), "alice");
+        assertEq(reg.certOf(bob), "bobby");
+        reg.seal();
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(CertRegistrar.WalletHasCert.selector, alice));
+        reg.register("fresh", "gas");
+    }
+
+    function test_preloadRejectsDuplicateWalletAndLengthMismatch() public {
+        address[] memory o = new address[](2);
+        string[] memory l = new string[](2);
+        (o[0], l[0]) = (alice, "alice");
+        (o[1], l[1]) = (alice, "alice2");
+        vm.expectRevert(abi.encodeWithSelector(CertRegistrar.WalletHasCert.selector, alice));
+        reg.preload(o, l);
+        string[] memory one = new string[](1);
+        vm.expectRevert(CertRegistrar.LengthMismatch.selector);
+        reg.preload(o, one);
+    }
+
+    function test_preloadAfterSealReverts() public {
+        reg.seal();
+        address[] memory o = new address[](1);
+        string[] memory l = new string[](1);
+        (o[0], l[0]) = (alice, "alice");
+        vm.expectRevert(CertRegistrar.AlreadySealed.selector);
+        reg.preload(o, l);
+    }
+
+    function test_preloadAfterFirstRegisterReverts() public {
+        vm.prank(bob);
+        reg.register("bobby", "gas");
+        address[] memory o = new address[](1);
+        string[] memory l = new string[](1);
+        (o[0], l[0]) = (alice, "alice");
+        vm.expectRevert(CertRegistrar.AlreadySealed.selector);
+        reg.preload(o, l);
+    }
+
+    function test_onlyDeployerPreloadsAndSeals() public {
+        address[] memory o = new address[](1);
+        string[] memory l = new string[](1);
+        (o[0], l[0]) = (alice, "alice");
+        vm.prank(alice);
+        vm.expectRevert(CertRegistrar.NotDeployer.selector);
+        reg.preload(o, l);
+        vm.prank(alice);
+        vm.expectRevert(CertRegistrar.NotDeployer.selector);
+        reg.seal();
+        assertEq(reg.deployer(), address(this));
     }
 }

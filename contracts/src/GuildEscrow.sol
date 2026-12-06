@@ -72,8 +72,8 @@ contract GuildEscrow {
         relay = _relay;
     }
 
-    /// @dev For paths that need the lead's signed acceptance: like `_sender`, but with a relay set,
-    ///      only the relay may call. Direct calls stay open only when relay == address(0).
+    /// @dev For paths that need a co-signature (lead's acceptance, attestor's credit): like `_sender`,
+    ///      but with a relay set, only the relay may call. Direct calls stay open only when relay == address(0).
     function _relayedSender() private view returns (address) {
         if (relay != address(0) && msg.sender != relay) revert NotRelay();
         return _sender();
@@ -121,9 +121,11 @@ contract GuildEscrow {
     }
 
     /// @notice Evaluator credits 1-3 points to a steerer whose steer was accepted (one call per proven steer).
+    ///         With a relay, only through it (creditBySig): the room server's attestor co-signs each credit
+    ///         for one proven finding, so the lead alone can't shift the steerers' share.
     function creditSteer(uint256 jobId, address steerer, uint32 points) external {
         Job storage j = jobs[jobId];
-        if (_sender() != j.evaluator) revert NotEvaluator();
+        if (_relayedSender() != j.evaluator) revert NotEvaluator();
         if (j.status != Status.Open) revert BadStatus();
         if (steerer == j.client || steerer == j.agentOwner || steerer == j.evaluator) revert RoleConflict();
         if (points == 0 || points > 3) revert BadPoints();

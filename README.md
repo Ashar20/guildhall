@@ -183,7 +183,7 @@ deploy [`0xc9fd0490…`](https://sepolia.etherscan.io/tx/0xc9fd0490c822560a0c033
 | Name | Owner | Records / role |
 |---|---|---|
 | `guildhall.eth` | platform | registry `0x78E5f302781BA7b37aaE84015B8f0Ca2b0e8cf8F`; all records on the platform PermissionedResolver `0x1Bc5504BDE0e36Be991daBc88af776323f238cBE` |
-| `certified.guildhall.eth` | platform | registry `0xDe4657A67E103568D95AD92Fd493B671b51c2624`; steerers self-register through CertRegistrar `0x5845F4CCC7e72bC204822538CEfD0aC65521508f` |
+| `certified.guildhall.eth` | platform | registry `0xDe4657A67E103568D95AD92Fd493B671b51c2624`; steerers self-register through CertRegistrar `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` (one cert name per wallet) |
 | `alice.certified.guildhall.eth` | steerer | address = steerer's wallet, `guild.skills`, `guild.score` (written by the platform after a proven steer), `guild.status=active\|revoked` |
 | `rooms.guildhall.eth` | platform | registry `0x505bde9f57596327149299dA564F4F6b7fbCf3a2`; clients open rooms through RoomRegistrar `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5` |
 | `<slug>.rooms.guildhall.eth` | client | the room: `guild.*` rules below; its own member registry (client = admin + registrar; the lead gets the registrar role on hand-off) |
@@ -217,15 +217,16 @@ once the room server is publicly hosted (`PUBLIC_ROOM_SERVER_URL`, see docs/DEPL
 | Contract | Address |
 |---|---|
 | TestUSD | `0xEb0B2ab920f8f63759EAcF65b2018C3163404E12` |
-| GuildEscrowRelay (EIP-712 verifyingContract) | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` |
-| GuildEscrow | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` |
-| AgentRegistry | `0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9` (logs from height 2090197; agent #1 = `audit.agents.guildhall.eth`, `security-review`; adds `giveFeedbackBySig`). Deploy `a4c85fdc…`, agent registration `a34f41e4…` ([registry page](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9)). Previous: `0xAb63876FbeEb1f855498Ff15659F3912E3856552`, retired |
+| GuildEscrowRelay (EIP-712 verifyingContract; credit attestor `0x2c5f29Dd6510f96fd000f0EE890f617fc12D9C9f`) | `0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3` |
+| GuildEscrow | `0x38a3E632C18E48b9f7c5870A5988532B5fA02A63` |
+| AgentRegistry | `0xCE982D9c1F5c5925451F81b75BC25790Cf74E142` (logs from height 2099083; agent #1 = `audit.agents.guildhall.eth`; the fleet migrated as #2-#5, see Live run 10) ([registry page](https://signet.tachibtcscan.com/evm/address/0xCE982D9c1F5c5925451F81b75BC25790Cf74E142)) |
 
-Redeployed on 2026-12-05 after the final review (permissionless `refundExpired`, credit points 1-3). The first
-escrow `0x3F2614F7…E56E`, its relay `0xeBA980Ab…74e5` and AgentRegistry `0xC04A16AA…48F1` are retired; see
-Known limits for the job stranded there.
+Redeployed on 2026-12-06 so credits need the room server's co-signature (Live run 10). Retired, in order: escrow
+`0x0dDD82BF…`, relay `0x9CD173c8…` and AgentRegistry `0x41183CCe…` (2026-12-05, Live runs 1-9); before them `0xAb63876F…6552`
+(registry) and the first escrow `0x3F2614F7…E56E`, relay `0xeBA980Ab…74e5`, registry `0xC04A16AA…48F1`; see Known limits for
+the job stranded there.
 
-**Sepolia**: CertRegistrar `0x5845F4CCC7e72bC204822538CEfD0aC65521508f`, RoomRegistrar
+**Sepolia**: CertRegistrar `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` (one cert per wallet; the previous `0x5845F4CC…` can no longer mint), RoomRegistrar
 `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5`, plus the registries above. Tx hashes for every deploy
 and record are in [docs/DEPLOY.md](docs/DEPLOY.md).
 
@@ -546,6 +547,27 @@ client wallet passed **32/32 in 4.0 min** (job 12, room `vulnerablevault-lp17.ro
 | Payout approved, split checked | [`3f8706d53e…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
 | `guildhall.eth` renewed to 2028-01-02 | [`0x8d068c18…`](https://sepolia.etherscan.io/tx/0x8d068c1826d31b420d585a7ca44c7e3bd6f41a3a012641248cf56751ef72fb26) |
 
+### Live run 10 (2026-12-06): the redeploy that closes the contract limits
+`npm run seed` saw the relay's code change and redeployed the relay, the escrow and the AgentRegistry on Tachi, generating
+`CREDIT_ATTESTOR_KEY` into `.env`. `npm run fleet -- --migrate` re-registered the other four fleet agents on the new registry
+(generations, parents and retired status kept on ENS; ratings start over). `npm run deploy:cert-registrar` revoked the old
+registrar's minting roles first, preloaded its 3 holders, sealed and granted the new one. `E2E_DEVICE=1 npm run e2e` then passed
+**33/33 in 5.0 min** (job 1 on the new escrow, room `vulnerablevault-ls5k.rooms.guildhall.eth`).
+
+| Step | Chain | Tx / result |
+|---|---|---|
+| Deploy GuildEscrowRelay (975,201 gas), GuildEscrow (967,075), `relay.init`, AgentRegistry | Tachi | [`90d194749e…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3), [`49bd4e0ff5…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3), [`f8ec1374d3…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3), [`286a27714c…`](https://signet.tachibtcscan.com/evm/address/0xCE982D9c1F5c5925451F81b75BC25790Cf74E142) |
+| Fleet migration: sentinel #2, audit-g2 #3, sentinel-g2 #4, sentinel-g3 #5 register with their own keys; old ENSIP-25 records cleared | Tachi + Sepolia | [`f816f4e807…`](https://signet.tachibtcscan.com/evm/address/0xCE982D9c1F5c5925451F81b75BC25790Cf74E142), [`96ee5eab1a…`](https://signet.tachibtcscan.com/evm/address/0xCE982D9c1F5c5925451F81b75BC25790Cf74E142), [`8ec0ba3432…`](https://signet.tachibtcscan.com/evm/address/0xCE982D9c1F5c5925451F81b75BC25790Cf74E142), [`25d9bf9d81…`](https://signet.tachibtcscan.com/evm/address/0xCE982D9c1F5c5925451F81b75BC25790Cf74E142) |
+| Old CertRegistrar loses its roles; new one preloads 3 holders, seals, gets its roles | Sepolia | revoke [`0x5d108244…`](https://sepolia.etherscan.io/tx/0x5d1082449d09e4c3d5c5f7a8d0bbdc921bba49deed1f3dc4baa8d8e9ef7516e2), preload [`0x1a21f18e…`](https://sepolia.etherscan.io/tx/0x1a21f18e085c0e2778841f91d1169f56fdc41844ef87c4690f1bac6aeb8e83d1), seal [`0x2dc870de…`](https://sepolia.etherscan.io/tx/0x2dc870dedc8f66f0b4ca1d4c9a85b5e44dbd91ed42bba02b2165326f148bcd8e), grant [`0x24ef4cac…`](https://sepolia.etherscan.io/tx/0x24ef4cac2465528742dacf01403b5c9c56946f471d47fc7047aa45ee2fc3649d) |
+| alice's wallet already holds `alice`: a second `register` reverts; the old registrar's `register` reverts | Sepolia | simulated |
+| The room deploys its own member resolver `0x533532Dd…Ba1a` | Sepolia | [`0x7ec46be6…`](https://sepolia.etherscan.io/tx/0x7ec46be6a8032e975d54c785d617074213e02bd292ddaf3f431ee081ef57bfe1) |
+| Hand-off: the lead gets `ROLE_SET_ADDRESS` on it (plus `ROLE_REGISTRAR`); alice's member records land on the room resolver | Sepolia | [`0x81ea212e…`](https://sepolia.etherscan.io/tx/0x81ea212eafec47f5b65f2163e8e3b17bfa39c3bda4c6e4b38b5d28fa301f6e5c), setAddr [`0x9754a02e…`](https://sepolia.etherscan.io/tx/0x9754a02edc42a3028d55e2e1705e027b57abd5e28fa9883caf97a1e6afd56f58) |
+| Lead credits `J1-1`: lead's `Credit` + the server's `CreditAttest` → `creditBySig`; `guild.score` = 33 | Tachi | [`8f6cafbe2c…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3) |
+| A credit for an unproven finding (`J1-999`) gets no attestation; a second credit for `J1-1` is refused | off-chain | refused |
+| The lead calls `GuildEscrow.creditSteer` directly → `NotRelay`; `creditBySig` with forged signatures → `BadSig` | Tachi | simulated (`scripts/spike/prove-limits.ts`) |
+| Payout approved (`releaseBySig`) | Tachi | [`5a6812b41b…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3) |
+| The client takes the lead's roles back; the lead's `setAddr` on alice's member record then reverts | Sepolia | [`0xdf616b7b…`](https://sepolia.etherscan.io/tx/0xdf616b7b4c63c30e36c0e373005df080d2ded605df815f383513253a1f2f88ff), [`0x9672e44a…`](https://sepolia.etherscan.io/tx/0x9672e44addf3f2fe334196ad41cee9d719a00b69195c0089cb6f8d3b66aaec5f) |
+
 ### Agentic Markets Finalist (top 10)
 Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.
 
@@ -572,7 +594,7 @@ credits proven steers and approves or rejects the job; afterwards both rate the 
 | `TestUSD` | the test token the reward is paid in, with EIP-2612 permit |
 
 Successful transactions are listed in [Live run](#live-run-2026-12-05-after-the-final-review-fixes-local-room-server--web-app-against-live-sepolia-and-tachi-signet)
-and on the relay's page: [signet.tachibtcscan.com/evm/address/0x9CD173c8…](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1)
+and on the relay's page: [current relay](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3) ([previous](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1))
 (the explorer has no page for a single EVM transaction; the relay's page lists them).
 
 **Mocked or off-chain:**
@@ -662,14 +684,18 @@ These remain after the 2026-12-06 hardening pass; each is either outside what co
 - **The fleet shows the mechanism, not that children are better.** A child starts from its parent's lessons; nothing here measures
   improvement.
 
-**Needs a contract redeploy (not done: the live contracts hold state)**
-- **Credits are bound off-chain.** The finding-id rule and the score write are enforced by the room server. A lead can still sign
-  Credits and submit them to `GuildEscrowRelay` directly (1-3 points per call on chain), shifting the steerers' share among
-  members; `guild.score` only moves through the server.
-- **Member records live in the approver's resolver.** A lead who approved members and is then replaced can wipe those members'
-  address records. The client can re-approve.
-- **Revocation can be sidestepped** by registering a new cert label (it starts at score 0). Rooms that care set a score floor
+**Narrowed by the 2026-12-06 redeploy (Live run 10)**
+- **Credits are bound on chain.** `GuildEscrowRelay.creditBySig` needs the lead's `Credit` and the room server's `CreditAttest`
+  (signed only after the finding checks) over `findingId`; each finding is credited once per job and `GuildEscrow.creditSteer`
+  accepts only the relay, so a lead alone can't shift the steerers' share. What remains: the attestor is a server key, so the room
+  server (with the lead) is trusted for which steer earned the credit.
+- **One cert name per wallet.** CertRegistrar refuses a second cert for a wallet, revoked or not, so revocation can't be
+  sidestepped from the same wallet. A fresh wallet can still mint a new label at score 0; rooms that care set a score floor
   (`guild.steer` / `guild.evaluate` with `score>=N`).
+- **Member records live on the room's own resolver** (client is admin). The lead gets `ROLE_SET_ADDRESS` and `ROLE_REGISTRAR` at
+  hand-off and loses both at take-back or a lead change, and in these rooms a member counts only if its name points at that
+  resolver. Rooms opened before 2026-12-06 keep the old behaviour (records on the approver's resolver). If the client's page
+  reloads between a lead change and the revoke, the client has to press [Take back] for the outgoing lead.
 
 **History**
 - **Job #1 on the retired escrow is stranded.** Live run 1 funded 100 tUSD into `0x3F2614F7…E56E`, whose `refundExpired` is

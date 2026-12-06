@@ -263,7 +263,11 @@ async function deployRelay() {
     relay = found.address;
     return `skip (already at ${relay}; gas in the spike doc)`;
   }
-  const args = encodeAbiParameters([{ type: "uint256" }, { type: "bytes32" }], [SIG_CHAIN, keccak256(toHex("guildhall-tachi-spike"))]);
+  // attestor: a placeholder (the spike measures deploy gas; credits on this relay are never made)
+  const args = encodeAbiParameters(
+    [{ type: "uint256" }, { type: "bytes32" }, { type: "address" }],
+    [SIG_CHAIN, keccak256(toHex("guildhall-tachi-spike")), "0x000000000000000000000000000000000000dEaD"],
+  );
   const { receipt } = await sendEvm("deploy GuildEscrowRelay", { initCode: concatHex([art.initCode, args]) });
   relay = receipt.contract_address as Address;
   console.log(`relay deploy gas ${receipt.gas_used}`);

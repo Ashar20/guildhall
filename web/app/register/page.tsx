@@ -9,7 +9,7 @@ import { WrongChain } from "../../lib/signer";
 import { SEPOLIA_CHAIN_ID } from "../../lib/wagmi";
 import { config } from "../../lib/config";
 import styles from "./page.module.css";
-import { SKILLS, certNameOf, checkAvailable, labelError, postCert, registerTxs } from "../../lib/register";
+import { SKILLS, certNameOf, certOfWallet, checkAvailable, labelError, postCert, registerErrorMessage, registerTxs, walletHasCertMessage } from "../../lib/register";
 
 type Availability = "checking" | "available" | "taken" | "error";
 
@@ -31,7 +31,19 @@ export default function RegisterPage() {
   const [availability, setAvailability] = useState<Availability>("checking");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // undefined = still reading certOf(wallet); null = none; string = the label it already holds
+  const [held, setHeld] = useState<string | null | undefined>(undefined);
   const [done, setDone] = useState<{ certName: string; warning?: string } | null>(null);
+
+  useEffect(() => {
+    if (!address) return;
+    let live = true;
+    setHeld(undefined);
+    certOfWallet(browserEnsClient(), address)
+      .then((l) => { if (live) setHeld(l); })
+      .catch(() => { if (live) setHeld(null); }); // the contract still reverts WalletHasCert if this read failed
+    return () => { live = false; };
+  }, [address]);
 
   // Prefill the label from the primary name's first label, unless the user already typed one.
   useEffect(() => {
@@ -58,7 +70,7 @@ export default function RegisterPage() {
   }, [label, invalid]);
 
   const certName = label && !invalid ? certNameOf(label) : null;
-  const canRegister = !!certName && availability === "available" && skills.length > 0 && !busy;
+  const canRegister = held === null && !!certName && availability === "available" && skills.length > 0 && !busy;
 
   async function register() {
     if (!canRegister || !address) return;
@@ -78,7 +90,7 @@ export default function RegisterPage() {
       );
       setDone({ certName: certName!, warning });
     } catch (e) {
-      setError((e as { shortMessage?: string }).shortMessage ?? (e as Error).message);
+      setError(registerErrorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -106,7 +118,14 @@ export default function RegisterPage() {
         <p>Mint a certification name under {certParent()}. Rooms read your skills and score from it.</p>
       </header>
       <ChainGuard>
-        {address && (
+        {address && held && (
+          <div className="card">
+            <p className={styles.wallet}>Wallet <Identity address={address} /></p>
+            <p role="status">{walletHasCertMessage(held)}</p>
+            <p className={styles.next}>Open a room from the <a href="/tasks">task list</a> and request to steer.</p>
+          </div>
+        )}
+        {address && held === null && (
           <form className={`card form ${styles.form}`} onSubmit={(e) => { e.preventDefault(); void register(); }}>
             <p className={styles.wallet}>Wallet <Identity address={address} /></p>
             <div className="field">

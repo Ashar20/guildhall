@@ -14,10 +14,13 @@ export type PendingJob = {
  * through that member's steer (creditable); absent: the agent proved it on its own. `duplicateOf`:
  * a steer finding the agent had already proven in this job (see findings.ts), not creditable.
  * `credited`: the lead's credit for it was relayed; a finding is credited at most once.
+ * `attested`: the points of the first credit the server co-signed (CreditAttest) for it. An attempt that
+ * timed out may still land, so later attempts must carry the same points: whatever lands, the points match.
  */
 export type ProvenFinding = {
   id: string; jobId: string; title: string; severity: string; fn: string; key: string; at: number;
   via?: string; steerer?: Address; duplicateOf?: string; credited?: { points: number; tx: string };
+  attested?: { points: number };
 };
 /** An agent feedback the server relayed to AgentRegistry (giveFeedbackBySig); one per (job, party). */
 export type AgentFeedback = { agentId: string; jobId: string; from: Address; score: number; uri: string; tx: string; at: number };

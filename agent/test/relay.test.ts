@@ -20,6 +20,9 @@ import {
   signAcceptLead,
   signCreateJob,
   signCredit,
+  findingIdHash,
+  recoverCredit,
+  recoverCreditAttest,
   signPermit,
   signRelease,
   signSetEvaluator,
@@ -74,8 +77,10 @@ function fakeEns() {
       if (reg.down) throw new Error("sepolia rpc down");
       if (functionName === "findParentRegistry") return "0x00000000000000000000000000000000000000a1";
       if (functionName === "findOwner") return owners.get(args[0] as string) ?? "0x0000000000000000000000000000000000000000";
+      if (functionName === "predictProxyAddress") return "0x00000000000000000000000000000000000000f2";
       throw new Error(`fakeEns: unexpected ${functionName}`);
     },
+    getCode: async () => undefined, // no room resolver deployed: a room opened before room resolvers
   } as unknown as PublicClient;
   return { c, text, owners, reg, addrs };
 }
@@ -85,20 +90,23 @@ type Ev = { type: string; [k: string]: unknown };
 async function connect(port: number) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/rooms/${ROOM}`);
   const events: Ev[] = [];
+  // each event is consumed by exactly one next() call, matched by type, in any order:
+  // waiting for X never skips an unrelated Y that arrived earlier or in the same tick.
+  const taken = new Set<Ev>();
   const waiters: { type: string; resolve: (e: Ev) => void }[] = [];
   ws.on("message", (raw) => {
     const e = JSON.parse(String(raw)) as Ev;
     events.push(e);
-    for (const w of [...waiters]) if (w.type === e.type) { waiters.splice(waiters.indexOf(w), 1); w.resolve(e); }
+    const w = waiters.find((x) => x.type === e.type);
+    if (w) { waiters.splice(waiters.indexOf(w), 1); taken.add(e); w.resolve(e); }
   });
   await new Promise((r, j) => { ws.once("open", r); ws.once("error", j); });
-  let seen = 0;
-  const next = (type: string, ms = 2000): Promise<Ev> => {
-    const i = events.findIndex((e, k) => k >= seen && e.type === type);
-    if (i >= 0) { seen = i + 1; return Promise.resolve(events[i]!); }
+  const next = (type: string, ms = 5000): Promise<Ev> => {
+    const found = events.find((e) => e.type === type && !taken.has(e));
+    if (found) { taken.add(found); return Promise.resolve(found); }
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error(`timed out waiting for ${type}; got ${events.map((e) => e.type).join(",")}`)), ms);
-      waiters.push({ type, resolve: (e) => { clearTimeout(t); seen = events.length; resolve(e); } });
+      waiters.push({ type, resolve: (e) => { clearTimeout(t); resolve(e); } });
     });
   };
   const send = (o: unknown) => ws.send(wire(o));
@@ -124,8 +132,8 @@ async function accept(who: PrivateKeyAccount, leadNonce = ++nonce) {
   const leadSig = await signAcceptLead(who, D, { roomNode: NODE, client: client.address, leadBps: 500, nonce: leadNonce, expiry: leadExpiry });
   return { type: "lead.accept", leadSig, leadNonce, leadExpiry };
 }
-async function credit(who: PrivateKeyAccount, points: number, findingId = "J1-1", steerer: Address = alice.address, jobId = 1n) {
-  const c = { jobId, steerer, points, nonce: ++nonce, expiry: secs(300) };
+async function credit(who: PrivateKeyAccount, points: number, findingId = "J1-1", steerer: Address = alice.address, jobId = 1n, signedId = findingId) {
+  const c = { jobId, steerer, points, findingId: findingIdHash(signedId), nonce: ++nonce, expiry: secs(300) };
   return { type: "credit", credit: c, sig: await signCredit(who, D, c), findingId };
 }
 async function steer(who: PrivateKeyAccount, text: string, certName = CERT, jobId = 1n) {
@@ -222,7 +230,7 @@ beforeEach(async () => {
   certify(lead, "bob"); // a draft's lead must hold a certification meeting the room's rule
   certify(alice, "alice");
   ens.addrs.set(MEMBER, alice.address);
-  relay = fakeRelay();
+  relay = fakeRelay({ domain: D });
   scores = fakeScores({ [CERT]: 4 });
   audits = [];
   auditFindings = [];
@@ -403,6 +411,26 @@ test("credit 3 from the lead for a proven steer → relay → scores.add(cert, 3
   assert.equal(updated.certName, CERT);
   assert.equal(updated.score, 7);
   assert.deepEqual(scores.calls, [[CERT, 3]]);
+  // the relay got the lead's Credit for keccak256(finding id) and co-signed it as the attestor
+  const call = relay.calls.find((c) => c.action === "credit");
+  assert.ok(call && call.action === "credit");
+  assert.equal(call.c.findingId, findingIdHash(String(f.id)));
+  assert.equal(await recoverCredit(D, call.c, call.sig), lead.address);
+  assert.equal(await recoverCreditAttest(D, call.c, call.attestorSig), relay.attestor);
+  w.ws.close();
+});
+
+test("credit is refused when the signed findingId is not keccak256 of the finding id it names", async () => {
+  const w = await connect(port);
+  await fund(w);
+  const f = String((await proveSteer(w)).id);
+  // the lead signs another finding's hash (or garbage) but names this proven finding
+  w.send(await credit(lead, 2, f, alice.address, 1n, "J1-77"));
+  assert.match(String((await w.next("error")).message), /signed findingId/);
+  const raw = await credit(lead, 2, f);
+  w.send({ ...raw, credit: { ...raw.credit, findingId: "0x1234" } });
+  assert.match(String((await w.next("error")).message), /credit needs/);
+  assert.equal(relay.calls.filter((c) => c.action === "credit").length, 0);
   w.ws.close();
 });
 
@@ -451,6 +479,25 @@ test("a failed credit relay shows relay.failed and no credit", async () => {
   assert.equal(f.reason, "timeout");
   assert.equal(w.events.some((e) => e.type === "steer.credited"), false);
   assert.equal(scores.calls.length, 0);
+  w.ws.close();
+});
+
+test("after a timed-out credit (it may still land), a retry must keep its points; the same points go through", async () => {
+  const w = await connect(port);
+  await fund(w);
+  const id = String((await proveSteer(w)).id);
+  relay.fail = "timeout";
+  w.send(await credit(lead, 2, id));
+  await w.next("relay.failed");
+  assert.deepEqual(store.room(ROOM).findings?.find((x) => x.id === id)?.attested, { points: 2 }, "the attested points are persisted");
+  relay.fail = undefined;
+  w.send(await credit(lead, 3, id));
+  assert.match(String((await w.next("error")).message), /earlier credit of 2 points .* may still land/);
+  assert.equal(relay.calls.filter((c) => c.action === "credit").length, 1);
+  w.send(await credit(lead, 2, id));
+  const ok = await w.next("steer.credited");
+  assert.equal(ok.points, 2);
+  assert.deepEqual(scores.calls, [[CERT, 2]]);
   w.ws.close();
 });
 

@@ -12,18 +12,19 @@ import { canApprove, invalidateApprover } from "../lib/role";
 import { useSigner } from "../lib/signer";
 import type { RoomSnapshot } from "../lib/room-client";
 import styles from "./LeadControls.module.css";
-import { handOffTx, leadOffer, sendTxs, setEvaluatorMsg, takeBackTx } from "../lib/room-actions";
+import { handOffTxs, holdsLeadRoles, leadOffer, sendTxs, setEvaluatorMsg, takeBackTxs } from "../lib/room-actions";
 
 const errText = (e: unknown) => (e as { shortMessage?: string }).shortMessage ?? (e as Error).message;
 const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 const nowS = () => BigInt(Math.floor(Date.now() / 1000));
 
 /**
- * Client only. [Hand decisions to <lead>] grants the lead ROLE_REGISTRAR on the room's member registry
- * (they can then approve applicants); [Take back] revokes it. [Change lead]: the new lead opens the
+ * Client only. [Hand decisions to <lead>] grants the lead ROLE_SET_ADDRESS on the room's member resolver
+ * and ROLE_REGISTRAR on its member registry (they can then approve applicants); [Take back] revokes both
+ * (rooms opened before room resolvers: the registrar role only). [Change lead]: the new lead opens the
  * room with ?lead=<their name> and offers (signs AcceptLead); the client then signs SetEvaluator and
  * the server relays lead.change. Once lead.changed arrives (and only then), the outgoing lead's
- * registrar role is revoked.
+ * roles are revoked.
  */
 export function LeadControls({ live, me, rules, send, onRolesChanged }: {
   live: RoomSnapshot;
@@ -43,14 +44,16 @@ export function LeadControls({ live, me, rules, send, onRolesChanged }: {
   const [error, setError] = useState<string | null>(null);
   const [newLead, setNewLead] = useState("");
   const [check, setCheck] = useState<LeadCheck | "checking" | null>(null);
-  /** The outgoing lead who held the registrar role: revoked after lead.changed, never before. */
+  /** The outgoing lead who held a decision role: revoked after lead.changed, never before. */
   const [outgoing, setOutgoing] = useState<Address | null>(null);
 
   useEffect(() => {
     if (!lead) return;
     let on = true;
     setLeadHolds(null);
-    canApprove(live.name, lead).then((v) => { if (on) setLeadHolds(v); }, () => { if (on) setLeadHolds(false); });
+    // registrar OR the room resolver's address role: a half-done hand-off still offers [Take back]
+    canApprove(live.name, lead).then((v) => holdsLeadRoles(live.name, lead, v, browserEnsClient()))
+      .then((v) => { if (on) setLeadHolds(v); }, () => { if (on) setLeadHolds(false); });
     return () => { on = false; };
   }, [live.name, lead, refresh]);
 
@@ -95,7 +98,7 @@ export function LeadControls({ live, me, rules, send, onRolesChanged }: {
 
   async function setRole(grant: boolean, who: Address) {
     const c = browserEnsClient();
-    await sendTxs(wallet, chainId, [await (grant ? handOffTx : takeBackTx)(live.name, who, c)], c);
+    await sendTxs(wallet, chainId, await (grant ? handOffTxs : takeBackTxs)(live.name, who, c), c);
     invalidateApprover(live.name, who);
     setRefresh((n) => n + 1);
     onRolesChanged();

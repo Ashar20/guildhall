@@ -113,7 +113,9 @@
  *
  * Credits: a credit names a `finding.proven` (its id) that came from that steerer's steer in the
  * current job, was not already proven by the agent on its own (findings.ts), and was not credited
- * before. Credited finding ids are persisted with the room.
+ * before. Credited finding ids are persisted with the room. The lead's Credit signs findingIdHash(id);
+ * only after these checks does the relay co-sign it (CreditAttest, CREDIT_ATTESTOR_KEY), and on chain
+ * GuildEscrowRelay needs both signatures and credits each finding id once.
  *
  * Rooms: only POST /jobs/draft and POST /jobs create a persisted room. A socket to any other room name
  * gets an in-memory room (presence only) that is dropped when its last socket closes.
@@ -135,6 +137,7 @@ import {
   recoverAcceptLead,
   recoverCreateJob,
   recoverCredit,
+  findingIdHash,
   recoverFeedback,
   recoverRelease,
   recoverSetEvaluator,
@@ -337,9 +340,9 @@ function asPermit(v: unknown): PermitSig | null {
 }
 function asCredit(v: unknown): Credit | null {
   if (!isObj(v)) return null;
-  const { jobId, steerer, points, nonce, expiry } = v;
-  if (!isBig(jobId) || !isAddr(steerer) || typeof points !== "number" || !isBig(nonce) || !isBig(expiry)) return null;
-  return { jobId, steerer, points, nonce, expiry };
+  const { jobId, steerer, points, findingId, nonce, expiry } = v;
+  if (!isBig(jobId) || !isAddr(steerer) || typeof points !== "number" || !isBytes32(findingId) || !isBig(nonce) || !isBig(expiry)) return null;
+  return { jobId, steerer, points, findingId, nonce, expiry };
 }
 function asRelease(v: unknown): Release | null {
   if (!isObj(v)) return null;
@@ -1074,7 +1077,11 @@ export function createRoomServer(deps: RoomServerDeps) {
     if (unavailable(ws, "credit")) return;
     const credit = asCredit(c);
     if (!credit || !isSig(sig) || typeof findingId !== "string") {
-      return reply(ws, { type: "error", message: "credit needs { credit: { jobId, steerer, points, nonce, expiry }, sig, findingId }" });
+      return reply(ws, { type: "error", message: "credit needs { credit: { jobId, steerer, points, findingId, nonce, expiry }, sig, findingId }" });
+    }
+    // The lead signs keccak256 of the finding id; the relay credits that hash once on chain.
+    if (credit.findingId.toLowerCase() !== findingIdHash(findingId)) {
+      return reply(ws, { type: "error", message: "credit: the signed findingId is not keccak256 of this finding id" });
     }
     if (!isPoints(credit.points)) return reply(ws, { type: "error", message: "credit: points must be 1, 2 or 3" });
     const r = store.room(room);
@@ -1093,8 +1100,17 @@ export function createRoomServer(deps: RoomServerDeps) {
     const app = [...r.applications].reverse().find((a) => a.status === "approved" && a.certName === f.via && same(a.wallet, credit.steerer));
     if (!app) return reply(ws, { type: "error", message: "credit: the steerer is not an approved member of this room" });
     if (crediting.has(f.id)) return reply(ws, { type: "error", message: "credit: this finding's credit is already being relayed" });
+    // An earlier attested attempt may have timed out and still land: a retry must not change the points,
+    // so that whichever attempt lands (the retry then reconciles on creditedFinding), the recorded points are right.
+    if (f.attested && f.attested.points !== credit.points) {
+      return reply(ws, { type: "error", message: `credit: an earlier credit of ${f.attested.points} points for this finding may still land; retry with ${f.attested.points} points` });
+    }
 
     crediting.add(f.id);
+    if (!f.attested) {
+      f.attested = { points: credit.points }; // persisted before the relay signs and submits
+      persist();
+    }
     let out: { tx: string } | undefined;
     try {
       out = await relayed(room, ws, "credit", `credit|${f.id}`, () => deps.relay!.credit(credit, sig));

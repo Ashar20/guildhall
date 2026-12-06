@@ -7,6 +7,7 @@ import {
   predictProxy,
   readCertification,
   roomOpenCalldata,
+  roomResolverCalldata,
   userRegistrySalt,
   type Call,
 } from "@guildhall/ens";
@@ -52,10 +53,12 @@ export const requirement = (skill: string, minScore: number) => `certified:${ski
 export type RoomRulesInput = { target: string; steer: string; split: string; escrow: Address; evaluate?: string };
 
 /**
- * The two Sepolia txs, in order, both sent by the client's wallet:
+ * The three Sepolia txs, in order, all sent by the client's wallet:
  *  1. deploy the room's member registry (client = admin + registrar) through VerifiableFactory;
- *  2. RoomRegistrar.open(slug, memberRegistry, guild.* records), which mints <slug>.<roomsParent> to the client.
- * Tx 2 names the registry's predicted address (deterministic per client and room), so both are built up front.
+ *  2. deploy the room's member resolver (client = admin), where every member's address record goes
+ *     (predictProxy(client, roomResolverSalt(room)): anyone can compute it from the room's holder);
+ *  3. RoomRegistrar.open(slug, memberRegistry, guild.* records), which mints <slug>.<roomsParent> to the client.
+ * Tx 3 names the registry's predicted address (deterministic per client and room), so all are built up front.
  */
 export async function roomTxs(slug: string, client: Address, rules: RoomRulesInput, c: PublicClient): Promise<Call[]> {
   const room = roomNameOf(slug);
@@ -69,7 +72,7 @@ export async function roomTxs(slug: string, client: Address, rules: RoomRulesInp
     [ROOM_KEYS.target, rules.target],
     [ROOM_KEYS.escrow, rules.escrow],
   ];
-  return [memberRegistryCalldata(room, client), roomOpenCalldata(config.roomRegistrar, slug, members, records)];
+  return [memberRegistryCalldata(room, client), roomResolverCalldata(room, client), roomOpenCalldata(config.roomRegistrar, slug, members, records)];
 }
 
 export type LeadCheck = { ok: true; address: Address; certName: string } | { ok: false; error: string };

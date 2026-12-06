@@ -90,7 +90,7 @@ export function Inbox(p: {
   const credit = (pr: Proven, points: number) => run(`credit:${pr.id}`, async () => {
     const steerer = live.applications.findLast((a) => a.status === "approved" && a.certName === pr.via)?.wallet;
     if (!steerer || !jobId) throw new Error(`${pr.via} is not an approved member of this room`);
-    const m = creditMsg(jobId, steerer, points);
+    const m = creditMsg(jobId, steerer, points, pr.id);
     send({ type: "credit", credit: m, sig: await signer.signCredit(m), findingId: pr.id });
   });
 

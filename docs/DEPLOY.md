@@ -18,6 +18,8 @@ node --env-file=.env --import tsx scripts/seed.ts     # = npm run seed
 The seed is idempotent. Anything already on chain prints as `exists: …` and costs nothing. A run
 with nothing to do spends 0 ETH and 0 sats. It needs these variables in `.env`: `DEPLOYER_KEY`,
 `SEPOLIA_RPC_URL`, `TACHI_RPC_URL`, `TACHI_RELAY_KEY`, `AGENT_OWNER_KEY` and `PLATFORM_ADDRESS`.
+`CREDIT_ATTESTOR_KEY` (the room server's credit co-signer) is generated into `.env` if it is missing
+(never printed), with its address as `CREDIT_ATTESTOR_ADDRESS`.
 It writes each new address into `.env` right after that deploy, so a crash can't cause a second
 deploy.
 
@@ -28,7 +30,11 @@ users' wallets sign) and salt `TACHI_SALT = keccak256("tachi-signet")`. The `"se
 `Deploy.s.sol` is for the Sepolia mirror only.
 
 1. `TestUSD(11155111, TACHI_SALT)`
-2. `GuildEscrowRelay(11155111, TACHI_SALT)`
+2. `GuildEscrowRelay(11155111, TACHI_SALT, attestor)`, where `attestor` is the address of `CREDIT_ATTESTOR_KEY`.
+   A credit needs the lead's `Credit` signature and the attestor's `CreditAttest` over the same fields
+   (the room server signs only after checking the finding is proven and is the steerer's), and the relay
+   credits each finding id once. A relay whose `attestor()` is another address counts as stale and is
+   redeployed, with a new escrow and registry.
 3. `GuildEscrow(TestUSD, PLATFORM_ADDRESS, 1000, 3000, relay)`. That is 10% to the platform and 30%
    to steerers. The relay is immutable in the escrow.
 4. `relay.init(escrow)`. This binds once and also sets `relay.token()`.
@@ -221,13 +227,13 @@ The agent id is `1`, so the full key is
 | Contract | Address | Deploy tx |
 |---|---|---|
 | TestUSD | `0xEb0B2ab920f8f63759EAcF65b2018C3163404E12` | `716045dee22cb8bdb5129dfa3bc4a3b439af7a53e9eb131ac070ae68955754c4` |
-| GuildEscrowRelay (EIP-712 verifyingContract) | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` | `6d07649bc0ccf747b6a2c50a11375089dea02951e4f6f953761f362829c4b773` |
-| GuildEscrow | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` | `734940568c6ffc7a61b4645f64a994d2bbc23f75d55b9403321572df1ddf03c7` |
-| `relay.init(escrow)` | | `0e29048fd4de683056d22284f852870a7a6628409324e8aa0576746a4ccff93b` |
-| AgentRegistry (logs from height 2090197) | `0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9` | `a4c85fdc081a1f7b94a01f383120b11db7905c1f5968725314178b0cec66d289` |
-| register agent #1 | | `8423a8793416c77215a7fd7d441bc5ca9fed2be612c70734ac46eb3335bc4ed9` |
+| GuildEscrowRelay (EIP-712 verifyingContract) | `0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3` | `90d194749e1348c1e4d6ae0c5441037878aea3e0fe0914ab9157f7d84d0cb563` |
+| GuildEscrow | `0x38a3E632C18E48b9f7c5870A5988532B5fA02A63` | `49bd4e0ff5c934ae0b42a0410f3bbbb0d57476b1d5191ba4a4d6ab5a67ebba08` |
+| `relay.init(escrow)` | | `f8ec1374d36c901bd9089fb796a3382aac63b10354ea7b2c0d8d5398f6abd372` |
+| AgentRegistry (logs from height 2099083) | `0xCE982D9c1F5c5925451F81b75BC25790Cf74E142` | `286a27714c555b01f46c2519611d551508af980d2b255e93cadb4797b528c2e6` |
+| register agent #1 | | `9a367a6ce0503565e0eb7a31e132b92951fb0b60d4405d66b2f723410f365d35` |
 
-The escrow, relay and registry above were redeployed on 2026-12-05 (permissionless `refundExpired`,
+The escrow, relay and registry above were redeployed on 2026-12-06 (the relay needs the room server's `CreditAttest`; previous: escrow `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9`, relay `0x9CD173c8A338F7185F279ea4172158B6b19C53b1`, registry `0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9`), and before that on 2026-12-05 (permissionless `refundExpired`,
 credit points 1-3); the seed spent 2,442 sats and a second run spent nothing. Retired (first deploy):
 
 | Contract | Address | Deploy tx |
@@ -250,7 +256,7 @@ Relay sender: `0xb24E634B1ad441A094765dEE1d340C17E112F95E`.
 | `certified.guildhall.eth` registry | `0xDe4657A67E103568D95AD92Fd493B671b51c2624` |
 | `rooms.guildhall.eth` registry | `0x505bde9f57596327149299dA564F4F6b7fbCf3a2` |
 | `agents.guildhall.eth` registry | `0xf14097a4699CeE2937d44390AB580F4ba094aF2A` |
-| CertRegistrar | `0x5845F4CCC7e72bC204822538CEfD0aC65521508f` |
+| CertRegistrar | `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` (one cert per wallet; previous `0x5845F4CCC7e72bC204822538CEfD0aC65521508f` has no minting roles) |
 | RoomRegistrar | `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5` |
 | mint `agents.guildhall.eth` | `0x045705ef1e28d7ab6fd0f8d977976b666bba56e567e2356806befaa2cdd6266d` |
 | deploy `agents.guildhall.eth` UserRegistry | `0x2be1a8ab4759942884892538d72d90f33a1a47994f12b480116636eabebb6394` |
@@ -295,6 +301,7 @@ automatically. A bind-mounted host directory must be writable by uid 1000.
 | `SEPOLIA_RPC_URL`, `STEER_CHAIN_ID=11155111`, `CERT_PARENT`, `ROOMS_PARENT` | ENS reads |
 | `SCORER_KEY` | writing `guild.score` (`npm run setup:scorer`; only `ROLE_SET_TEXT`) |
 | `TACHI_RPC_URL`, `TACHI_RELAY_KEY`, `ESCROW_RELAY_ADDRESS` | the escrow relay (pays Tachi gas in sats) |
+| `CREDIT_ATTESTOR_KEY` | co-signs each credit (`CreditAttest`) after the server's finding checks; its address must be `GuildEscrowRelay.attestor()` (`npm run seed` generates it and deploys the relay for it). The server warns at startup on a mismatch |
 | `AGENT_REGISTRY_ADDRESS`, `AGENT_REGISTRY_FROM_HEIGHT` | `GET /agents` |
 | `DEVICE_KEEPER_ADDRESS` (optional) | steer devices: enables device passes and session-key steers, and refuses wallet steers from cert names that have a device. Unset: every steerer steers with a wallet |
 | `PASSKEY_RP_ID`, `PASSKEY_ORIGINS` (optional) | the WebAuthn relying party (default `localhost`) and the comma-separated origins passes may come from (default `http://localhost:3000`) |
@@ -312,16 +319,16 @@ tests and local development only. `DEPLOYER_KEY`, `PLATFORM_KEY`, `AGENT_OWNER_K
 
 | Service | Secrets | Other variables |
 |---|---|---|
-| Room server | `TACHI_RELAY_KEY`, `SCORER_KEY`, `ANTHROPIC_API_KEY`, `ADMIN_TOKEN` (optional) | the table above, plus `FLEET_ACCOUNT_ADDRESS` and `FLEET_BOT_ADDRESS` (optional, read-only) |
+| Room server | `TACHI_RELAY_KEY`, `CREDIT_ATTESTOR_KEY`, `SCORER_KEY`, `ANTHROPIC_API_KEY`, `ADMIN_TOKEN` (optional) | the table above, plus `FLEET_ACCOUNT_ADDRESS` and `FLEET_BOT_ADDRESS` (optional, read-only) |
 | Web app | none | `NEXT_PUBLIC_*` only (section 3) |
-| `npm run seed`, `deploy:*-registrar`, `setup:scorer` (run by the operator, not hosted) | `DEPLOYER_KEY`, `TACHI_RELAY_KEY`, `AGENT_OWNER_KEY` | RPC URLs, `PLATFORM_ADDRESS`, addresses |
+| `npm run seed`, `deploy:*-registrar`, `setup:scorer` (run by the operator, not hosted) | `DEPLOYER_KEY`, `TACHI_RELAY_KEY`, `AGENT_OWNER_KEY` (seed reads or generates `CREDIT_ATTESTOR_KEY` for its address only) | RPC URLs, `PLATFORM_ADDRESS`, addresses |
 | `npm run blox:setup`, `blox:demo`, `fleet` (operator) | `DEPLOYER_KEY`, `BLOX_BROADCASTER_KEY`, `BLOX_RECOVERY_KEY`, `FLEET_BOT_KEY` | `BLOX_*_ADDRESS`, `FLEET_BOT_ADDRESS`, `FLEET_ACCOUNT_ADDRESS`, RPC URLs |
 | `npm run e2e` (operator) | `E2E_CLIENT_KEY`, `E2E_LEAD_KEY`, `E2E_STEERER_KEY` (`--setup` also reads `DEPLOYER_KEY` to fund them) | `E2E_ROOM_SERVER`, RPC URLs; `E2E_DEVICE=1` (device run, needs `DEVICE_KEEPER_ADDRESS`, `PASSKEY_RP_ID` and `PASSKEY_ORIGINS` matching the room server) |
 | `npm run deploy:device-keeper` (operator) | `DEPLOYER_KEY` | `DEVICE_KEEPER_ADDRESS` (optional, to re-check an existing keeper), `CERT_PARENT`, RPC URL |
 
 Locally, `npm run agent` loads the shared `.env`; the server then drops the keys it never uses. To keep
 them out of the process entirely, start it from a filtered file:
-`grep -E '^(ANTHROPIC_API_KEY|AGENT_MODEL|SEPOLIA_RPC_URL|STEER_CHAIN_ID|CERT_PARENT|ROOMS_PARENT|TACHI_RPC_URL|TACHI_RELAY_KEY|ESCROW_RELAY_ADDRESS|AGENT_REGISTRY_ADDRESS|AGENT_REGISTRY_FROM_HEIGHT|SCORER_KEY|DEVICE_KEEPER_ADDRESS|PASSKEY_RP_ID|PASSKEY_ORIGINS|ADMIN_TOKEN|FLEET_ACCOUNT_ADDRESS|FLEET_BOT_ADDRESS)=' .env > server.env`,
+`grep -E '^(ANTHROPIC_API_KEY|AGENT_MODEL|SEPOLIA_RPC_URL|STEER_CHAIN_ID|CERT_PARENT|ROOMS_PARENT|TACHI_RPC_URL|TACHI_RELAY_KEY|ESCROW_RELAY_ADDRESS|CREDIT_ATTESTOR_KEY|AGENT_REGISTRY_ADDRESS|AGENT_REGISTRY_FROM_HEIGHT|SCORER_KEY|DEVICE_KEEPER_ADDRESS|PASSKEY_RP_ID|PASSKEY_ORIGINS|ADMIN_TOKEN|FLEET_ACCOUNT_ADDRESS|FLEET_BOT_ADDRESS)=' .env > server.env`,
 then `cd agent && node --env-file=../server.env --import tsx src/server.ts`.
 
 **Refunds.** After a job's deadline anyone may call `POST /jobs/<room>/refund`; the server relays
@@ -343,13 +350,13 @@ browser-visible variables. Next inlines them at build time, so redeploy after ch
 | Variable | Value |
 |---|---|
 | `NEXT_PUBLIC_ROOM_SERVER` | the room server's public `https://` URL (no trailing slash) |
-| `NEXT_PUBLIC_ESCROW_RELAY` | `0x9CD173c8A338F7185F279ea4172158B6b19C53b1` |
-| `NEXT_PUBLIC_ESCROW` | `0x0dDD82BFECFca2c6c8b2ddDF33AF5A62bBFA01b9` |
+| `NEXT_PUBLIC_ESCROW_RELAY` | `0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3` |
+| `NEXT_PUBLIC_ESCROW` | `0x38a3E632C18E48b9f7c5870A5988532B5fA02A63` |
 | `NEXT_PUBLIC_USD` | `0xEb0B2ab920f8f63759EAcF65b2018C3163404E12` |
-| `NEXT_PUBLIC_AGENT_REGISTRY` | `0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9` |
+| `NEXT_PUBLIC_AGENT_REGISTRY` | `0xCE982D9c1F5c5925451F81b75BC25790Cf74E142` |
 | `NEXT_PUBLIC_CERT_PARENT` | `certified.guildhall.eth` |
 | `NEXT_PUBLIC_ROOMS_PARENT` | `rooms.guildhall.eth` |
-| `NEXT_PUBLIC_CERT_REGISTRAR` | `0x5845F4CCC7e72bC204822538CEfD0aC65521508f` |
+| `NEXT_PUBLIC_CERT_REGISTRAR` | `0x6169641aB19c554073ec8726e9D84c1FEf55c89e` |
 | `NEXT_PUBLIC_ROOM_REGISTRAR` | `0x7c3b150a398bEe7B51c62Da688873a1046a17CD5` |
 | `NEXT_PUBLIC_SEPOLIA_RPC_URL` | a Sepolia RPC that allows browser CORS, e.g. `https://ethereum-sepolia-rpc.publicnode.com` |
 

@@ -7,7 +7,7 @@
  * for tests and local development only.
  */
 export const DEPS = {
-  relay: ["TACHI_RPC_URL", "TACHI_RELAY_KEY", "ESCROW_RELAY_ADDRESS"],
+  relay: ["TACHI_RPC_URL", "TACHI_RELAY_KEY", "ESCROW_RELAY_ADDRESS", "CREDIT_ATTESTOR_KEY"],
   scores: ["SCORER_KEY", "SEPOLIA_RPC_URL"],
   agents: ["TACHI_RPC_URL", "AGENT_REGISTRY_ADDRESS", "AGENT_REGISTRY_FROM_HEIGHT"],
   llm: ["ANTHROPIC_API_KEY"],

@@ -5,9 +5,15 @@
  *
  * The real implementation is `tachiRelay` (./tachi-relay.ts: simulate → build → sign → send → poll
  * receipt); `fakeRelay` stands in for tests and local runs.
+ *
+ * Credits carry two signatures: the lead's Credit (from the web) and the relay's CreditAttest, signed
+ * here with the credit-attestor key (CREDIT_ATTESTOR_KEY, GuildEscrowRelay.attestor). The room server
+ * calls `credit` only after its finding checks (proven, the steerer's, not yet credited), so on chain a
+ * lead alone can't credit, and the relay credits each finding id once.
  */
-import { keccak256, toHex, type Address, type Hex } from "viem";
-import type { Credit, Feedback, Release } from "@guildhall/steer";
+import { keccak256, toHex, type Address, type Hex, type LocalAccount } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { escrowDomain, signCreditAttest, TACHI_SALT, type Credit, type Feedback, type Release } from "@guildhall/steer";
 import type { PendingJob } from "./store.js";
 
 export type RelayReason = "rpc" | "reverted" | "timeout";
@@ -66,6 +72,12 @@ export interface EscrowRelay {
    */
   findJob(p: PendingJob): Promise<bigint | null>;
   setEvaluator(c: SetEvaluatorCall): Promise<{ tx: string }>;
+  /**
+   * creditBySig(c..., leadSig, attestorSig): the relay signs the CreditAttest for `c` with its attestor key
+   * and submits both. Call only after the server's credit checks. A timed-out or reverted call counts as
+   * landed when creditedFinding(jobId, findingId) is set and the steerer holds at least these points (every
+   * on-chain credit of a finding carries this server's attestation, so an earlier attempt that landed late counts).
+   */
   credit(c: Credit, sig: Hex): Promise<{ tx: string }>;
   release(r: Release, sig: Hex): Promise<{ tx: string }>;
   /** GuildEscrow.refundExpired(jobId): permissionless after the deadline; the fee goes back to the job's client. */
@@ -104,7 +116,7 @@ export const FAUCET_CAP = 1_000_000_000n;
 export type FakeRelayCall =
   | { action: "createJob"; p: PendingJob; leadSig: Hex; leadNonce: bigint; leadExpiry: bigint }
   | { action: "setEvaluator"; c: SetEvaluatorCall }
-  | { action: "credit"; c: Credit; sig: Hex }
+  | { action: "credit"; c: Credit; sig: Hex; attestorSig: Hex }
   | { action: "release"; r: Release; sig: Hex }
   | { action: "refund"; jobId: bigint }
   | { action: "mint"; to: Address; amount: bigint }
@@ -113,20 +125,26 @@ export type FakeRelayCall =
 /**
  * In-memory relay. Set `fail` (at creation or later) to make every call throw that RelayError;
  * clear it to succeed again. `frontRun(p)` creates a job as if someone else had submitted the
- * client's signed request first.
+ * client's signed request first. `attestor` (default: a fresh random key) signs each credit's
+ * CreditAttest over `domain` (default: the fake relay address, TACHI_SALT), as the real relay does.
  */
-export function fakeRelay(opts: { fail?: RelayReason; terms?: Partial<EscrowTerms> } = {}) {
+export function fakeRelay(opts: { fail?: RelayReason; terms?: Partial<EscrowTerms>; attestor?: LocalAccount; domain?: ReturnType<typeof escrowDomain> } = {}) {
   let jobCount = 0n;
   let txCount = 0;
   /** jobId -> the request that created it (stands in for JobCreated events + usedNonce). */
   const jobs = new Map<bigint, PendingJob>();
   const calls: FakeRelayCall[] = [];
   const tx = () => keccak256(toHex(`fake-tx-${++txCount}`));
+  const attestor = opts.attestor ?? privateKeyToAccount(generatePrivateKey());
 
   const relay = {
     fail: opts.fail as RelayReason | undefined,
     token: "0x00000000000000000000000000000000000fa4e2" as Address,
     escrow: "0x00000000000000000000000000000000000fa4e3" as Address,
+    /** The credit-attestor's address (GuildEscrowRelay.attestor on the real relay). */
+    attestor: attestor.address,
+    /** EIP-712 domain the attestor signs under. */
+    domain: opts.domain ?? escrowDomain("0x00000000000000000000000000000000000fa4e5", TACHI_SALT),
     /** owner (lowercase) -> TestUSD.nonces(owner) */
     permitNonces: new Map<string, bigint>(),
     /** owner (lowercase) -> TestUSD balance; mint adds to it */
@@ -160,7 +178,7 @@ export function fakeRelay(opts: { fail?: RelayReason; terms?: Partial<EscrowTerm
       return { tx: tx() };
     },
     async credit(c: Credit, sig: Hex) {
-      calls.push({ action: "credit", c, sig });
+      calls.push({ action: "credit", c, sig, attestorSig: await signCreditAttest(attestor, relay.domain, c) });
       check();
       return { tx: tx() };
     },

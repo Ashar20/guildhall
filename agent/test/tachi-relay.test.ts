@@ -19,6 +19,9 @@ import {
   escrowDomain,
   registryDomain,
   signCreateJob,
+  findingIdHash,
+  recoverCredit,
+  recoverCreditAttest,
   signCredit,
   signFeedback,
   signRelease,
@@ -34,6 +37,8 @@ const ESCROW: Address = "0x00000000000000000000000000000000000beef3";
 const TOKEN: Address = "0x00000000000000000000000000000000000beef2";
 const REGISTRY: Address = "0x00000000000000000000000000000000000beef4";
 const KEY = `0x${"11".repeat(32)}` as Hex;
+const ATTESTOR_KEY = `0x${"a7".repeat(32)}` as Hex;
+const attestor = privateKeyToAccount(ATTESTOR_KEY);
 const D = escrowDomain(RELAY, TACHI_SALT);
 const ROOM = "demo.rooms.guildhall.eth";
 const NODE = namehash(ROOM);
@@ -64,6 +69,8 @@ function stubTachi(o: {
   const state = {
     used: new Set<string>(), jobs: [] as Job[],
     regUsed: new Set<string>(), given: new Set<string>(), agents: new Map<bigint, { jobs: number; scoreSum: bigint }>(),
+    /** "<jobId>|<findingId>" the relay's creditedFinding. */
+    credited: new Set<string>(),
   };
   const sent: EVMTx[] = [];
   const log: string[] = [];
@@ -84,6 +91,8 @@ function stubTachi(o: {
         return [ZERO, a?.jobs ?? 0, a?.scoreSum ?? 0n];
       }
       case "escrow": return ESCROW;
+      case "attestor": return attestor.address;
+      case "creditedFinding": return state.credited.has(`${args[0]}|${args[1]}`);
       case "token": return TOKEN;
       case "platformBps": return 1000;
       case "steererBps": return 3000;
@@ -156,7 +165,7 @@ test("gasLimitFor: +20% rounded up, clamped to Tachi's 1,000,000 cap", () => {
 
 test("createJob: simulates, picks VTXOs to cover the fee with change to self, sends, and decodes jobId from JobCreated", async () => {
   const s = stubTachi({ receipt: () => ({ status: 1, gas_used: 90_000, logs: [jobCreatedLog(7n)] }) });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   const out = await relay.createJob(await pending(), SIG, 1n, 2n ** 40n);
   assert.equal(out.jobId, 7n);
   assert.match(out.tx, /^[0-9a-f]{64}$/i);
@@ -172,61 +181,102 @@ test("createJob: simulates, picks VTXOs to cover the fee with change to self, se
 test("near-cap simulation clamps the gas limit to 1,000,000; over-cap is refused without sending", async () => {
   const s = stubTachi({ simGas: 900_000 });
   s.sent.length = 0;
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   // 900k gas → fee 1000 sats: more than the stub's spendable VTXOs (150) → refused before send
   await assert.rejects(relay.mint(alice.address, 1n), (e: unknown) => e instanceof RelayError && e.reason === "rpc" && /sats/.test(e.message));
   assert.equal(s.sent.length, 0);
 
   const big = stubTachi({ simGas: 1_000_001 });
-  const r2 = tachiRelay({ client: big.t, key: KEY, relay: RELAY, ...fast });
+  const r2 = tachiRelay({ client: big.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(r2.mint(alice.address, 1n), (e: unknown) => e instanceof RelayError && e.reason === "reverted");
   assert.equal(big.sent.length, 0);
 });
 
 test("receipt status 0 → RelayError('reverted') carrying the tx hash", async () => {
   const s = stubTachi({ receipt: () => ({ status: 0, gas_used: 50_000, logs: [], error: "execution reverted" }) });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(relay.createJob(await pending(), SIG, 1n, 2n ** 40n), (e: unknown) =>
     e instanceof RelayError && e.reason === "reverted" && /^[0-9a-f]{64}$/i.test(e.tx ?? ""));
 });
 
 test("a failing simulation → RelayError('reverted') with no tx, nothing sent", async () => {
   const s = stubTachi({ simStatus: 0 });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(relay.mint(alice.address, 1n), (e: unknown) => e instanceof RelayError && e.reason === "reverted" && e.tx === undefined);
   assert.equal(s.sent.length, 0);
 });
 
 test("CheckTx code ≠ 0 → RelayError('rpc'); an unreachable node → RelayError('rpc')", async () => {
   const s = stubTachi({ checkCode: 5 });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(relay.mint(alice.address, 1n), (e: unknown) => e instanceof RelayError && e.reason === "rpc" && /code 5/.test(e.message));
 
   const down = { evmCall: async () => { throw new TypeError("fetch failed"); } } as unknown as TachiLike;
-  const r2 = tachiRelay({ client: down, key: KEY, relay: RELAY, ...fast });
+  const r2 = tachiRelay({ client: down, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(r2.mint(alice.address, 1n), (e: unknown) => e instanceof RelayError && e.reason === "rpc" && /fetch failed/.test(e.message));
 });
 
 test("no receipt in time → RelayError('timeout') with the tx hash (mint: nothing to reconcile)", async () => {
   const s = stubTachi({ receipt: PENDING });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(relay.mint(alice.address, 1n), (e: unknown) =>
     e instanceof RelayError && e.reason === "timeout" && /^[0-9a-f]{64}$/i.test(e.tx ?? ""));
 });
 
+test("credit sends creditBySig with the finding id, the lead's Credit and the attestor's CreditAttest", async () => {
+  const c = { jobId: 1n, steerer: alice.address, points: 2, findingId: findingIdHash("J1-1"), nonce: 41n, expiry: 2n ** 40n };
+  const sig = await signCredit(lead, D, c);
+  const s = stubTachi();
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
+  assert.equal(relay.attestor, attestor.address);
+  assert.equal(await relay.attestorOnChain(), attestor.address);
+  await relay.credit(c, sig);
+  assert.equal(getAddress(bytesToHex(s.sent[0]!.to)), getAddress(RELAY));
+  const call = decodeFunctionData({ abi, data: bytesToHex(s.sent[0]!.data) });
+  assert.equal(call.functionName, "creditBySig");
+  const [jobId, steerer, points, findingId, nonce, expiry, leadSig, attestorSig] = call.args as readonly [bigint, Address, number, Hex, bigint, bigint, Hex, Hex];
+  assert.deepEqual({ jobId, steerer, points, findingId, nonce, expiry }, c);
+  assert.equal(leadSig, sig);
+  assert.equal(await recoverCredit(D, c, leadSig), lead.address);
+  assert.equal(await recoverCreditAttest(D, c, attestorSig), attestor.address);
+});
+
 test("credit timeout reconciliation: the lead's nonce burned on chain → success; not burned → timeout", async () => {
-  const c = { jobId: 1n, steerer: alice.address, points: 3, nonce: 42n, expiry: 2n ** 40n };
+  const c = { jobId: 1n, steerer: alice.address, points: 3, findingId: findingIdHash("J1-1"), nonce: 42n, expiry: 2n ** 40n };
   const sig = await signCredit(lead, D, c);
 
   const s = stubTachi({ receipt: PENDING });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(relay.credit(c, sig), (e: unknown) => e instanceof RelayError && e.reason === "timeout");
 
-  // the tx landed after our poll gave up: usedNonce(lead, 42) is now true and alice holds the points
+  // the nonce is burned but the finding is not credited (another message used it): still a timeout
   s.state.used.add(`${lead.address.toLowerCase()}|42`);
   s.state.jobs.push({ id: 1n, client: client.address, room: NODE, evaluator: lead.address, status: 1, points: { [alice.address.toLowerCase()]: 3 } });
+  await assert.rejects(relay.credit(c, sig), (e: unknown) => e instanceof RelayError && e.reason === "timeout");
+
+  // the tx landed after our poll gave up: usedNonce(lead, 42) is now true and the relay marks J1-1 credited
+  s.state.credited.add(`1|${c.findingId}`);
   const out = await relay.credit(c, sig);
   assert.match(out.tx, /^[0-9a-f]{64}$/i);
+});
+
+test("credit retry after a late-landing first submit: AlreadyCredited reconciles on creditedFinding though the retry's nonce never burned", async () => {
+  // attempt 1 (nonce 60) timed out and landed later; the lead's retry (nonce 61, same points) reverts AlreadyCredited
+  const retry = { jobId: 1n, steerer: alice.address, points: 2, findingId: findingIdHash("J1-4"), nonce: 61n, expiry: 2n ** 40n };
+  const sig = await signCredit(lead, D, retry);
+  const s = stubTachi({ simStatus: 0 });
+  s.state.used.add(`${lead.address.toLowerCase()}|60`); // only attempt 1's nonce is burned
+  s.state.jobs.push({ id: 1n, client: client.address, room: NODE, evaluator: lead.address, status: 1, points: { [alice.address.toLowerCase()]: 1 } });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
+  const isRevert = (e: unknown) => e instanceof RelayError && e.reason === "reverted";
+  // finding credited on chain but the steerer holds fewer points than this credit: not this credit
+  s.state.credited.add(`1|${retry.findingId}`);
+  await assert.rejects(relay.credit(retry, sig), isRevert);
+  // with the points there, the finding's attested credit landed: success, nothing sent
+  s.state.jobs[0]!.points = { [alice.address.toLowerCase()]: 2 };
+  const out = await relay.credit(retry, sig);
+  assert.equal(out.tx, "");
+  assert.equal(s.sent.length, 0);
 });
 
 test("release reconciliation: a retry that reverts (NonceUsed, it already landed) counts as released", async () => {
@@ -235,14 +285,14 @@ test("release reconciliation: a retry that reverts (NonceUsed, it already landed
   const s = stubTachi({ simStatus: 0 }); // the retry's simulation reverts: the nonce is already burned
   s.state.used.add(`${lead.address.toLowerCase()}|43`);
   s.state.jobs.push({ id: 1n, client: client.address, room: NODE, evaluator: lead.address, status: 2 }); // Approved
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   const out = await relay.release(r, sig);
   assert.equal(out.tx, "");
   assert.equal(s.sent.length, 0);
 
   // and when it truly reverted (nonce not burned) the revert is reported
   const s2 = stubTachi({ receipt: () => ({ status: 0, gas_used: 1, logs: [] }) });
-  const r2 = tachiRelay({ client: s2.t, key: KEY, relay: RELAY, ...fast });
+  const r2 = tachiRelay({ client: s2.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(r2.release(r, sig), (e: unknown) => e instanceof RelayError && e.reason === "reverted");
 });
 
@@ -252,13 +302,13 @@ test("a nonce burned by a DIFFERENT message is not reconciled as this release/cr
   s.state.used.add(`${lead.address.toLowerCase()}|50`);
   s.state.used.add(`${client.address.toLowerCase()}|51`);
   s.state.jobs.push({ id: 1n, client: client.address, room: NODE, evaluator: lead.address, status: 1, points: { [alice.address.toLowerCase()]: 3 } });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   const isRevert = (e: unknown) => e instanceof RelayError && e.reason === "reverted";
 
   const r = { jobId: 1n, approve: true, nonce: 50n, expiry: 2n ** 40n };
   await assert.rejects(relay.release(r, await signRelease(lead, D, r)), isRevert); // job still Open
 
-  const c = { jobId: 1n, steerer: lead.address, points: 2, nonce: 50n, expiry: 2n ** 40n }; // nobody credited this steerer
+  const c = { jobId: 1n, steerer: lead.address, points: 2, findingId: findingIdHash("J1-9"), nonce: 50n, expiry: 2n ** 40n }; // nobody credited this finding
   await assert.rejects(relay.credit(c, await signCredit(lead, D, c)), isRevert);
 
   const set = { jobId: 1n, evaluator: alice.address, nonce: 51n, expiry: 2n ** 40n };
@@ -276,7 +326,7 @@ test("a nonce burned by a DIFFERENT message is not reconciled as this release/cr
 
 test("a getEvmReceipt error other than 'pending' surfaces at once as RelayError('rpc') with the tx", async () => {
   const s = stubTachi({ receipt: () => { throw new Error("502 Bad Gateway"); } });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, pollMs: 1, timeoutMs: 10_000 });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, pollMs: 1, timeoutMs: 10_000 });
   const t0 = Date.now();
   await assert.rejects(relay.mint(alice.address, 1n), (e: unknown) =>
     e instanceof RelayError && e.reason === "rpc" && /502/.test(e.message) && /^[0-9a-f]{64}$/i.test(e.tx ?? ""));
@@ -286,7 +336,7 @@ test("a getEvmReceipt error other than 'pending' surfaces at once as RelayError(
 test("findJob: null until the client's request nonce is burned; then the newest job for (room, client)", async () => {
   const p = await pending();
   const s = stubTachi();
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   s.state.jobs.push(
     { id: 1n, client: client.address, room: NODE },
     { id: 2n, client: client.address, room: NODE },
@@ -300,7 +350,7 @@ test("findJob: null until the client's request nonce is burned; then the newest 
 
 test("sends are serialized: the second tx is built only after the first one's receipt", async () => {
   const s = stubTachi({ receiptDelayMs: 5 });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   const [a, b] = await Promise.all([relay.mint(alice.address, 1n), relay.mint(lead.address, 2n)]);
   assert.notEqual(a.tx, b.tx);
   assert.equal(s.max(), 1);
@@ -311,7 +361,7 @@ test("sends are serialized: the second tx is built only after the first one's re
 test("a failed send does not block the queue", async () => {
   let first = true;
   const s = stubTachi({ receipt: () => { if (first) { first = false; return { status: 0, gas_used: 1, logs: [] }; } return { status: 1, gas_used: 1, logs: [] }; } });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   const [a, b] = await Promise.allSettled([relay.mint(alice.address, 1n), relay.mint(lead.address, 2n)]);
   assert.equal(a.status, "rejected");
   assert.equal(b.status, "fulfilled");
@@ -319,14 +369,14 @@ test("a failed send does not block the queue", async () => {
 
 test("permitContext: token and spender (the escrow) from the relay, nonce from TestUSD.nonces(owner)", async () => {
   const { t } = stubTachi();
-  const r = tachiRelay({ client: t, key: KEY, relay: RELAY, ...fast });
+  const r = tachiRelay({ client: t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   assert.deepEqual(await r.permitContext(client.address), { token: getAddress(TOKEN), spender: getAddress(ESCROW), nonce: 7n });
   assert.equal(await r.tokenBalance(client.address), 5n);
 });
 
 test("refundExpired: calls GuildEscrow.refundExpired(jobId) directly; a reverted retry of a landed refund counts as refunded", async () => {
   const s = stubTachi();
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   const out = await relay.refundExpired(5n);
   assert.match(out.tx, /^[0-9a-f]{64}$/i);
   const call = decodeFunctionData({ abi, data: bytesToHex(s.sent[0]!.data) });
@@ -336,10 +386,10 @@ test("refundExpired: calls GuildEscrow.refundExpired(jobId) directly; a reverted
 
   const s2 = stubTachi({ simStatus: 0 });
   s2.state.jobs.push({ id: 5n, client: client.address, room: NODE, status: 4 }); // Refunded already
-  assert.equal((await tachiRelay({ client: s2.t, key: KEY, relay: RELAY, ...fast }).refundExpired(5n)).tx, "");
+  assert.equal((await tachiRelay({ client: s2.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast }).refundExpired(5n)).tx, "");
   const s3 = stubTachi({ simStatus: 0 });
   s3.state.jobs.push({ id: 5n, client: client.address, room: NODE, status: 1 }); // still open: a real revert
-  await assert.rejects(tachiRelay({ client: s3.t, key: KEY, relay: RELAY, ...fast }).refundExpired(5n), (e: unknown) => e instanceof RelayError && e.reason === "reverted");
+  await assert.rejects(tachiRelay({ client: s3.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast }).refundExpired(5n), (e: unknown) => e instanceof RelayError && e.reason === "reverted");
 });
 
 // ---- agent feedback (AgentRegistry.giveFeedbackBySig) ----
@@ -352,7 +402,7 @@ async function signedFeedback(nonce: bigint, by = client) {
 
 test("feedback: sends giveFeedbackBySig(agentId, jobId, score, uri, nonce, expiry, sig) to the AgentRegistry", async () => {
   const s = stubTachi();
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, registry: REGISTRY, ...fast });
   const c = await signedFeedback(60n);
   const out = await relay.feedback(c);
   assert.match(out.tx, /^[0-9a-f]{64}$/i);
@@ -364,7 +414,7 @@ test("feedback: sends giveFeedbackBySig(agentId, jobId, score, uri, nonce, expir
 
 test("feedback without a configured registry → RelayError('rpc'), nothing sent", async () => {
   const s = stubTachi();
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   await assert.rejects(relay.feedback(await signedFeedback(61n)), (e: unknown) => e instanceof RelayError && e.reason === "rpc" && /registry/i.test(e.message));
   await assert.rejects(relay.reputation(1n), (e: unknown) => e instanceof RelayError && e.reason === "rpc");
   assert.equal(s.sent.length, 0);
@@ -372,7 +422,7 @@ test("feedback without a configured registry → RelayError('rpc'), nothing sent
 
 test("feedback reconciliation: timeout counts only when the registry burned the signer's nonce AND records the feedback", async () => {
   const s = stubTachi({ receipt: PENDING });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, registry: REGISTRY, ...fast });
   const c = await signedFeedback(62n);
   const isTimeout = (e: unknown) => e instanceof RelayError && e.reason === "timeout";
   await assert.rejects(relay.feedback(c), isTimeout);
@@ -396,7 +446,7 @@ test("feedback: a retry that reverts because the first copy landed counts as giv
   const s = stubTachi({ simStatus: 0 });
   s.state.regUsed.add(`${lead.address.toLowerCase()}|63`);
   s.state.given.add(`3|${lead.address.toLowerCase()}`);
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, registry: REGISTRY, ...fast });
   const out = await relay.feedback(await signedFeedback(63n, lead));
   assert.equal(out.tx, "");
   assert.equal(s.sent.length, 0);
@@ -405,7 +455,7 @@ test("feedback: a retry that reverts because the first copy landed counts as giv
 test("reputation: AgentRegistry.agents(agentId) → { jobs, scoreSum }", async () => {
   const s = stubTachi();
   s.state.agents.set(1n, { jobs: 2, scoreSum: -15n });
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, registry: REGISTRY, ...fast });
   assert.deepEqual(await relay.reputation(1n), { jobs: 2, scoreSum: -15n });
   assert.deepEqual(await relay.reputation(9n), { jobs: 0, scoreSum: 0n });
 });
@@ -413,7 +463,7 @@ test("reputation: AgentRegistry.agents(agentId) → { jobs, scoreSum }", async (
 test("feedbackGiven: AgentRegistry.feedbackGiven(jobId, party)", async () => {
   const s = stubTachi();
   s.state.given.add(`3|${client.address.toLowerCase()}`);
-  const relay = tachiRelay({ client: s.t, key: KEY, relay: RELAY, registry: REGISTRY, ...fast });
+  const relay = tachiRelay({ client: s.t, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, registry: REGISTRY, ...fast });
   assert.equal(await relay.feedbackGiven(3n, client.address), true);
   assert.equal(await relay.feedbackGiven(3n, lead.address), false);
 });
@@ -422,7 +472,7 @@ test("terms: token, platformBps, steererBps read once and cached", async () => {
   const { t } = stubTachi();
   let calls = 0;
   const counting = { ...t, evmCall: (a: Parameters<TachiLike["evmCall"]>[0]) => { calls++; return t.evmCall(a); } } as unknown as TachiLike;
-  const r = tachiRelay({ client: counting, key: KEY, relay: RELAY, ...fast });
+  const r = tachiRelay({ client: counting, key: KEY, attestorKey: ATTESTOR_KEY, relay: RELAY, ...fast });
   assert.deepEqual(await r.terms(), { token: getAddress(TOKEN), platformBps: 1000, steererBps: 3000 });
   const after = calls;
   assert.ok(after >= 3);

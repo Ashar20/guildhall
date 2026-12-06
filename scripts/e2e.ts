@@ -41,7 +41,7 @@ import { createWalletClient, decodeErrorResult, formatEther, formatUnits, getAdd
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import { TachiClient } from "@tachibtc/tachi-sdk-ts";
-import { TACHI_CHAIN_ID, acceptsToken, canApproveMembers, isMember, meets, nameOwner, nameResolver, readAgentProfile, readCertification, readTextFrom, resolverAbi, setAddrCalldata, setTextCalldata, AGENT_KEYS, addDeviceCalldata, removeDeviceCalldata, listDevices, readDevice } from "@guildhall/ens";
+import { TACHI_CHAIN_ID, acceptsToken, canApproveMembers, isMember, meets, nameOwner, nameResolver, predictProxy, readAgentProfile, roomResolverOf, roomResolverSalt, readCertification, readTextFrom, resolverAbi, setAddrCalldata, setTextCalldata, AGENT_KEYS, addDeviceCalldata, removeDeviceCalldata, listDevices, readDevice } from "@guildhall/ens";
 import { buildSteer, helloText, passChallenge, scriptedAuthenticator, signSessionSteer, type ClientMsg, type DevicePass, type ServerEvent } from "@guildhall/steer";
 import { config, serverUrl } from "../web/lib/config";
 import { browserEnsClient } from "../web/lib/ens-client";
@@ -65,7 +65,7 @@ import {
   roomSlug,
   roomTxs,
 } from "../web/lib/post";
-import { MESSAGE_TTL_S, creditMsg, expiryIn, feedbackMsg, handOffTx, leadAccept, memberMintTxs, pointsFor, releaseMsg, scoreForStars, sendTxs } from "../web/lib/room-actions";
+import { MESSAGE_TTL_S, creditMsg, expiryIn, feedbackMsg, handOffTxs, leadAccept, memberMintTxs, pointsFor, releaseMsg, scoreForStars, sendTxs } from "../web/lib/room-actions";
 import { canApprove, invalidateApprover, viewerRole, type ViewerEns } from "../web/lib/role";
 import { reviveBigInts, serializeBigInts, type RoomSnapshot } from "../web/lib/room-client";
 import { ServerError } from "../web/lib/server";
@@ -547,16 +547,19 @@ async function journey() {
   });
 
   let terms!: Awaited<ReturnType<typeof fetchEscrowTerms>>; // fetched once per run, in the step below
-  await step(`client creates ${room} (member registry + RoomRegistrar.open)`, async (log) => {
+  await step(`client creates ${room} (member registry + member resolver + RoomRegistrar.open)`, async (log) => {
     terms = await fetchEscrowTerms();
     const txs = await roomTxs(slug, C, { target: TARGET, steer: requirement(skill, 0), split: splitRecord(terms), escrow: config.escrow }, c);
     const hashes = await sendTxs(client, SEPOLIA_CHAIN_ID, txs, c);
-    const what = ["member registry deploy", "RoomRegistrar.open"];
+    const what = ["member registry deploy", "member resolver deploy", "RoomRegistrar.open"];
     hashes.forEach((h, i) => {
       log(`${what[i]} ${SEPOLIA_TX(h)}`);
       sepoliaTxs.push({ what: `room ${what[i]}`, hash: h });
     });
     assert(same(await nameOwner(room, c), C), `${room} is not owned by the client`);
+    const roomResolver = await roomResolverOf(room, c);
+    assert(roomResolver && same(roomResolver, await predictProxy(C, roomResolverSalt(room), c)), `${room} has no member resolver at the predicted address`);
+    log(`member resolver ${roomResolver}`);
   });
 
   const cs = await open("client", C);
@@ -587,11 +590,17 @@ async function journey() {
     seen(cs, from, log);
   });
 
-  // Client hands off (LeadControls: [Hand decisions to <lead>] = grant ROLE_REGISTRAR).
-  await step("client hands decisions to the lead (ROLE_REGISTRAR on the member registry)", async (log) => {
-    const hashes = await sendTxs(client, SEPOLIA_CHAIN_ID, [await handOffTx(room, L, c)], c);
-    log(`grantRoles ${SEPOLIA_TX(hashes[0]!)}`);
-    sepoliaTxs.push({ what: "hand-off (grant ROLE_REGISTRAR to lead)", hash: hashes[0]! });
+  // Client hands off (LeadControls: [Hand decisions to <lead>] = grant ROLE_SET_ADDRESS on the room's
+  // member resolver, then ROLE_REGISTRAR on the member registry).
+  await step("client hands decisions to the lead (ROLE_SET_ADDRESS on the member resolver + ROLE_REGISTRAR on the member registry)", async (log) => {
+    const txs = await handOffTxs(room, L, c);
+    assert(txs.length === 2, `hand-off is ${txs.length} txs (expected resolver + registry grants)`);
+    const hashes = await sendTxs(client, SEPOLIA_CHAIN_ID, txs, c);
+    const what = ["grant ROLE_SET_ADDRESS on the member resolver to lead", "grant ROLE_REGISTRAR to lead"];
+    hashes.forEach((h, i) => {
+      log(`${what[i]} ${SEPOLIA_TX(h)}`);
+      sepoliaTxs.push({ what: `hand-off (${what[i]})`, hash: h });
+    });
     invalidateApprover(room, L);
     assert(await retry("canApprove", 5, 3000, async () => {
       invalidateApprover(room, L);
@@ -605,7 +614,8 @@ async function journey() {
   await step(`lead approves ${certs.steerer} (member mint txs + member.added) → member.approved`, async (log) => {
     const txs = await memberMintTxs(room, certs.steerer, S, L, c);
     const hashes = await sendTxs(lead, SEPOLIA_CHAIN_ID, txs, c);
-    const what = txs.length === 3 ? ["deploy lead's resolver", "register member name", "setAddr"] : ["register member name", "setAddr"];
+    assert(txs.length === 2, `member mint is ${txs.length} txs (expected register + setAddr on the room's member resolver)`);
+    const what = ["register member name", "setAddr (room's member resolver)"];
     hashes.forEach((h, i) => {
       log(`${what[i]} ${SEPOLIA_TX(h)}`);
       sepoliaTxs.push({ what: `member mint: ${what[i]}`, hash: h });
@@ -623,7 +633,10 @@ async function journey() {
     const role = viewerRole(ss.snapshot, await viewerEns(c, room, S, skill), S);
     assert(role === "steerer", `steerer's role after approval is ${role}`);
     record.member = `${certs.steerer.split(".")[0]}.${room}`;
-    log(`member name ${record.member} resolves to the steerer; role = steerer`);
+    const memberResolver = await nameResolver(record.member as string, c);
+    const roomResolver = await predictProxy(C, roomResolverSalt(room), c);
+    assert(memberResolver && same(memberResolver, roomResolver), `${record.member}'s resolver is ${memberResolver}, not the room's member resolver ${roomResolver}`);
+    log(`member name ${record.member} resolves to the steerer; its records are on the room's member resolver ${roomResolver} (not the lead's); role = steerer`);
   });
 
   const balancesBefore = await step("Tachi balances before payout", async (log) => {
@@ -784,7 +797,8 @@ async function journey() {
     // 6. Lead credits 3 for that finding (Inbox: credit buttons) → steer.credited → guild.score on Sepolia.
     await step(`lead credits ${CREDIT_POINTS} for finding ${String(finding.id)} → steer.credited → score.updated → guild.score = ${scoreBefore + CREDIT_POINTS} on Sepolia`, async (log) => {
       log(`finding "${finding.title}" severity ${finding.severity} (the inbox suggests ${pointsFor(String(finding.severity))} points)`);
-      const m = creditMsg(jobId, S, CREDIT_POINTS);
+      // The lead signs keccak256 of the finding id; the server co-signs (CreditAttest) only after its checks.
+      const m = creditMsg(jobId, S, CREDIT_POINTS, String(finding.id));
       const from = cs.cursor;
       const lfrom = ls.cursor;
       ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: String(finding.id) });
@@ -809,7 +823,7 @@ async function journey() {
 
     // 7. The same finding can't be credited twice (a fresh signature, same finding id).
     await step(`a second credit for finding ${String(finding.id)} is refused (nothing relayed, score unchanged)`, async (log) => {
-      const m = creditMsg(jobId, S, 1);
+      const m = creditMsg(jobId, S, 1, String(finding.id));
       const from = cs.cursor;
       const lfrom = ls.cursor;
       ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: String(finding.id) });
@@ -821,6 +835,21 @@ async function journey() {
       const cert = await readCertification(c, certs.steerer, S);
       assert(cert?.score === scoreBefore + CREDIT_POINTS, `guild.score changed to ${cert?.score}`);
       log(`no steer.credited, guild.score still ${cert.score}`);
+    });
+
+    // 7a. A credit for a finding id nobody proved is refused by the server: no attestation, nothing relayed.
+    //     (On chain the lead's signature alone can't credit: GuildEscrowRelay also needs the server's CreditAttest.)
+    const unproven = `J${jobId}-999`;
+    await step(`a credit for an unproven finding id (${unproven}) is refused by the room server (no attestation, nothing relayed)`, async (log) => {
+      const m = creditMsg(jobId, S, 1, unproven);
+      const from = cs.cursor;
+      const lfrom = ls.cursor;
+      ls.send({ type: "credit", credit: m, sig: await signer.lead.signCredit(m), findingId: unproven });
+      const err = await ls.waitFor("credit refusal", lfrom, (e) => e.type === "error", 30_000);
+      log(`lead socket: error "${String(err.message)}"`);
+      assert(/no such proven finding/.test(String(err.message)), `unexpected refusal: ${String(err.message)}`);
+      await sleep(2000);
+      assert(!cs.events.slice(from).some((e) => e.type === "steer.credited"), "a credit for an unproven finding went through");
     });
 
   }

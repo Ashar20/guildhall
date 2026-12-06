@@ -3,8 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeFunctionData, getAddress, type Address, type Hex } from "viem";
 import { namehash } from "viem/ens";
 import { privateKeyToAccount } from "viem/accounts";
-import { ENS_V2, ROLE_REGISTRAR, dnsEncode, factoryAbi, registryAbi, resolverAbi } from "@guildhall/ens";
-import { verifyDecline, verifyHello, verifyPass, verifySessionSteer, TACHI_SALT, escrowDomain, hashFeedbackUri, recoverCredit, recoverFeedback, recoverRelease, registryDomain, type ServerEvent } from "@guildhall/steer";
+import { ENS_V2, ROLE_REGISTRAR, ROLE_SET_ADDRESS, dnsEncode, factoryAbi, registryAbi, resolverAbi, roomResolverSalt } from "@guildhall/ens";
+import { verifyDecline, verifyHello, verifyPass, verifySessionSteer, TACHI_SALT, escrowDomain, hashFeedbackUri, findingIdHash, recoverCredit, recoverFeedback, recoverRelease, registryDomain, type ServerEvent } from "@guildhall/steer";
 import type { RoomSnapshot } from "../lib/room-client";
 
 const clientKey = privateKeyToAccount(`0x${"0c".repeat(32)}`);
@@ -22,6 +22,8 @@ const OTHER_OWNER: Address = "0x00000000000000000000000000000000000000ae";
 const ROOM = "vulnerablevault-k3f9.rooms.guildhall.eth";
 const ROOMS_REGISTRY: Address = "0x00000000000000000000000000000000000000a1";
 const MEMBERS: Address = "0x00000000000000000000000000000000000000f1";
+/** The room's member resolver (new rooms only: deployed with the room; absent = a room opened before room resolvers). */
+const ROOM_RESOLVER = getAddress("0x00000000000000000000000000000000000000f2");
 const RESOLVER_OF: Record<string, Address> = { [CLIENT.toLowerCase()]: "0x00000000000000000000000000000000000000c1", [BOB.toLowerCase()]: "0x00000000000000000000000000000000000000b1" };
 const RELAY: Address = "0x00000000000000000000000000000000000000e1";
 const VAULT = "src/demo/VulnerableVault.sol";
@@ -54,11 +56,19 @@ const chain = {
   addrs: {} as Record<string, Address>,
   texts: {} as Record<string, string>,
   registrars: new Set<string>(),
+  /** ROLE_SET_ADDRESS holders on the room's member resolver. */
+  addressSetters: new Set<string>(),
   deployed: new Set<string>(),
   onTx(tx: { to: Address; data: Hex }) {
     if (tx.to.toLowerCase() === ENS_V2.factory) {
       // the sender's resolver proxy now has code (only the client approves in these tests)
       chain.deployed.add(RESOLVER_OF[CLIENT.toLowerCase()]!);
+      return;
+    }
+    if (tx.to === ROOM_RESOLVER) {
+      const { functionName, args } = decodeFunctionData({ abi: resolverAbi, data: tx.data });
+      if (functionName === "grantRootRoles") chain.addressSetters.add((args[1] as string).toLowerCase());
+      if (functionName === "revokeRootRoles") chain.addressSetters.delete((args[1] as string).toLowerCase());
       return;
     }
     if (tx.to !== MEMBERS) return;
@@ -75,7 +85,12 @@ const fakeEns = {
     if (functionName === "findParentRegistry") return ROOMS_REGISTRY;
     if (functionName === "getSubregistry" && address === ROOMS_REGISTRY && args[0] === "vulnerablevault-k3f9") return MEMBERS;
     if (functionName === "hasRootRoles" && address === MEMBERS) return args[0] === ROLE_REGISTRAR && chain.registrars.has((args[1] as string).toLowerCase());
-    if (functionName === "predictProxyAddress") return RESOLVER_OF[(args[0] as string).toLowerCase()];
+    if (functionName === "hasRootRoles" && address === ROOM_RESOLVER) return args[0] === ROLE_SET_ADDRESS && chain.addressSetters.has((args[1] as string).toLowerCase());
+    if (functionName === "findOwner" && address === ROOMS_REGISTRY && args[0] === "vulnerablevault-k3f9") return CLIENT;
+    if (functionName === "predictProxyAddress") {
+      if (args[1] === roomResolverSalt(ROOM)) return (args[0] as string).toLowerCase() === CLIENT.toLowerCase() ? ROOM_RESOLVER : "0x00000000000000000000000000000000000000ff";
+      return RESOLVER_OF[(args[0] as string).toLowerCase()];
+    }
     throw new Error(`unexpected read ${functionName}`);
   },
   waitForTransactionReceipt: async () => ({ status: "success" }),
@@ -170,6 +185,7 @@ beforeEach(() => {
     ])),
   };
   chain.registrars = new Set([CLIENT.toLowerCase()]);
+  chain.addressSetters = new Set([CLIENT.toLowerCase()]);
   chain.deployed = new Set();
   delete process.env.NEXT_PUBLIC_DEVICE_KEEPER;
   for (const k of Object.keys(deviceNames)) delete deviceNames[k];
@@ -348,7 +364,7 @@ describe("/[room] page", () => {
     fireEvent.click(screen.getByRole("button", { name: "Credit 2" }));
     await waitFor(() => expect(sent("credit")).toHaveLength(1));
     const c = sent("credit")[0];
-    expect(c.credit).toMatchObject({ jobId: 7n, steerer: ALICE, points: 2 });
+    expect(c.credit).toMatchObject({ jobId: 7n, steerer: ALICE, points: 2, findingId: findingIdHash("J7-1") });
     expect(c.findingId).toBe("J7-1");
     expect(await recoverCredit(D, c.credit, c.sig)).toBe(BOB);
 
@@ -376,6 +392,7 @@ describe("/[room] page", () => {
     fireEvent.click(credits[0]!);
     await waitFor(() => expect(sent("credit")).toHaveLength(1));
     expect(sent("credit")[0].findingId).toBe("J7-4");
+    expect(sent("credit")[0].credit.findingId).toBe(findingIdHash("J7-4")); // the lead signs the hash of the id it credits
   });
 
   it("a closed job's status line matches the home list: Paid out, Rejected, Refunded", async () => {
@@ -389,7 +406,7 @@ describe("/[room] page", () => {
     }
   });
 
-  it("[Approve] mints the member name to the applicant, then sends member.added", async () => {
+  it("[Approve] (room opened before room resolvers) mints the member name to the applicant with the approver's resolver, then sends member.added", async () => {
     viewer.address = CLIENT;
     render(<RoomPage />);
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
@@ -484,6 +501,53 @@ describe("/[room] page", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Take back" }));
     await screen.findByRole("button", { name: "Hand decisions to bob.eth" });
     expect(decodeFunctionData({ abi: registryAbi, data: sendTransaction.mock.calls.at(-1)![0].data }).functionName).toBe("revokeRootRoles");
+  });
+
+  it("in a room with its own member resolver, [Approve] registers the member there and sets its address there (no resolver deploy)", async () => {
+    chain.deployed.add(ROOM_RESOLVER.toLowerCase());
+    viewer.address = CLIENT;
+    render(<RoomPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(sent("member.added")).toHaveLength(1));
+    const txs = sendTransaction.mock.calls.map((c) => c[0]);
+    expect(txs).toHaveLength(2);
+    expect(txs[0]!.to).toBe(MEMBERS);
+    const reg = decodeFunctionData({ abi: registryAbi, data: txs[0]!.data });
+    expect(reg.functionName).toBe("register");
+    expect(reg.args[3]).toBe(ROOM_RESOLVER);
+    expect(txs[1]!.to).toBe(ROOM_RESOLVER);
+    expect(decodeFunctionData({ abi: resolverAbi, data: txs[1]!.data }).args).toEqual([dnsEncode(`carol.${ROOM}`), 60n, CAROL.toLowerCase()]);
+  });
+
+  it("in a room with its own member resolver, [Hand decisions] grants ROLE_SET_ADDRESS there and ROLE_REGISTRAR; [Take back] revokes both", async () => {
+    chain.deployed.add(ROOM_RESOLVER.toLowerCase());
+    viewer.address = CLIENT;
+    render(<RoomPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Hand decisions to bob.eth" }));
+    await screen.findByRole("button", { name: "Take back" });
+    let txs = sendTransaction.mock.calls.map((c) => c[0]);
+    expect(txs.map((t) => t.to)).toEqual([ROOM_RESOLVER, MEMBERS]);
+    expect(decodeFunctionData({ abi: resolverAbi, data: txs[0]!.data })).toMatchObject({ functionName: "grantRootRoles", args: [ROLE_SET_ADDRESS, BOB] });
+    expect(decodeFunctionData({ abi: registryAbi, data: txs[1]!.data })).toMatchObject({ functionName: "grantRootRoles", args: [ROLE_REGISTRAR, BOB] });
+
+    sendTransaction.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Take back" }));
+    await screen.findByRole("button", { name: "Hand decisions to bob.eth" });
+    txs = sendTransaction.mock.calls.map((c) => c[0]);
+    expect(txs.map((t) => t.to)).toEqual([ROOM_RESOLVER, MEMBERS]);
+    expect(decodeFunctionData({ abi: resolverAbi, data: txs[0]!.data })).toMatchObject({ functionName: "revokeRootRoles", args: [ROLE_SET_ADDRESS, BOB] });
+    expect(decodeFunctionData({ abi: registryAbi, data: txs[1]!.data })).toMatchObject({ functionName: "revokeRootRoles", args: [ROLE_REGISTRAR, BOB] });
+  });
+
+  it("a half-done hand-off (the lead holds only the room resolver's address role) still offers [Take back], which revokes both", async () => {
+    chain.deployed.add(ROOM_RESOLVER.toLowerCase());
+    chain.addressSetters.add(BOB.toLowerCase());
+    viewer.address = CLIENT;
+    render(<RoomPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Take back" }));
+    await screen.findByRole("button", { name: "Hand decisions to bob.eth" });
+    expect(sendTransaction.mock.calls.map((c) => c[0].to)).toEqual([ROOM_RESOLVER, MEMBERS]);
+    expect(chain.addressSetters.has(BOB.toLowerCase())).toBe(false);
   });
 
   it("lead controls are client only; the invited lead alone sees [Accept] on a pending draft", async () => {
