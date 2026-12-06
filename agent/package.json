@@ -16,6 +16,7 @@
     "@guildhall/steer": "*",
     "@noble/curves": "^1.9.7",
     "@tachibtc/tachi-sdk-ts": "^0.3.0",
+    "mongodb": "^6.22.0",
     "viem": "^2.21.0",
     "ws": "^8.18.0"
   },

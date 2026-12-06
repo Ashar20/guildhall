@@ -29,7 +29,7 @@ import { sepolia } from "viem/chains";
 import { TachiClient } from "@tachibtc/tachi-sdk-ts";
 import { ensClient, listDevices, readDevice } from "@guildhall/ens";
 import { SEPOLIA_CHAIN_ID, TACHI_SALT } from "@guildhall/steer";
-import { createStore, ROOM_STORE_FILE } from "./store.js";
+import { createStore, defaultStoreBackend } from "./store.js";
 import { createRoomServer, deviceDeps, deviceKeeperWatcher } from "./room-server.js";
 import { forgeSandboxMode } from "./forge.js";
 import { fakeRelay, type EscrowRelay } from "./relay.js";
@@ -198,9 +198,9 @@ if (deviceCfg) {
   console.log("devices: none, every steerer steers with their wallet (set DEVICE_KEEPER_ADDRESS)");
 }
 
-const store = createStore(ROOM_STORE_FILE);
+const store = createStore(defaultStoreBackend());
 await store.load();
 const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, fleetAccount, ownerRelay, adminToken, steerIntervalMs, devices, deviceEvents, deviceActivationDelayS, deviceRemovalCooldownS });
 console.log(`forge sandbox: ${forgeSandboxMode()}`);
 const port = await server.listen(PORT);
-console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);
+console.log(`Guildhall room server on :${port} (rooms in ${store.describe}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

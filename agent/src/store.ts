@@ -1,5 +1,6 @@
 import { readFile, writeFile, rename, mkdir } from "node:fs/promises";
 import path from "node:path";
+import { mongoDb, mongoUri, redactUri } from "./mongo.js";
 import type { Address, Hex } from "viem";
 import type { AcceptLead, CreateJobReq, PermitSig } from "@guildhall/steer";
 
@@ -108,7 +109,105 @@ function isSession(v: unknown): v is DeviceSession {
 
 export const ROOM_STORE_FILE = path.resolve(process.env.ROOM_STORE_FILE ?? path.join(import.meta.dirname, "../rooms.json"));
 
-export function createStore(file: string, historyLimit = 500) {
+/** What the store saves: rooms (without presence) plus everything else it keeps across restarts. Values may hold bigints. */
+export type Snapshot = { rooms: Omit<RoomState, "presence">[]; [k: string]: unknown };
+
+/** Where the store's snapshot lives. read() returns the parsed snapshot (bigints restored), or null when there is none yet. */
+export type StoreBackend = {
+  describe: string; read(): Promise<unknown | null>; write(data: Snapshot): Promise<void>;
+  /** Set by read() when the snapshot came from somewhere else (an imported file): load() saves it at once. */
+  imported?: boolean;
+};
+
+const parse = (text: string, where: string): unknown => {
+  try {
+    return JSON.parse(text, reviver);
+  } catch (e) {
+    throw new Error(`room store ${where} is corrupt: ${(e as Error).message}`);
+  }
+};
+
+/** The snapshot as one JSON file, replaced atomically on every save. */
+export function fileBackend(file: string): StoreBackend {
+  return {
+    describe: file,
+    async read() {
+      let text: string;
+      try {
+        text = await readFile(file, "utf8");
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw e;
+      }
+      return parse(text, file);
+    },
+    async write(data) {
+      await mkdir(path.dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
+      await writeFile(tmp, JSON.stringify(data, replacer));
+      await rename(tmp, file);
+    },
+  };
+}
+
+/**
+ * The snapshot in MongoDB: one document per room in `rooms` ({ _id: room name, json }) and the rest in `state`
+ * ({ _id: "store", json }). Each document holds its data as tagged JSON text, the same encoding as the file, so
+ * bigints and arbitrary event keys round-trip exactly. A save rewrites only the rooms that changed since the last one.
+ * `importFile`: on first use (no state document and no rooms), the snapshot is read from that file instead, if it
+ * exists, so moving to MongoDB keeps an existing rooms.json; load() writes it to MongoDB at once.
+ */
+export function mongoBackend(opts: { importFile?: string } = {}): StoreBackend {
+  const written = new Map<string, string>();
+  const b: StoreBackend = {
+    describe: `MongoDB ${redactUri(mongoUri() ?? "")}`,
+    async read() {
+      const db = await mongoDb();
+      const state = await db.collection<{ _id: string; json: string }>("state").findOne({ _id: "store" });
+      const rooms = await db.collection<{ _id: string; json: string }>("rooms").find().toArray();
+      written.clear();
+      b.imported = false;
+      if (!state && rooms.length === 0) {
+        if (!opts.importFile) return null;
+        const data = await fileBackend(opts.importFile).read();
+        if (data) {
+          console.log(`room store: importing ${opts.importFile} into MongoDB`);
+          b.imported = true;
+        }
+        return data;
+      }
+      for (const r of rooms) written.set(r._id, r.json);
+      const rest = state ? parse(state.json, "MongoDB state") : {};
+      return { ...(rest as object), rooms: rooms.map((r) => parse(r.json, `MongoDB room ${r._id}`)) };
+    },
+    async write(data) {
+      const db = await mongoDb();
+      const { rooms, ...rest } = data;
+      const now = new Date();
+      const ops = [];
+      const next = new Map<string, string>();
+      for (const r of rooms) {
+        const json = JSON.stringify(r, replacer);
+        next.set(r.name, json);
+        if (written.get(r.name) !== json) ops.push({ replaceOne: { filter: { _id: r.name }, replacement: { json, updatedAt: now }, upsert: true } });
+      }
+      if (ops.length) await db.collection<{ _id: string; json: string; updatedAt: Date }>("rooms").bulkWrite(ops, { ordered: false });
+      await db.collection<{ _id: string; json: string; updatedAt: Date }>("state").replaceOne(
+        { _id: "store" }, { json: JSON.stringify(rest, replacer), updatedAt: now }, { upsert: true },
+      );
+      for (const [k, v] of next) written.set(k, v);
+    },
+  };
+  return b;
+}
+
+/** MongoDB when MONGODB_URI is set (importing ROOM_STORE_FILE on first use), else the ROOM_STORE_FILE file. */
+export const defaultStoreBackend = (): StoreBackend =>
+  mongoUri() ? mongoBackend({ importFile: ROOM_STORE_FILE }) : fileBackend(ROOM_STORE_FILE);
+
+/** `target`: a file path (the snapshot as JSON) or a backend (mongoBackend()). */
+export function createStore(target: string | StoreBackend, historyLimit = 500) {
+  const backend = typeof target === "string" ? fileBackend(target) : target;
   let rooms = new Map<string, RoomState>();
   let certs = new Map<string, CertRecord>();
   /** Faucet: wallet (lowercase) -> when it was last minted to (ms). Persisted so a restart doesn't reset cooldowns. */
@@ -160,21 +259,13 @@ export function createStore(file: string, historyLimit = 500) {
       faucetMints: mints, scores: Object.fromEntries(scores), sessions: [...sessions], retiredKeys: [...retired], nonces: [...nonces],
       deviceRemovedAt: [...removedAt], deviceAddedAt: [...addedAt],
     };
-    await mkdir(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
-    await writeFile(tmp, JSON.stringify(data, replacer));
-    await rename(tmp, file);
+    await backend.write(data);
   };
 
-  /** Reads the file. `nowMs` prunes what has expired: mints older than an hour, sessions and retired keys past their expiry. */
+  /** Reads the snapshot. `nowMs` prunes what has expired: mints older than an hour, sessions and retired keys past their expiry. */
   const load = async (nowMs = Date.now()): Promise<void> => {
-    let text: string;
-    try {
-      text = await readFile(file, "utf8");
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw e;
-    }
+    const raw = await backend.read();
+    if (raw === null) return;
     type Saved = {
       rooms: Omit<RoomState, "presence">[]; certs: CertRecord[]; faucet?: Record<string, number>;
       faucetMints?: number[]; scores?: Record<string, { score: number; at: number }>; sessions?: [string, DeviceSession][];
@@ -182,13 +273,10 @@ export function createStore(file: string, historyLimit = 500) {
       deviceRemovedAt?: [string, number][]; deviceAddedAt?: [string, number][];
     };
     let data: Saved;
-    try {
-      const raw = JSON.parse(text, reviver) as unknown;
-      // Files from before certs were stored are a bare array of rooms.
-      data = Array.isArray(raw) ? { rooms: raw, certs: [] } : (raw as Saved);
-      if (!Array.isArray(data?.rooms) || !Array.isArray(data.certs)) throw new Error("expected { rooms: [], certs: [] }");
-    } catch (e) {
-      throw new Error(`room store ${file} is corrupt: ${(e as Error).message}`);
+    // Files from before certs were stored are a bare array of rooms.
+    data = Array.isArray(raw) ? { rooms: raw, certs: [] } : (raw as Saved);
+    if (!Array.isArray(data?.rooms) || !Array.isArray(data.certs)) {
+      throw new Error(`room store ${backend.describe} is corrupt: expected { rooms: [], certs: [] }`);
     }
     rooms = new Map(data.rooms.map((r) => [r.name, { ...r, presence: [] }]));
     certs = new Map(data.certs.map((c) => [c.address.toLowerCase(), c]));
@@ -217,6 +305,7 @@ export function createStore(file: string, historyLimit = 500) {
     for (const e of Array.isArray(data.nonces) ? data.nonces : []) {
       if (Array.isArray(e) && typeof e[0] === "string" && typeof e[1] === "number" && e[1] >= Number(nowS)) nonces.set(e[0], e[1]);
     }
+    if (backend.imported) await save();
   };
 
   const has = (name: string): boolean => rooms.has(name);
@@ -254,7 +343,7 @@ export function createStore(file: string, historyLimit = 500) {
   const deviceAddedAt = (): Map<string, number> => addedAt;
 
   return {
-    room, has, list, push, save, load, setCert, certOf, faucetAt, setFaucetAt,
+    describe: backend.describe, room, has, list, push, save, load, setCert, certOf, faucetAt, setFaucetAt,
     recentMints, scoreWritten, setScoreWritten, deviceSessions, retiredKeys, deviceRemovedAt, deviceAddedAt, seenNonce,
   };
 }

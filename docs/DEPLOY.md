@@ -95,6 +95,17 @@ The room server reads the same two paths, so it must see the files the fleet job
 | `AGENT_KEYS_FILE` | `agent/agent-keys.json` | key store (mode 0600, git-ignored). Back it up; losing a child's key loses its ability to write its own records |
 | `PLAYBOOK_DIR` | `agent/playbooks/` | one playbook per agent name |
 
+With `MONGODB_URI` set, the room store and the playbooks live in MongoDB instead (collections `rooms`, `state` and
+`playbooks`), so a redeploy, a lost volume or a move to another host keeps every room. On the first start against an
+empty database the server imports `ROOM_STORE_FILE` and saves it to MongoDB at once; a playbook file (as `npm run seed`
+writes it) is copied in the first time it is read. `npm run fleet` must then see the same `MONGODB_URI` to copy a parent's
+playbook to a child. The agent key store stays a file either way.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MONGODB_URI` | empty (files) | MongoDB connection string, e.g. a MongoDB Atlas URI |
+| `MONGODB_DB` | the URI's database, else `guildhall` | database name |
+
 In the container only `/data` is a volume (`VOLUME /data`), so set `AGENT_KEYS_FILE=/data/agent-keys.json` and
 `PLAYBOOK_DIR=/data/playbooks`, both writable by the container user (`node`, uid 1000). Without them the key store and
 playbooks land under `/app/agent/` and are lost on restart. `npm run fleet` runs outside the container but must write the

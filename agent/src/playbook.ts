@@ -6,6 +6,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { mongoDb, mongoUri } from "./mongo.js";
 
 export type Lesson = {
   id: number;
@@ -25,7 +26,7 @@ export const PLAYBOOK_DIR = process.env.PLAYBOOK_DIR ?? path.join(import.meta.di
 const playbookDir = () => path.resolve(process.env.PLAYBOOK_DIR ?? PLAYBOOK_DIR);
 const fileFor = (agent?: string) => (agent ? path.join(playbookDir(), `${agent}.json`) : LEGACY_FILE());
 
-async function save(book: Lesson[], agent?: string) {
+async function saveFile(book: Lesson[], agent?: string) {
   const file = fileFor(agent);
   await mkdir(path.dirname(file), { recursive: true });
   // atomic: a crash never leaves a truncated playbook that "exists"
@@ -34,12 +35,35 @@ async function save(book: Lesson[], agent?: string) {
   await rename(tmp, file);
 }
 
-export async function loadPlaybook(agent?: string): Promise<Lesson[]> {
+async function readFileBook(agent?: string): Promise<Lesson[] | undefined> {
   try {
     return JSON.parse(await readFile(fileFor(agent), "utf8"));
   } catch {
-    return [];
+    return undefined;
   }
+}
+
+// With MONGODB_URI set, playbooks live in the `playbooks` collection: { _id: agent name ("" for the legacy book), lessons }.
+type BookDoc = { _id: string; lessons: Lesson[]; updatedAt: Date };
+const books = async () => (await mongoDb()).collection<BookDoc>("playbooks");
+
+async function save(book: Lesson[], agent?: string) {
+  if (!mongoUri()) return saveFile(book, agent);
+  await (await books()).replaceOne({ _id: agent ?? "" }, { lessons: book, updatedAt: new Date() }, { upsert: true });
+}
+
+/** The stored book, or undefined if there is none. In MongoDB mode a book missing there is read from its file (seed writes files) and copied in. */
+async function readBook(agent?: string): Promise<Lesson[] | undefined> {
+  if (!mongoUri()) return readFileBook(agent);
+  const doc = await (await books()).findOne({ _id: agent ?? "" });
+  if (doc) return doc.lessons;
+  const fromFile = await readFileBook(agent);
+  if (fromFile) await save(fromFile, agent);
+  return fromFile;
+}
+
+export async function loadPlaybook(agent?: string): Promise<Lesson[]> {
+  return (await readBook(agent)) ?? [];
 }
 
 export async function addLesson(l: Omit<Lesson, "id" | "status" | "hits">, agent?: string): Promise<Lesson> {
@@ -68,12 +92,7 @@ export async function playbookHash(agent?: string): Promise<string> {
 
 /** A child agent starts with its parent's lessons. Never overwrites an existing playbook. Returns the count copied. */
 export async function copyPlaybook(from: string, to: string): Promise<number> {
-  try {
-    await readFile(fileFor(to), "utf8");
-    return 0;
-  } catch {
-    /* no playbook yet: copy */
-  }
+  if (await readBook(to)) return 0;
   const book = (await loadPlaybook(from)).map(
     ({ id, rule, learnedFrom, jobId, pocFile, status, hits }): Lesson => ({
       id, rule, learnedFrom, jobId, pocFile, status, hits, inheritedFrom: from,
