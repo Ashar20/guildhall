@@ -23,3 +23,7 @@ agent/playbooks/
 
 # the room server's deploy secrets (deploy/lightsail/server.env.example lists the variables)
 server.env
+
+# Vercel project link and build output
+.vercel
+.env*

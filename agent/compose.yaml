@@ -13,10 +13,11 @@ services:
       PORT: "8787"
     ports: ["8787:8787"]
     user: node
-    # Docker's default seccomp profile + unshare(CLONE_NEWUSER|CLONE_NEWNET) only. Path is relative to the
-    # directory compose is run from (the repo root), as in `docker run --security-opt seccomp=agent/seccomp-forge.json`.
+    # Docker's default seccomp profile + unshare(CLONE_NEWUSER|CLONE_NEWNET) only. Docker Compose resolves this path
+    # relative to this file's directory (agent/), wherever it is run from. (`docker run --security-opt` is different:
+    # there the path is relative to the current directory, e.g. seccomp=agent/seccomp-forge.json from the repo root.)
     security_opt:
-      - seccomp=./agent/seccomp-forge.json
+      - seccomp=./seccomp-forge.json
       - no-new-privileges:true
     cap_drop: [ALL]
     read_only: true
