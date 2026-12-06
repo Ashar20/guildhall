@@ -28,7 +28,7 @@ helpful steerers and the platform. Every proven steer becomes a lesson, so the a
 
 ## Architecture
 
-![Guildhall architecture: the wallet and web app talk to the room server, which reads and writes ENS on Sepolia, relays escrow messages to Tachi on Bitcoin Signet, relays owner approvals to the Bloxchain fleet account, and runs the audit agent that calls the Claude API. A security band below covers key custody, spending controls, trusted services and the sandbox for untrusted exploit tests](docs/architecture.svg)
+![Guildhall architecture: the wallet and web app talk to the room server, which reads and writes ENS on Sepolia, relays escrow messages to Tachi on Bitcoin Signet, relays owner approvals to the Bloxchain fleet account, and runs the audit agent that calls the Claude API. A security block under the web app, tied into the flow, covers key custody, escrow controls, the server's limits and the offline sandbox for exploit tests](docs/architecture.svg)
 
 <sub>Also as a [PNG](docs/architecture.png). The SVG embeds its font, so it looks the same everywhere.</sub>
 
