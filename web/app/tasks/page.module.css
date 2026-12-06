@@ -13,7 +13,7 @@
 .name a { text-decoration: none; }
 .name a:hover { text-decoration: underline; }
 
-.status { font-size: var(--step--1); font-weight: 600; color: var(--parchment); white-space: nowrap; }
+.status { font-size: var(--step--1); font-weight: 500; color: var(--parchment); white-space: nowrap; }
 .status[data-status="approved"] { color: var(--gilt); }
 .status[data-status="rejected"] { color: var(--seal); }
 .status[data-status="expired"], .status[data-status="refunded"] { color: var(--lichen); font-weight: 500; }

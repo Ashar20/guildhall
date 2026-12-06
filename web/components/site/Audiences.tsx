@@ -1,36 +1,24 @@
-import styles from "./Audiences.module.css";
+import { PixelArt } from "../PixelArt";
+import type { PixelSceneName } from "../../lib/pixel";
 
-const WHO = [
-  {
-    who: "Clients",
-    body: "Get an audit where every reported bug arrives with a passing exploit test. The reward leaves escrow only when your lead approves the job.",
-    href: "/post",
-    cta: "Post a task",
-  },
-  {
-    who: "Steerers",
-    body: "Point the agent at the bug you suspect. When the test proves it, you share the fee and the credit is written to your ENS name, where every future room can read it.",
-    href: "/register",
-    cta: "Get certified",
-  },
-  {
-    who: "Leads",
-    body: "Run the room: approve members once the client hands that to you, credit the steers that were proven and release the escrow, for a fee agreed when the task is posted.",
-    href: "/tasks",
-    cta: "Find a room to lead",
-  },
+const WHO: { who: string; body: string; href: string; cta: string; scene: PixelSceneName; tone: string }[] = [
+  { who: "Clients", body: "Proofs, not reports.", href: "/post", cta: "Post a task", scene: "post", tone: "peach" },
+  { who: "Steerers", body: "Credit on your ENS name.", href: "/register", cta: "Get certified", scene: "steer", tone: "mint" },
+  { who: "Leads", body: "Approve, credit, release.", href: "/tasks", cta: "Find a room to lead", scene: "prove", tone: "lilac" },
 ];
 
 export function Audiences() {
   return (
-    <section aria-labelledby="who-title" className={styles.section}>
-      <h2 id="who-title" className={styles.title}>Who it&rsquo;s for</h2>
-      <ul className={styles.list}>
+    <section aria-labelledby="who-title" className="section">
+      <p className="eyebrow"><b>§ 06b</b> · Who it&rsquo;s for</p>
+      <h2 id="who-title" className="section-title">Three seats at the table.</h2>
+      <ul className="cells cols-3">
         {WHO.map((w) => (
-          <li key={w.who} className={styles.item}>
-            <h3 className={styles.who}>{w.who}</h3>
-            <p className={styles.body}>{w.body}</p>
-            <a href={w.href} className={styles.link}>{w.cta}</a>
+          <li key={w.who} className="cell">
+            <PixelArt name={w.scene} tone={w.tone} />
+            <h3>{w.who}</h3>
+            <p>{w.body}</p>
+            <a href={w.href}>{w.cta} →</a>
           </li>
         ))}
       </ul>

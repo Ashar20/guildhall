@@ -1,38 +1,26 @@
-import styles from "./HowItWorks.module.css";
+import { PixelArt } from "../PixelArt";
+import type { PixelSceneName } from "../../lib/pixel";
+import styles from "./Landing.module.css";
 
-const STEPS = [
-  {
-    n: "I",
-    title: "Post",
-    body: "A client picks a contract, sets the reward in TestUSD and invites a certified lead. When the lead accepts, the reward moves into escrow on Tachi.",
-  },
-  {
-    n: "II",
-    title: "Register",
-    body: "Security experts mint a certification name on ENS and apply to the room. The client, or the lead they hand it to, approves who joins.",
-  },
-  {
-    n: "III",
-    title: "Steer",
-    body: "Members tell the agent where to look. Every steer is signed, and the room re-checks the steerer’s ENS role on every message.",
-  },
-  {
-    n: "IV",
-    title: "Prove and get paid",
-    body: "The agent turns the steer into an exploit test and runs it. When it passes, the lead credits the steerer and releases the escrow, and the fee splits between agent owner, steerers and platform.",
-  },
+const STEPS: { n: string; title: string; body: string; tag: string; scene: PixelSceneName; tone: string }[] = [
+  { n: "01", title: "Post", body: "The reward goes into escrow.", tag: "client", scene: "post", tone: "peach" },
+  { n: "02", title: "Register", body: "Mint your name on ENS.", tag: "steerer", scene: "register", tone: "sky" },
+  { n: "03", title: "Steer", body: "Signed hints reach the agent.", tag: "room", scene: "steer", tone: "lilac" },
+  { n: "04", title: "Prove and get paid", body: "A passing test splits the fee.", tag: "escrow", scene: "prove", tone: "mint" },
 ];
 
 export function HowItWorks() {
   return (
-    <section aria-labelledby="how-title" className={styles.section}>
-      <h2 id="how-title" className={styles.title}>How a job runs</h2>
-      <ol className={styles.steps}>
+    <section id="how" aria-labelledby="how-title" className="section">
+      <p className="eyebrow"><b>§ 04c</b> · How a job runs</p>
+      <h2 id="how-title" className="section-title">From a posted contract to a paid proof.</h2>
+      <ol className="cells cols-4" style={{ paddingLeft: 0 }}>
         {STEPS.map((s) => (
-          <li key={s.n} className={styles.step}>
-            <span className={styles.numeral} aria-hidden="true">{s.n}</span>
-            <h3 className={styles.name}>{s.title}</h3>
-            <p className={styles.body}>{s.body}</p>
+          <li key={s.n} className="cell">
+            <PixelArt name={s.scene} tone={s.tone} />
+            <div className={styles.topline}><span className={styles.num}>{s.n}</span><span className="chip">{s.tag}</span></div>
+            <h3>{s.title}</h3>
+            <p>{s.body}</p>
           </li>
         ))}
       </ol>

@@ -1,62 +1,73 @@
 /*
- * Guildhall visual system: "charter and test log".
- * A guild's charter (engraved IM Fell display type, gilt on bottle-green ledger cloth) meets the
- * one artefact that settles an argument in this product: a passing exploit test (mono, used only
- * for real code, tx hashes and test output).
+ * Guildhall visual system: pastel paper and dither.
+ * Flat colour only: no gradients, no shadows, no glows, no blur. Texture comes from ordered-dither pixels
+ * (lib/dither.ts, lib/castle.ts and the ASCII scenes) and 1px ink rules. Google Sans at 400 and 500 (nothing bolder); Google Sans Code for data.
+ * Token names are kept from the first design so every component stylesheet inherits the look.
  */
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  /* Colour */
-  --baize: #10201b;       /* page: bottle-green ledger cloth */
-  --ledger: #162b24;      /* raised surfaces: forms, the proof sheet */
-  --ledger-2: #1c352d;    /* hover / inset */
-  --rule: #2c463d;        /* hairlines and borders */
-  --parchment: #ece4cf;   /* text */
-  --lichen: #a7b4a5;      /* secondary text (7.4:1 on baize) */
-  --gilt: #d9ae55;        /* proof, primary action, focus */
-  --gilt-deep: #b38a35;
-  --seal: #e07a5f;        /* errors only */
+  /* Paper and ink */
+  --baize: #f7f4ec;       /* page */
+  --ledger: #fffdf8;      /* raised surfaces: panels, forms, the log */
+  --ledger-2: #efeadc;    /* hover / inset */
+  --rule: #d9d3c3;        /* soft hairlines */
+  --rule-strong: #26262b; /* ink rules and borders */
+  --parchment: #26262b;   /* text */
+  --lichen: #66655e;      /* secondary text (5.2:1 on the page) */
 
-  /* Type */
-  /* The *-face variables come from next/font in layout.tsx. */
-  --font-display: var(--font-display-face, "Iowan Old Style"), "Iowan Old Style", Georgia, serif;
-  --font-body: var(--font-body-face, system-ui), system-ui, sans-serif;
-  --font-mono: var(--font-mono-face, ui-monospace), ui-monospace, monospace;
-  /* Classic scale (Bringhurst): 12 14 16 18 21 24 36 48 60 72, body at 17. */
+  /* Pastels: fills only */
+  --mint: #cfeedd;
+  --sky: #d3e6fb;
+  --lilac: #e2d9f8;
+  --peach: #ffdcc9;
+  --butter: #fbf0bd;
+  --rose: #f9d6e2;
+
+  /* Readable accents for text: proven, held, refused */
+  --gilt: #2a6a4f;
+  --gilt-deep: #8cc5ab;
+  --gilt-ink: #26262b;    /* text on a pastel fill */
+  --amber: #85610c;
+  --seal: #b0402c;
+
+  /* Type: layout.tsx sets --font-sans-face (Google Sans) and --font-mono-face (Google Sans Code). */
+  --font-display: var(--font-sans-face, "Google Sans"), "Google Sans", system-ui, sans-serif;
+  --font-body: var(--font-sans-face, "Google Sans"), "Google Sans", system-ui, sans-serif;
+  --font-mono: var(--font-mono-face, "Google Sans Code"), "Google Sans Code", ui-monospace, Menlo, monospace;
   --step--1: 0.8125rem;
-  --step-0: 1.0625rem;
-  --step-1: 1.3125rem;
-  --step-2: 1.5rem;
-  --step-3: 2.25rem;
-  --step-4: clamp(2.25rem, 1.6rem + 2.6vw, 3.75rem);
-  --step-5: clamp(3rem, 1.4rem + 6.4vw, 6.25rem);
+  --step-0: 0.9375rem;
+  --step-1: 1.125rem;
+  --step-2: 1.4rem;
+  --step-3: 2rem;
+  --step-4: clamp(2rem, 1.3rem + 2.2vw, 3.25rem);
+  --step-5: clamp(2.75rem, 1.2rem + 5.4vw, 6rem);
 
   /* Space (4px base) and shape */
   --s-1: 0.25rem; --s-2: 0.5rem; --s-3: 0.75rem; --s-4: 1rem; --s-5: 1.5rem;
   --s-6: 2rem; --s-7: 3rem; --s-8: 4.5rem; --s-9: 7rem;
-  --measure: 38rem;
-  --page: 74rem;
-  --gutter: clamp(1.25rem, 4vw, 3rem);
+  --measure: 40rem;
+  --page: none;           /* full width: sections span the viewport and align left */
+  --gutter: clamp(1.25rem, 3.5vw, 3rem);
   --radius-sm: 3px;
-  --radius: 6px;
+  --radius: 4px;
+  --header-h: 3.5rem;
 
   /* Motion */
   --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
-  --dur: 180ms;
+  --dur: 140ms;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
 
-html { -webkit-text-size-adjust: 100%; }
+html { -webkit-text-size-adjust: 100%; scroll-padding-top: 4.5rem; }
 
 body {
   margin: 0;
   background: var(--baize);
   color: var(--parchment);
   font: 400 var(--step-0) / 1.6 var(--font-body);
-  font-feature-settings: "ss01";
   font-variant-numeric: lining-nums;
   min-height: 100vh;
   display: flex;
@@ -64,36 +75,37 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+b, strong { font-weight: 500; }
+
 .site-content { flex: 1; display: flex; flex-direction: column; }
 
 .skip-link {
-  position: absolute; left: var(--s-4); top: -4rem; z-index: 10;
-  background: var(--gilt); color: var(--baize); padding: var(--s-2) var(--s-4); border-radius: var(--radius-sm);
-  font-weight: 600; text-decoration: none;
+  position: absolute; left: var(--s-4); top: -4rem; z-index: 50;
+  background: var(--mint); color: var(--gilt-ink); border: 1px solid var(--rule-strong); padding: var(--s-2) var(--s-4); border-radius: var(--radius-sm);
+  font-weight: 500; text-decoration: none;
 }
-.skip-link:focus { top: var(--s-4); color: var(--baize); }
+.skip-link:focus { top: var(--s-4); color: var(--gilt-ink); }
 
-/* App pages (/tasks, /register, /post, /[room]) render a bare <main>: give it the reading column. */
+/* App pages (/tasks, /register, /post, /[room]) render a bare <main>. */
 main {
   flex: 1;
   width: 100%;
-  max-width: 54rem;
-  margin-inline: auto;
+  max-width: none;
   padding: var(--s-7) var(--gutter) var(--s-8);
 }
 
 h1, h2, h3 {
   font-family: var(--font-display);
   font-weight: 400;
-  line-height: 1.1;
-  letter-spacing: -0.01em;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
   margin: 0 0 var(--s-4);
   text-wrap: balance;
 }
 h1 { font-size: var(--step-4); }
 h2 { font-size: var(--step-3); margin-top: var(--s-7); }
 h3 { font-size: var(--step-2); }
-h4 { font: 600 var(--step-0) / 1.3 var(--font-body); margin: var(--s-5) 0 var(--s-2); }
+h4 { font: 500 var(--step-0) / 1.3 var(--font-body); margin: var(--s-5) 0 var(--s-2); }
 
 p { margin: 0 0 var(--s-4); max-width: var(--measure); }
 small { font-size: var(--step--1); color: var(--lichen); }
@@ -101,53 +113,57 @@ small { font-size: var(--step--1); color: var(--lichen); }
 a {
   color: var(--parchment);
   text-decoration-line: underline;
-  text-decoration-color: var(--gilt-deep);
+  text-decoration-color: var(--rule-strong);
   text-decoration-thickness: 1px;
   text-underline-offset: 0.2em;
-  transition: color var(--dur) var(--ease-out), text-decoration-color var(--dur) var(--ease-out);
+  transition: background var(--dur) var(--ease-out);
 }
-a:hover { color: var(--gilt); text-decoration-color: var(--gilt); }
+a:hover { background: var(--butter); }
 
-:focus-visible { outline: 2px solid var(--gilt); outline-offset: 3px; border-radius: var(--radius-sm); }
+:focus-visible { outline: 2px solid var(--rule-strong); outline-offset: 3px; border-radius: var(--radius-sm); }
 
 code, kbd, pre, samp { font-family: var(--font-mono); font-size: 0.88em; }
-code { background: var(--ledger); padding: 0.1em 0.35em; border-radius: var(--radius-sm); }
-pre { background: var(--ledger); border: 1px solid var(--rule); border-radius: var(--radius); padding: var(--s-4); overflow-x: auto; }
+code { background: var(--ledger-2); padding: 0.1em 0.35em; border-radius: var(--radius-sm); }
+pre { background: var(--ledger); border: 1px solid var(--rule-strong); border-radius: var(--radius); padding: var(--s-4); overflow-x: auto; }
 pre code { background: none; padding: 0; }
 
 hr { border: 0; border-top: 1px solid var(--rule); margin: var(--s-6) 0; }
 
 /* Controls */
 button {
-  font: 600 var(--step--1) / 1 var(--font-body);
-  letter-spacing: 0.01em;
-  padding: 0.7rem 1.05rem;
+  font: 500 var(--step--1) / 1 var(--font-body);
+  padding: 0.65rem 0.95rem;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-strong);
   background: var(--ledger);
   color: var(--parchment);
   cursor: pointer;
-  transition: border-color var(--dur) var(--ease-out), background var(--dur) var(--ease-out);
+  transition: background var(--dur) var(--ease-out);
 }
-button:hover:not(:disabled) { border-color: var(--gilt-deep); background: var(--ledger-2); }
+button:hover:not(:disabled) { background: var(--butter); }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
-button[type="submit"] { background: var(--gilt); border-color: var(--gilt); color: var(--baize); }
-button[type="submit"]:hover:not(:disabled) { background: #e6bd66; border-color: #e6bd66; }
+button[type="submit"] { background: var(--mint); }
+button[type="submit"]:hover:not(:disabled) { background: #bde6cf; }
 
 input, select, textarea {
   font: inherit;
   color: var(--parchment);
   background: var(--ledger);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--radius-sm);
   padding: 0.55rem 0.7rem;
   max-width: 100%;
 }
-input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 1px; border-color: var(--gilt-deep); }
-input::placeholder, textarea::placeholder { color: var(--lichen); opacity: 0.7; }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 1px; background: #fff; }
+input::placeholder, textarea::placeholder { color: var(--lichen); opacity: 0.8; }
 textarea { width: 100%; min-height: 6rem; line-height: 1.5; }
+select {
+  appearance: none; padding-right: 2rem; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2326262b' stroke-width='1.4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 0.7rem center;
+}
 label { display: inline-block; margin-block: var(--s-2); }
-fieldset { border: 1px solid var(--rule); border-radius: var(--radius); padding: var(--s-4) var(--s-5); margin: 0 0 var(--s-5); }
+fieldset { border: 1px solid var(--rule-strong); border-radius: var(--radius); padding: var(--s-4) var(--s-5); margin: 0 0 var(--s-5); }
 legend { padding-inline: var(--s-2); color: var(--lichen); }
 
 /* Lists */
@@ -156,52 +172,52 @@ li + li { margin-top: var(--s-1); }
 
 table { border-collapse: collapse; width: 100%; font-size: var(--step--1); }
 th, td { text-align: left; padding: var(--s-2) var(--s-3); border-bottom: 1px solid var(--rule); }
-th { font-weight: 600; color: var(--lichen); }
+th { font-weight: 500; color: var(--lichen); }
 
 [role="alert"] { color: var(--seal); }
 [role="status"] { color: var(--lichen); }
 
-::selection { background: var(--gilt); color: var(--baize); }
+::selection { background: var(--butter); color: var(--parchment); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }
 
-/* Link-buttons, shared by the landing and (later) the app pages. */
+/* Link-buttons. */
 .btn {
   display: inline-flex;
   align-items: center;
   gap: var(--s-2);
-  font: 600 var(--step--1) / 1 var(--font-body);
-  letter-spacing: 0.01em;
-  padding: 0.95rem 1.35rem;
+  font: 500 var(--step-0) / 1 var(--font-body);
+  padding: 0.8rem 1.15rem;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-strong);
+  background: transparent;
   color: var(--parchment);
   text-decoration: none;
-  transition: background var(--dur) var(--ease-out), border-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+  transition: background var(--dur) var(--ease-out);
 }
-.btn:hover { border-color: var(--gilt-deep); color: var(--parchment); background: var(--ledger); }
-.btn-primary { background: var(--gilt); border-color: var(--gilt); color: var(--baize); }
-.btn-primary:hover { background: #e6bd66; border-color: #e6bd66; color: var(--baize); }
+.btn:hover { background: var(--butter); }
+.btn-primary { background: var(--mint); }
+.btn-primary:hover { background: #bde6cf; }
 
 /*
  * App primitives, shared by /tasks, /register, /post and /[room].
  * Buttons: a bare <button> is the secondary action; type="submit" and .btn-primary are the primary
- * (gilt) action; .btn-danger is for the one irreversible "no" (reject). Seal stays for errors.
+ * (mint) action; .btn-danger is for the one irreversible "no" (reject). Red stays for errors.
  */
-button.btn-primary { background: var(--gilt); border-color: var(--gilt); color: var(--baize); }
-button.btn-primary:hover:not(:disabled) { background: #e6bd66; border-color: #e6bd66; }
-button.btn-danger { background: transparent; border-color: color-mix(in srgb, var(--seal) 55%, var(--rule)); color: var(--seal); }
-button.btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--seal) 12%, transparent); border-color: var(--seal); }
-button.btn-quiet { background: transparent; }
+button.btn-primary { background: var(--mint); }
+button.btn-primary:hover:not(:disabled) { background: #bde6cf; }
+button.btn-danger { background: transparent; border-color: var(--seal); color: var(--seal); }
+button.btn-danger:hover:not(:disabled) { background: var(--rose); }
+button.btn-quiet { background: transparent; border-color: var(--rule); }
 
 .button-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
 
-/* A ledger surface: the task cards, the forms, the room's side panels. */
+/* A paper surface: the task cards, the forms, the room's side panels. */
 .card {
   background: var(--ledger);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
   padding: var(--s-5);
 }
@@ -214,7 +230,7 @@ button.btn-quiet { background: transparent; }
 /* Form fields: label above control, hint and inline error below it. */
 .form { display: grid; gap: var(--s-5); }
 .field { display: grid; gap: var(--s-2); align-content: start; min-width: 0; }
-.field > label, .field-label { margin: 0; font-weight: 600; font-size: var(--step--1); letter-spacing: 0.01em; }
+.field > label, .field-label { margin: 0; font: 400 0.72rem / 1.2 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--lichen); }
 .field > input, .field > select { width: 100%; }
 .field-hint { margin: 0; font-size: var(--step--1); color: var(--lichen); }
 .field-error, .form [role="alert"] { margin: 0; font-size: var(--step--1); }
@@ -226,13 +242,81 @@ button.btn-quiet { background: transparent; }
 .input-group input { flex: 1; min-width: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .input-suffix {
   display: inline-flex; align-items: center; padding: 0 var(--s-3);
-  border: 1px solid var(--rule); border-left: 0; border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-  color: var(--lichen); background: var(--baize); font-size: var(--step--1);
+  border: 1px solid var(--rule-strong); border-left: 0; border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  color: var(--lichen); background: var(--ledger-2); font-size: var(--step--1);
   overflow-wrap: anywhere; min-width: 0;
 }
 .checks { display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-5); }
 .checks label { display: inline-flex; align-items: center; gap: var(--s-2); margin: 0; }
-input[type="checkbox"], input[type="radio"] { accent-color: var(--gilt); width: 1rem; height: 1rem; margin: 0; }
+input[type="checkbox"], input[type="radio"] { accent-color: #5aa383; width: 1rem; height: 1rem; margin: 0; }
 
 /* Visually hidden, still read by screen readers. */
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* ---- Landing and shared section primitives ---- */
+
+/* A section label in the style of a spec sheet: "§ 02 · MANIFESTO". */
+.eyebrow {
+  margin: 0 0 var(--s-4);
+  font: 400 0.72rem / 1 var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--lichen);
+  max-width: none;
+}
+.eyebrow b { color: var(--parchment); font-weight: 500; }
+
+/* Status and tag chips: a pastel fill carries the meaning, ink carries the text. */
+.chip {
+  display: inline-flex; align-items: center; gap: 0.4em;
+  font: 400 0.7rem / 1 var(--font-mono); letter-spacing: 0.05em; text-transform: uppercase;
+  padding: 0.35rem 0.5rem; border-radius: 2px; border: 1px solid var(--rule-strong); color: var(--parchment); background: transparent;
+}
+.chip[data-tone="proven"] { background: var(--mint); }
+.chip[data-tone="held"] { background: var(--butter); }
+.chip[data-tone="refused"] { background: var(--rose); }
+.chip[data-tone="info"] { background: var(--sky); }
+
+.section { padding: var(--s-8) var(--gutter); border-top: 1px solid var(--rule-strong); }
+.section-title { font-size: var(--step-4); margin: 0 0 var(--s-6); max-width: 22ch; }
+.section-lede { color: var(--lichen); font-size: var(--step-1); line-height: 1.5; max-width: 44rem; margin: calc(-1 * var(--s-4)) 0 var(--s-6); }
+
+/* A bordered grid: each cell draws its own right and bottom edge, so an unfilled last row stays clean. */
+.cells { display: grid; border-top: 1px solid var(--rule-strong); border-left: 1px solid var(--rule-strong); background: var(--ledger); margin: 0; padding: 0; list-style: none; }
+.cell { margin: 0; padding: var(--s-5); border-right: 1px solid var(--rule-strong); border-bottom: 1px solid var(--rule-strong); display: grid; gap: var(--s-3); align-content: start; min-width: 0; }
+.cell[data-tone="mint"] { background: var(--mint); }
+.cell[data-tone="sky"] { background: var(--sky); }
+.cell[data-tone="lilac"] { background: var(--lilac); }
+.cell[data-tone="peach"] { background: var(--peach); }
+.cell[data-tone="butter"] { background: var(--butter); }
+.cell[data-tone="rose"] { background: var(--rose); }
+.cell h3 { margin: 0; font-size: var(--step-2); }
+.cell p { margin: 0; color: var(--lichen); }
+.cell[data-tone] p { color: var(--parchment); }
+.cols-1 { grid-template-columns: minmax(0, 1fr); }
+.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 62rem) { .cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 56rem) { .cell.wide { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: var(--s-6); align-items: center; padding: var(--s-5) var(--s-6); } }
+.copy { display: grid; gap: var(--s-3); align-content: start; justify-items: start; }
+@media (max-width: 40rem) { .cols-4, .cols-3, .cols-2 { grid-template-columns: minmax(0, 1fr); } }
+
+/* A dithered picture: a fixed aspect ratio, ink border, the art fills it. */
+.thumb { aspect-ratio: 8 / 5; border: 1px solid var(--rule-strong); overflow: hidden; background: var(--ledger-2); }
+
+/* Dither as texture: a flat 2px checker used as a rule between sections. */
+.dither-rule {
+  height: 10px; border-block: 1px solid var(--rule-strong);
+  background-color: var(--baize);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect width='2' height='2' fill='%2326262b'/%3E%3Crect x='2' y='2' width='2' height='2' fill='%2326262b'/%3E%3C/svg%3E");
+  background-size: 4px 4px;
+  image-rendering: pixelated;
+}
+
+/* The heading block of an app page: text on the left, an animated ASCII scene on the right. */
+.page-hero { display: grid; gap: var(--s-5); align-items: center; margin-bottom: var(--s-7); }
+@media (min-width: 56rem) { .page-hero { grid-template-columns: minmax(0, 1fr) minmax(0, 26rem); gap: var(--s-8); } }
+.page-hero h1 { font-size: clamp(2.4rem, 1rem + 3.4vw, 4.5rem); letter-spacing: -0.04em; line-height: 1; }
+.page-hero p:not(.eyebrow) { max-width: 38rem; }
+.page-head .eyebrow { font-size: 0.72rem; line-height: 1; color: var(--lichen); margin: 0 0 var(--s-4); }

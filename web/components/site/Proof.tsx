@@ -19,6 +19,7 @@ export function Proof({ stats }: { stats: Stats | null | undefined }) {
 
   return (
     <section aria-label="The recorded run" className={styles.section}>
+      <p className="eyebrow"><b>§ 05</b> · The recorded run</p>
       <h2 className={styles.title}>Don&rsquo;t take our word for it</h2>
       {run ? (
         <div className={styles.run}>

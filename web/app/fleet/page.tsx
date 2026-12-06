@@ -9,6 +9,8 @@ import { fetchEscrowTerms, fetchFleet, fetchFleetAccount, signed, type DecodedCa
 import { ServerError } from "../../lib/server";
 import { ownerReview, type OwnerAction } from "../../lib/owner-review";
 import { ChainGuard } from "../../components/ChainGuard";
+import { PageHero } from "../../components/PageHero";
+import { PixelAvatar } from "../../components/PixelAvatar";
 
 type Node = { agent: FleetEntry; children: Node[] };
 
@@ -158,7 +160,7 @@ function AccountPanel({ account: a, fleet }: { account: FleetAccount; fleet: Fle
             const d = done[id];
             return (
               <li key={id} className={styles.request} data-unplanned={p.planned === false ? "" : undefined}>
-                <span>{requestLine(p, nameOf)}</span>
+                <span className={styles.heldLine}><span className="chip" data-tone="held">held</span><span>{requestLine(p, nameOf)}</span></span>
                 {p.planned === false && (
                   <div className={styles.unexpected} role="note">
                     <strong>{UNEXPECTED}</strong>
@@ -203,17 +205,25 @@ function AgentCard({ agent: a, escrowToken }: { agent: FleetEntry; escrowToken: 
   const rep = reported(a);
   const paysTachi = escrowToken !== undefined && acceptsToken(a.payment, TACHI_CHAIN_ID, escrowToken);
   return (
-    <article className={`card ${styles.agent}`} data-status={a.status}>
+    <article className={`card ${styles.agent}`} data-status={a.status} data-gen={((a.generation - 1) % 4 + 4) % 4}>
       <div className={styles.top}>
-        <h2 className={styles.name}><a href={`https://sepolia.app.ens.domains/${a.ensName}`}>{a.ensName}</a></h2>
+        <div className={styles.who}>
+          <PixelAvatar generation={a.generation} retired={a.status === "retired"} />
+          <h2 className={styles.name}><a href={`https://sepolia.app.ens.domains/${a.ensName}`}>{a.ensName}</a></h2>
+        </div>
         <p className={styles.badges}>
-          <span className={styles.gen}>gen {a.generation}</span>
-          {a.status === "retired" && <span className={styles.state}>Retired</span>}
-          {a.status === "unknown" && <span className={styles.state}>status unavailable</span>}
+          <span className={`chip ${styles.gen}`}>gen {a.generation}</span>
+          {a.status === "retired" && <span className="chip" data-tone="refused">Retired</span>}
+          {a.status === "unknown" && <span className="chip" data-tone="held">status unavailable</span>}
         </p>
       </div>
       <p className={styles.cap}>{a.capability}</p>
       <p className={styles.rating}>{rating(a)}</p>
+      {!!a.jobs && a.scoreSum !== undefined && (
+        <div className={styles.meter} aria-hidden="true">
+          <span data-neg={a.scoreSum < 0 ? "" : undefined} style={{ width: `${Math.max(2, Math.min(100, (a.scoreSum / a.jobs + 100) / 2))}%` }} />
+        </div>
+      )}
       {rep.length > 0 && <p className={styles.reported}>Reported by the agent on ENS: {rep.join(" · ")}</p>}
       {paysTachi && <p className={styles.pay}>Paid in tUSD on Tachi</p>}
       <p className={styles.owner}>
@@ -270,10 +280,9 @@ export default function FleetPage() {
 
   return (
     <main>
-      <header className="page-head">
-        <h1>The fleet</h1>
+      <PageHero eyebrow="§ Agents · lineage and ratings" title="The fleet" scene="fleet" tone="lilac">
         <p>Audit agents, the line they descend from, and the certified steerers whose lessons they carry. Retired agents stay on the record.</p>
-      </header>
+      </PageHero>
       {account && <AccountPanel account={account} fleet={fleet ?? []} />}
       {accountDown && <p className={styles.empty}>Fleet account unavailable</p>}
       {error && <p role="alert">{error}</p>}

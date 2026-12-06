@@ -3,6 +3,8 @@ import { useEffect, useState } from "react";
 import { formatUnits, parseUnits, type Address } from "viem";
 import { useAccount, useWalletClient } from "wagmi";
 import { ChainGuard } from "../../components/ChainGuard";
+import { PageHero } from "../../components/PageHero";
+import { PixelArt } from "../../components/PixelArt";
 import { Identity } from "../../components/Identity";
 import { TACHI_CHAIN_ID, acceptsToken, readAgentProfile } from "@guildhall/ens";
 import { browserEnsClient } from "../../lib/ens-client";
@@ -235,12 +237,21 @@ export default function PostPage() {
 
   return (
     <main className={styles.page}>
-      <header className="page-head">
-        <h1>Post a task</h1>
+      <PageHero eyebrow="§ Client · post a task" title="Post a task" scene="post" tone="peach">
         <p>The agent audits the contract; certified steerers guide it. Your reward is locked in escrow once the lead accepts.</p>
-      </header>
+      </PageHero>
       {loadError && <p role="alert" className={styles.loadError}>{loadError}</p>}
-      <ChainGuard>
+      {!address && (
+        <section className={`card ${styles.gate}`} aria-labelledby="gate-title">
+          <PixelArt name="sign" tone="rose" />
+          <div className={styles.gateCopy}>
+            <h2 id="gate-title">Connect a wallet to post</h2>
+            <p>You sign the job and the reward permit yourself. The room server never holds your key.</p>
+            <ChainGuard>{null}</ChainGuard>
+          </div>
+        </section>
+      )}
+      {address && <ChainGuard>
         {address && (
           <form className={`card form ${styles.form}`} onSubmit={(e) => { e.preventDefault(); void post(); }}>
             <p className={styles.wallet}>Client <Identity address={address} /></p>
@@ -333,7 +344,7 @@ export default function PostPage() {
             )}
           </form>
         )}
-      </ChainGuard>
+      </ChainGuard>}
     </main>
   );
 }

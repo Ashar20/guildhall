@@ -34,15 +34,15 @@
 
 .line[data-tone="quiet"] .what { color: var(--lichen); }
 .line[data-tone="test"] .what { font: 400 0.75rem / 1.75 var(--font-mono); color: var(--lichen); }
-.line[data-tone="mark"] .what { font-weight: 600; }
-.line[data-tone="steer"] .what { font-style: italic; color: var(--parchment); }
+.line[data-tone="mark"] .what { font-weight: 500; }
+.line[data-tone="steer"] .what { color: var(--parchment); }
 .line[data-tone="alert"] .what { color: var(--seal); }
 .line[data-tone="alert"] .who { color: var(--seal); }
 
 /* Proven: the only gilt in the log, as [PASS] is on the landing. */
-.line[data-tone="proven"] { background: color-mix(in srgb, var(--gilt) 9%, var(--ledger)); box-shadow: inset 2px 0 0 var(--gilt); }
+.line[data-tone="proven"] { background: var(--mint); border-left: 3px solid var(--gilt); }
 .line[data-tone="proven"] .who { color: var(--gilt); opacity: 1; }
-.line[data-tone="proven"] .what { color: var(--gilt); font-weight: 600; }
+.line[data-tone="proven"] .what { color: var(--gilt); font-weight: 500; }
 
 @media (max-width: 30rem) {
   .log::before { left: calc(3rem + var(--s-4)); }

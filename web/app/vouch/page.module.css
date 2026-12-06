@@ -1,4 +1,4 @@
-.page { max-width: 44rem; }
+.page { max-width: none; }
 .form { max-width: 36rem; }
 .wallet { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); font-size: var(--step--1); color: var(--lichen); }
 .standing { margin: 0; color: var(--lichen); }

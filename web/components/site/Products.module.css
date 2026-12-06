@@ -1,0 +1,26 @@
+/* A tall section with a sticky stage: scrolling through it steps through the products one at a time. */
+.section { height: 250vh; padding: 0 var(--gutter); border-top: 1px solid var(--rule-strong); position: relative; }
+.sticky { position: sticky; top: var(--header-h); min-height: calc(100vh - var(--header-h)); display: flex; flex-direction: column; justify-content: center; gap: var(--s-6); padding-block: var(--s-6); }
+.head :global(.section-title) { margin-bottom: 0; }
+
+.stage { display: grid; gap: var(--s-6); align-items: center; }
+@media (min-width: 56rem) { .stage { grid-template-columns: minmax(0, 1fr) minmax(0, 30rem); gap: var(--s-8); } }
+
+.index { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; border-top: 1px solid var(--rule-strong); }
+.index li { margin: 0; border-bottom: 1px solid var(--rule-strong); }
+.item, .item:hover:not(:disabled) { width: 100%; display: grid; grid-template-columns: 3rem minmax(0, 1fr); gap: var(--s-3); align-items: baseline; text-align: left; padding: var(--s-4) var(--s-3); border: 0; border-radius: 0; background: transparent; font: 400 var(--step-2) / 1.2 var(--font-display); letter-spacing: -0.02em; color: var(--lichen); }
+.item:hover:not(:disabled) { background: var(--butter); }
+.item[aria-current="true"], .item[aria-current="true"]:hover:not(:disabled) { color: var(--parchment); background: var(--mint); }
+.idx { font: 400 0.8rem var(--font-mono); letter-spacing: 0.08em; }
+.sub { grid-column: 2; font: 400 var(--step--1) / 1.4 var(--font-body); letter-spacing: 0; color: var(--lichen); }
+.item[aria-current="true"] .sub { color: var(--parchment); }
+.rail { height: 4px; background: var(--rule); }
+.fill { height: 100%; background: var(--rule-strong); transition: width 120ms linear; }
+
+.stack { display: grid; }
+.panel { grid-area: 1 / 1; border: 1px solid var(--rule-strong); background: var(--ledger); padding: var(--s-4); display: grid; gap: var(--s-3); align-content: start; opacity: 0; visibility: hidden; transform: translateY(14px); transition: opacity 320ms var(--ease-out), transform 320ms var(--ease-out), visibility 0s linear 320ms; }
+.panel[data-active="true"] { opacity: 1; visibility: visible; transform: none; transition-delay: 0s; }
+.panel h3 { margin: 0; font-size: var(--step-2); }
+.panel p { margin: 0; color: var(--lichen); }
+.more { justify-self: start; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); }

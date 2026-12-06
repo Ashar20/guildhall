@@ -1,15 +1,23 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { headers } from "next/headers";
-import { Hanken_Grotesk, IM_Fell_English, JetBrains_Mono } from "next/font/google";
+import { Google_Sans_Code } from "next/font/google";
+import localFont from "next/font/local";
 import { Providers } from "../components/Providers";
 import { SiteHeader } from "../components/site/SiteHeader";
 import { SiteFooter } from "../components/site/SiteFooter";
 import "./globals.css";
 
-const display = IM_Fell_English({ weight: "400", style: ["normal", "italic"], subsets: ["latin"], display: "swap", variable: "--font-display-face" });
-const body = Hanken_Grotesk({ subsets: ["latin"], display: "swap", variable: "--font-body-face" });
-const mono = JetBrains_Mono({ subsets: ["latin"], display: "swap", variable: "--font-mono-face" });
+// Google Sans is not in next/font/google's list, so its two weights (regular and medium; nothing bolder is used) are self-hosted.
+const sans = localFont({
+  src: [
+    { path: "./fonts/GoogleSans-400.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/GoogleSans-500.woff2", weight: "500", style: "normal" },
+  ],
+  display: "swap",
+  variable: "--font-sans-face",
+});
+const mono = Google_Sans_Code({ weight: ["400", "500"], subsets: ["latin"], display: "swap", variable: "--font-mono-face", adjustFontFallback: false });
 
 const title = "Guildhall: experts steer an AI auditor";
 const description =
@@ -26,7 +34,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   // Reading the request's headers makes every page render per request, which is what lets Next stamp the CSP nonce (middleware.ts) on its scripts.
   await headers();
   return (
-    <html lang="en" className={`${display.variable} ${body.variable} ${mono.variable}`}>
+    <html lang="en" className={`${sans.variable} ${mono.variable}`}>
       <body>
         <a className="skip-link" href="#content">Skip to content</a>
         <SiteHeader />
