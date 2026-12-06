@@ -1,26 +1,29 @@
 import styles from "./Landing.module.css";
 
-/** The three integrations get their logos (public/*.png); the other tools are named in text. */
-const PARTNERS = [
-  { name: "ENS", logo: "/ens.png" },
-  { name: "Tachi", logo: "/tachi.png" },
-  { name: "Bloxchain", logo: "/bloxchain.png" },
+/**
+ * "Built on": logos only. ENS, Tachi and Bloxchain use the files in public/ (full-bleed tiles); the single-colour marks
+ * (public/logos, from the open Simple Icons set) sit on a pastel tile. The name is the image's alt text and tooltip.
+ */
+const LOGOS: { name: string; src: string; tone?: string }[] = [
+  { name: "ENS", src: "/ens.png" },
+  { name: "Tachi", src: "/tachi.png" },
+  { name: "Bloxchain", src: "/bloxchain.png" },
+  { name: "Ethereum Sepolia", src: "/logos/ethereum.svg", tone: "sky" },
+  { name: "Bitcoin Signet", src: "/logos/bitcoin.svg", tone: "peach" },
+  { name: "Claude", src: "/logos/claude.svg", tone: "butter" },
+  { name: "WebAuthn", src: "/logos/webauthn.svg", tone: "lilac" },
 ];
-const TOOLS = ["Ethereum Sepolia", "Bitcoin Signet", "Foundry", "Claude", "WebAuthn", "EIP-712"];
 
 export function LogoStrip() {
   return (
     <section aria-label="Built on" className={styles.strip}>
       <p className={styles.stripLabel}>Built on</p>
       <ul className={styles.stripList}>
-        {PARTNERS.map((p) => (
-          <li key={p.name} className={styles.partner}>
-            {/* decorative: the name is right beside it */}
-            <img className={styles.logoTile} src={p.logo} alt="" width={32} height={32} />
-            <span>{p.name}</span>
+        {LOGOS.map((l) => (
+          <li key={l.name} className={styles.tile} data-tone={l.tone} data-mark={l.tone ? "" : undefined}>
+            <img src={l.src} alt={l.name} title={l.name} width={56} height={56} />
           </li>
         ))}
-        {TOOLS.map((n) => <li key={n}>{n}</li>)}
       </ul>
     </section>
   );

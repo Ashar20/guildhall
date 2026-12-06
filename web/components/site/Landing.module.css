@@ -21,12 +21,16 @@
 .actions { display: flex; flex-wrap: wrap; gap: var(--s-3); }
 /* Logo strip */
 .strip { border-top: 1px solid var(--rule-strong); padding: var(--s-5) var(--gutter); display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3) var(--s-5); }
+.stripList { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); }
+/* Logos only: each is a square tile with an ink border. Full-bleed logo files fill it; single-colour marks get a pastel fill and padding. */
+.tile { margin: 0; width: 3.5rem; height: 3.5rem; border: 1px solid var(--rule-strong); background: var(--ledger); display: grid; place-items: center; overflow: hidden; }
+.tile img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.tile[data-mark] img { width: 62%; height: 62%; object-fit: contain; }
+.tile[data-tone="sky"] { background: var(--sky); }
+.tile[data-tone="peach"] { background: var(--peach); }
+.tile[data-tone="butter"] { background: var(--butter); }
+.tile[data-tone="lilac"] { background: var(--lilac); }
 .stripLabel { margin: 0; font: 400 0.72rem var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--lichen); max-width: none; }
-.stripList { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-5); }
-.stripList li { margin: 0; font: 400 var(--step-1) / 1 var(--font-display); letter-spacing: -0.02em; }
-.stripList { align-items: center; }
-.partner { display: inline-flex; align-items: center; gap: var(--s-2); }
-.logoTile { display: block; width: 2rem; height: 2rem; border: 1px solid var(--rule-strong); object-fit: cover; }
 
 /* Manifesto */
 .bigStatement { font-size: clamp(1.7rem, 1rem + 2.4vw, 3rem); line-height: 1.08; letter-spacing: -0.03em; margin: 0; max-width: 16ch; }

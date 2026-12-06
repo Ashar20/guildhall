@@ -12,14 +12,6 @@ const MENUS: { label: string; links: Link[] }[] = [
     { href: "/vouch", title: "Vouch for someone", desc: "Sponsor a new steerer's certification" },
     { href: "/devices", title: "Devices", desc: "Steer from a passkey, revoke it any time" },
   ] },
-  { label: "Sections", links: [
-    { href: "/#manifesto", title: "Manifesto", desc: "Why a proof beats an opinion" },
-    { href: "/#principles", title: "Principles", desc: "The four rules the system is built around" },
-    { href: "/#products", title: "Products", desc: "Rooms, the agent fleet, the governed account" },
-    { href: "/#architecture", title: "Architecture", desc: "The stack, layer by layer, and the payout split" },
-    { href: "/#live", title: "Live numbers", desc: "What the room server has counted" },
-    { href: "/#faq", title: "Questions", desc: "Things people ask first" },
-  ] },
   { label: "Network", links: [
     { href: "https://sepolia.app.ens.domains/guildhall.eth", title: "ENS (Sepolia)", desc: "The names behind rooms, certs and agents", external: true },
     { href: "https://signet.tachibtcscan.com/", title: "Tachi explorer", desc: "Escrow and agent registry on Bitcoin Signet", external: true },
