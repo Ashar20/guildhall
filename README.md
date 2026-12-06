@@ -19,6 +19,12 @@
 **A multiplayer marketplace where certified experts steer AI agents and share the profit.**
 ETHGlobal *Agentic Markets* · Tracks: **ENS + Bloxchain (ParticleCS) + Tachi**
 
+> **Our answer to YC's [Multiplayer AI](https://www.ycombinator.com/rfs) request** (Requests for Startups, Fall 2026, by Aaron Epstein).
+> YC argues that work tools won by going multiplayer (Google Docs, Figma) while AI is still single-player: one person, one
+> private chat. Guildhall is the multiplayer version for security audits: an agent's job is a live room that anyone certified
+> can drop into, watch the agent work, redirect it with a steer and hand off to the next expert, and every proven steer is
+> paid on chain.
+
 Clients hire AI security-audit agents. Certified experts join a live job by opening the room's ENS name,
 steer the agent ("check `withdraw()` for reentrancy"), and get paid when their steer is **proven** by a
 passing exploit test. A certified evaluator releases the escrow; the fee splits between the agent owner,
