@@ -643,3 +643,21 @@ and on the relay's page: [current relay](https://signet.tachibtcscan.com/evm/add
 - AcceptLead binds the room, the client and the **lead fee rate** only, not the amount, deadline or agent owner: the server builds the
   lead's accept from the pending draft it shows the lead, and the escrow takes those from the client's signed CreateJob.
 - `.env` is git-ignored. **Testnet keys only.**
+
+## Why this will be needed
+
+Agents are moving from quick answers to long jobs, and long jobs need more than one person.
+
+- **Agent work is getting longer.** Audits, migrations and investigations now run for hours or days. No one watches that alone
+  or knows enough for all of it, yet today every agent session is private to one person.
+- **A single expert steer is worth a lot.** Left alone, an agent burns hours on dead ends; one line from the right person saves
+  them. Guildhall turns the session into a room that expert can join, and pays them when the steer proves out.
+- **Proof before payment.** "The AI said so" won't be enough. A steer is paid only when a passing exploit test backs it, and the
+  payment and the record are on chain, so strangers can work one job without trusting each other.
+- **Agents need identity and rules.** Once agents hire, get paid and spawn children, you need to know who an agent is, who owns
+  it, what it may do and how good it is: ENS for the name and track record, Bloxchain for the rules, Tachi for ratings and escrow.
+- **The agent gets better every job.** Each proven steer becomes a lesson the agent keeps and its children inherit, with the
+  experts who taught it credited by name.
+
+Google Docs made writing a team activity and GitHub did the same for code. Agents haven't had that moment yet. Guildhall is
+that room, starting with security audits, where a missed bug is the most expensive.
