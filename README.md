@@ -323,52 +323,7 @@ capability, Tachi ratings, its own `guild.*` records, payment preference, the ag
 Each agent also lists its teachers: the steerers whose proven lessons are in its playbook, with each teacher line showing "(N inherited)" for
 lessons that came from the parent (`GET /playbook?agent=<name>` serves the playbook).
 
-## Prize tracks: requirements checklist
-
-### ENS: Best Integration of AI Agents with ENSv2 ($5,000)
-- [x] ENS clearly improves identity/discoverability (rooms, certs, member names and the agent are all names; roles are read live from ENS)
-- [x] Agents act through ENS: ENSIP-31 payment preferences decide how an agent is paid, each agent writes its own track record under EAC limits (allowed and refused write in the e2e), and an operator-run fleet spawns and retires agents from on-chain ratings ([above](#payment-preferences-agent-written-records-and-the-fleet))
-- [ ] Join-by-link (not exercised in the live run)
-- [x] Names registered on **Sepolia or Mainnet** and resolving (bonus: Mainnet)
-- [ ] Functional demo, **no hard-coded values**. The live run (below) worked. Contract addresses come from `.env` (written by the deploy scripts), room rules from ENS text records, the agent from AgentRegistry logs and the split bps from the escrow on chain. Still hard-coded: the post form's split string (`owner=60,steerers=30,platform=10`, which mirrors the escrow's immutable bps) and the fixed set of demo targets.
-- [ ] **Working live demo link** (a video alone doesn't qualify)
-- Docs: [ENSIP-25](https://docs.ens.domains/ensip/25) · [ENSIP-26](https://docs.ens.domains/ensip/26) ·
-  [ENSIP-28](https://docs.ens.domains/ensip/28) · [ENSIP-31 Payment Preferences](https://docs.ens.domains/ensip/31) ·
-  [ENSv2](https://docs.ens.domains/ensv2/overview) · [ens-cli](https://github.com/ensdomains/ens-cli) ·
-  [Building with AI](https://docs.ens.domains/building-with-ai/)
-
-### Bloxchain (ParticleCS): Best Governed Agentic App ($1,750)
-- [x] Latest public `@bloxchain/contracts` 2.0.0 + `@bloxchain/sdk` 2.0.2, **official deployment addresses** (read from the package's `official-deployed-addresses.json`, never hard-coded)
-- [x] Deploy on a supported network (**Sepolia is supported**) with ≥1 governed Account: the fleet account `0x20E5e5a1…264f`, minted by the official BasicFactory
-- [x] Public repo with setup, architecture, explorer/tx links (below, and [Live run 6](#live-run-6-2026-12-05-bloxchain-the-governed-fleet-account))
-- [ ] **2–4 min video** showing an **allowed** and a **rejected** action enforced on-chain (the user's step; the on-chain actions and links exist, see Live run 6)
-- [ ] [Builder Feedback Form](https://forms.gle/DKkTisEkeEeh7nay7) + note completion in write-up (the user's step; not done yet)
-- Docs: [Developer docs](https://docs.bloxchain.app/developers) · [GitHub](https://github.com/PracticalParticle/Bloxchain-Protocol) ·
-  [Deployed addresses](https://github.com/PracticalParticle/Bloxchain-Protocol/blob/main/official-deployed-addresses.json) ·
-  [SDK](https://www.npmjs.com/package/@bloxchain/sdk) · [Contracts](https://www.npmjs.com/package/@bloxchain/contracts) · [App](https://bloxchain.app)
-
-### Tachi: Best Agentic App on Bitcoin ($1,750)
-- [x] Contract deployed on **Bitcoin Signet** via Tachi + working **end-to-end** flow
-- Our angle: "Discover & hire agents"
-  - [x] Register the agent on Tachi (AgentRegistry #1, `audit.agents.guildhall.eth`)
-  - [x] Discover it via `GET /agents` (AgentRegistered logs)
-  - [x] Hire it: an escrowed job with a designated evaluator (`GuildEscrow`, funded and paid out in the live run)
-  - [x] Discover by capability: `GET /agents?capability=security-review`; the post form's **Service** list comes from the
-    registry and narrows the agents offered; `npm run e2e` hires the agent it discovers for `security-review`
-  - [x] Record feedback: after the job is approved or rejected, its client and its lead each rate the agent in the room
-    (1-5 stars mapped onto -100..100, optional note). Their wallet signs EIP-712 `Feedback` on Sepolia; the room server checks it
-    and relays it to `AgentRegistry.giveFeedbackBySig` on Tachi, which re-checks the signer is a party of a finished job done by
-    this agent, once per party. The feed links the tx; `GET /agents` and the post form show each agent's rating count and
-    average. `npm run e2e` rates the agent from both wallets and checks `FeedbackGiven` and the new totals
-    (live: [run 4](#live-run-4-2026-12-05-agent-feedback-on-the-redeployed-registry), client `77ea7f46…` and lead `caeeb17d…` on the
-    [registry page](https://signet.tachibtcscan.com/evm/address/0x41183CCe7d26a32Fdc15d83F4a9fBB0dDFa688a9))
-- [x] README: [what runs where](#tachi-what-the-agent-does-on-its-own-where-tachi-is-used-what-is-mocked) and a
-  [security note](#security-note) (key custody, spending controls, trusted services, known limits)
-- [ ] Public repo + short demo video
-- Docs: [Tachi EVM](https://docs.tachibtc.com/evm) · [Tutorial](https://docs.tachibtc.com/tutorial) ·
-  [Remix on Tachi](https://remix.tachibtc.com/) · [Tachi MCP](https://mcp-signet.tachibtc.com/) ·
-  [Signet faucet](https://faucet.tachibtc.com/signet) · [npm](https://www.npmjs.com/org/tachibtc) ·
-  [Explorer](https://signet.tachibtcscan.com/) · [Telegram](https://t.me/+hyoDQk1mUxxjMTgy)
+## Live runs
 
 ### Live run (2026-12-05, after the final-review fixes; local room server + web app against live Sepolia and Tachi Signet)
 `npm run e2e` (scripts/e2e.ts) plays client, lead and steerer with three throwaway wallets (`E2E_*_KEY` in `.env`). It uses the web app's own
@@ -625,9 +580,6 @@ passed **29/29** (job 2, `vulnerablevault-lvac`) and `E2E_DEVICE=1 npm run e2e` 
 | `removeDevice` → `device.revoked` 0.4 s after it was mined; a wallet steer is then refused "wallet steering resumes after …" (cooldown) | Sepolia | [`0xff26129c…`](https://sepolia.etherscan.io/tx/0xff26129cecba5f7f81844c4ae00ec9c31fda8294b404bb92a60a5db0800b8e3b) |
 | Container sandbox, `node:22-bookworm-slim` as user `node`: `unshare -rn true` under Docker's default seccomp profile → `Operation not permitted`; under `agent/seccomp-forge.json` → ok. In that container `fetch("https://example.com")` → 200 outside the sandbox, `EAI_AGAIN` inside `unshare -rn`. (The full agent image did not finish building: this machine's disk was full.) | local Docker | — |
 | Jobs 2 and 5 funded and paid out | Tachi | [`35690a10cd…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3), [`47260e95ef…`](https://signet.tachibtcscan.com/evm/address/0x8927ae61b3Ce857FFEF1a49eb245c3fF33FaD6f3) |
-
-### Agentic Markets Finalist (top 10)
-Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.
 
 ## Tachi: what the agent does on its own, where Tachi is used, what is mocked
 
