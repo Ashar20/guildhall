@@ -12,6 +12,10 @@ helpful steerers and the platform. Every proven steer becomes a lesson, so the a
 
 ## Architecture
 
+![Guildhall architecture: the wallet and web app talk to the room server, which reads and writes ENS on Sepolia, relays escrow messages to Tachi on Bitcoin Signet, relays owner approvals to the Bloxchain fleet account, and runs the audit agent that calls the Claude API](docs/architecture.svg)
+
+<sub>Also as a [PNG](docs/architecture.png). The SVG embeds its font, so it looks the same everywhere.</sub>
+
 | Layer | Where | What |
 |---|---|---|
 | Identity & rooms | **ENSv2, Sepolia** | Rooms (`<slug>.rooms.guildhall.eth`), members (`alice.<slug>.rooms.guildhall.eth`), certifications (`alice.certified.guildhall.eth`), the agent (`audit.agents.guildhall.eth`) |

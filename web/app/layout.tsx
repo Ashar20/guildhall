@@ -25,6 +25,8 @@ const description =
 
 export const metadata: Metadata = {
   title: { default: title, template: "%s | Guildhall" },
+  // public/favicon.png: a black G on a transparent background, used for the browser tab and the home-screen icon
+  icons: { icon: [{ url: "/favicon.png", type: "image/png" }], shortcut: "/favicon.png", apple: "/favicon.png" },
   description,
   openGraph: { title, description, type: "website", siteName: "Guildhall" },
   twitter: { card: "summary", title, description },
