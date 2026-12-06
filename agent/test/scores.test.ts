@@ -113,3 +113,14 @@ test("a failed add does not block the next one", async () => {
   s.scores.set(CERT, "1");
   assert.equal(await writer.add(CERT, 1), 2);
 });
+
+test("the last-written base can be kept outside the writer (persisted), so a restart still beats a lagging read", async () => {
+  const s = stub();
+  const kept = new Map<string, number>();
+  const memory = { get: (n: string) => kept.get(n), set: (n: string, v: number) => void kept.set(n, v) };
+  assert.equal(await ensScores({ client: s.client, wallet: s.wallet, memory }).add(CERT, 3), 7);
+  assert.equal(kept.get(CERT), 7);
+  // a new writer (a restarted server) with the same memory, and a lagging backend that still serves 4
+  s.stale.push("4");
+  assert.equal(await ensScores({ client: s.client, wallet: s.wallet, memory }).add(CERT, 2), 9);
+});

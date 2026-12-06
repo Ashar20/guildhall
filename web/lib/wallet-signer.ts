@@ -12,6 +12,7 @@ import {
   signApply,
   signControl,
   signCreateJob,
+  signDecline,
   signCredit,
   signFeedback,
   signPermit,
@@ -21,6 +22,7 @@ import {
   type AcceptLead,
   type ApplyMessage,
   type CreateJobReq,
+  type DeclineMessage,
   type Credit,
   type Feedback,
   type Permit,
@@ -56,6 +58,7 @@ export function walletSigner(w: WalletClient) {
     signFeedback: (m: Feedback) => signFeedback(w, registry(), m),
     signApply: (m: ApplyMessage) => signApply(w, SEPOLIA_CHAIN_ID, m),
     signControl: (m: RoomControlMessage) => signControl(w, SEPOLIA_CHAIN_ID, m),
+    signDecline: (m: DeclineMessage) => signDecline(w, SEPOLIA_CHAIN_ID, m),
     signSteer: (room: string, jobId: bigint, text: string, nonce: bigint, certName: string): Promise<SignedSteer> =>
       signSteer(w, room, jobId, text, nonce, certName),
   };

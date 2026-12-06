@@ -6,7 +6,8 @@ import path from "node:path";
 import WebSocket from "ws";
 import type { Address, PublicClient } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
-import { STEER_DOMAIN, STEER_TYPES, buildSteer, signApply, signControl, type RoomControlMessage } from "@guildhall/steer";
+import { ROLE_REGISTRAR } from "@guildhall/ens";
+import { STEER_DOMAIN, STEER_TYPES, buildSteer, helloText, signApply, signControl, signDecline, type RoomControlMessage } from "@guildhall/steer";
 import { createStore, type Store } from "../src/store.js";
 import { createRoomServer, type AgentRunner } from "../src/room-server.js";
 
@@ -23,8 +24,13 @@ const rando = privateKeyToAccount(`0x${"0d".repeat(32)}`);
 // bigints go over the wire as "123n" (the server revives them).
 const wire = (o: unknown) => JSON.stringify(o, (_k, v) => (typeof v === "bigint" ? `${v}n` : v));
 
+const ROOMS_REGISTRY: Address = "0x00000000000000000000000000000000000000a1";
+const MEMBERS: Address = "0x00000000000000000000000000000000000000f1";
+
 function fakeEns() {
   const addr = new Map<string, Address>([[CERT, alice.address]]);
+  /** Holders of ROLE_REGISTRAR on the room's member registry (the client, and a lead after a hand-off). */
+  const registrars = new Set<string>([client.address.toLowerCase()]);
   const text = new Map<string, string>([
     [`${ROOM}|guild.steer`, "certified:security"],
     [`${CERT}|guild.skills`, "security"],
@@ -35,8 +41,14 @@ function fakeEns() {
     getEnsText: async ({ name, key }: { name: string; key: string }) => text.get(`${name}|${key}`) ?? null,
     getEnsName: async () => null,
     getEnsAvatar: async () => null,
+    readContract: async ({ address, functionName, args }: { address: Address; functionName: string; args: unknown[] }) => {
+      if (functionName === "findParentRegistry") return ROOMS_REGISTRY;
+      if (functionName === "getSubregistry" && address === ROOMS_REGISTRY && args[0] === "demo") return MEMBERS;
+      if (functionName === "hasRootRoles" && address === MEMBERS) return args[0] === ROLE_REGISTRAR && registrars.has(String(args[1]).toLowerCase());
+      throw new Error(`fakeEns: unexpected ${functionName}`);
+    },
   } as unknown as PublicClient;
-  return { c, addr, text };
+  return { c, addr, text, registrars };
 }
 
 type Ev = { type: string; [k: string]: unknown };
@@ -73,6 +85,19 @@ async function steerMsg(who: PrivateKeyAccount, text: string) {
 async function controlMsg(who: PrivateKeyAccount, action: "pause" | "resume") {
   const message: RoomControlMessage = { room: ROOM, action, nonce: ++nonce, expiry: BigInt(Math.floor(Date.now() / 1000) + 60) };
   return { type: "control", control: { message, signature: await signControl(who, CHAIN, message) } };
+}
+
+async function declineMsg(who: PrivateKeyAccount, certName = CERT) {
+  const message = { room: ROOM, certName, nonce: ++nonce, expiry: BigInt(Math.floor(Date.now() / 1000) + 60) };
+  return { type: "decline", decline: { message, signature: await signDecline(who, CHAIN, message) } };
+}
+async function applyMsg(who: PrivateKeyAccount) {
+  const message = { room: ROOM, certName: CERT, nonce: ++nonce, expiry: BigInt(Math.floor(Date.now() / 1000) + 60) };
+  return { type: "apply", apply: { message, signature: await signApply(who, CHAIN, message) } };
+}
+/** A signed hello: the wallet's personal_sign over helloText(room, address, at). */
+async function hello(who: PrivateKeyAccount, at = Math.floor(Date.now() / 1000), room = ROOM) {
+  return { type: "hello", address: who.address, at, signature: await who.signMessage({ message: helloText(room, who.address, at) }) };
 }
 
 let ens: ReturnType<typeof fakeEns>;
@@ -230,7 +255,7 @@ test("GET /targets lists demo contracts", async () => {
 
 test("GET /rooms/:name/state returns history (catch-up), presence addresses and bigints as \"<n>n\"", async () => {
   const w = await connect(port);
-  w.send({ type: "hello", address: alice.address });
+  w.send(await hello(alice));
   let p = await w.next("presence"); // the first one is from connecting, before hello
   while (!(p.addresses as string[]).length) p = await w.next("presence");
   assert.deepEqual(p.addresses, [alice.address]);
@@ -401,7 +426,7 @@ const until = async (f: () => boolean, ms = 2000) => {
 test("a socket to an unposted room serves presence but persists nothing; room actions there are refused", async () => {
   const NOPE = "nobody-posted-this.rooms.guildhall.eth";
   const s = await connectTo(port, NOPE);
-  s.send({ type: "hello", address: alice.address });
+  s.send(await hello(alice, undefined, NOPE));
   await until(() => s.events.some((e) => e.type === "presence" && (e.addresses as string[]).includes(alice.address)));
   const state = (await (await fetch(`http://127.0.0.1:${port}/rooms/${NOPE}/state`)).json()) as { presence: string[]; history: Ev[] };
   assert.deepEqual(state.presence, [alice.address]);
@@ -554,4 +579,207 @@ test("GET /stats caches the agent count for 30 s, and falls back to the last kno
   stall = true;
   assert.equal(await stats(), 2, "a stalled registry falls back to the last known count");
   assert.equal(calls, 2);
+});
+
+// ---- signed decline ----
+
+test("decline: only a registrar-role holder; the application is declined, persisted, broadcast and in catch-up state", async () => {
+  const w = await connect(port);
+  const other = await connect(port);
+  w.send(await applyMsg(alice));
+  await w.next("apply.received");
+
+  w.send(await declineMsg(rando));
+  assert.match(String((await w.next("error")).message), /decline rejected: only a holder of the room's registrar role/);
+  w.send(await declineMsg(alice)); // the applicant can't decline (nor approve) itself
+  assert.match(String((await w.next("error")).message), /registrar role/);
+  assert.equal(store.room(ROOM).applications[0]?.status, "pending");
+
+  w.send(await declineMsg(client));
+  const d = await other.next("apply.declined"); // everyone in the room sees it
+  assert.deepEqual([d.certName, d.wallet, d.by], [CERT, alice.address, client.address]);
+  assert.equal(store.room(ROOM).applications[0]?.status, "declined");
+
+  const res = await fetch(`http://127.0.0.1:${port}/rooms/${encodeURIComponent(ROOM)}/state`);
+  const s = (await res.json()) as { applications: { certName: string; status: string }[]; history: Ev[] };
+  assert.deepEqual(s.applications.map((a) => [a.certName, a.status]), [[CERT, "declined"]]);
+  assert.ok(s.history.some((e) => e.type === "apply.declined"));
+
+  w.ws.close();
+  other.ws.close();
+});
+
+test("decline: a lead after the hand-off may decline; nothing pending is an error; a stale or replayed decline is refused", async () => {
+  const lead = privateKeyToAccount(`0x${"0e".repeat(32)}`);
+  const w = await connect(port);
+  w.send(await declineMsg(client));
+  assert.match(String((await w.next("error")).message), /no pending application/);
+
+  w.send(await applyMsg(alice));
+  await w.next("apply.received");
+  w.send(await declineMsg(lead));
+  assert.match(String((await w.next("error")).message), /registrar role/);
+  ens.registrars.add(lead.address.toLowerCase()); // the client hands decisions to the lead
+  const w2 = await connect(port); // read fresh: no restart, no wait for a cache
+  const d = await declineMsg(lead);
+  w2.send(d);
+  assert.equal((await w2.next("apply.declined")).by, lead.address);
+  w2.send(d);
+  assert.match(String((await w2.next("error")).message), /replayed/);
+  w.ws.close();
+  w2.ws.close();
+});
+
+test("decline survives a restart (persisted with the room)", async () => {
+  const f = path.join(await mkdtemp(path.join(tmpdir(), "srv-")), "rooms.json");
+  await srv.close();
+  store = createStore(f);
+  Object.assign(store.room(ROOM), { jobId: "1", target: TARGET, client: client.address });
+  srv = createRoomServer({ ens: ens.c, store, agent, chainId: CHAIN });
+  port = await srv.listen(0);
+  const w = await connect(port);
+  w.send(await applyMsg(alice));
+  await w.next("apply.received");
+  w.send(await declineMsg(client));
+  await w.next("apply.declined");
+  w.ws.close();
+  await srv.close();
+  const reloaded = createStore(f);
+  await reloaded.load();
+  assert.equal(reloaded.room(ROOM).applications[0]?.status, "declined");
+  srv = createRoomServer({ ens: ens.c, store, agent, chainId: CHAIN });
+  port = await srv.listen(0);
+});
+
+// ---- signed hello (presence) ----
+
+test("hello: a signed, fresh hello lists the address; unsigned, stale, other-room or someone else's signature counts only as a viewer", async () => {
+  const w = await connect(port);
+  const lastPresence = async () => {
+    await new Promise((r) => setTimeout(r, 30));
+    return [...w.events].reverse().find((e) => e.type === "presence")!;
+  };
+  const now = Math.floor(Date.now() / 1000);
+  w.send({ type: "hello", address: alice.address }); // unsigned
+  let p = await lastPresence();
+  assert.deepEqual([p.viewers, p.addresses], [1, []]);
+  w.send(await hello(alice, now - 86_401)); // older than 24 h
+  assert.deepEqual((await lastPresence()).addresses, []);
+  w.send(await hello(alice, now + 120)); // from the future, beyond the 60 s skew
+  assert.deepEqual((await lastPresence()).addresses, []);
+  w.send(await hello(alice, now, "other.rooms.guildhall.eth")); // signed for another room
+  assert.deepEqual((await lastPresence()).addresses, []);
+  const forged = await hello(rando, now);
+  w.send({ ...forged, address: alice.address }); // rando's signature claiming alice
+  assert.deepEqual((await lastPresence()).addresses, []);
+  w.send(await hello(alice, now));
+  p = await lastPresence();
+  assert.deepEqual([p.viewers, p.addresses], [1, [alice.address]]);
+  w.send({ type: "hello", address: rando.address }); // an unsigned hello afterwards drops the listing
+  assert.deepEqual((await lastPresence()).addresses, []);
+  w.ws.close();
+});
+
+test("hello: a wallet-less viewer is counted, never listed", async () => {
+  const a = await connect(port);
+  const b = await connect(port);
+  b.send(await hello(alice));
+  await new Promise((r) => setTimeout(r, 30));
+  const p = [...a.events].reverse().find((e) => e.type === "presence")!;
+  assert.deepEqual([p.viewers, p.addresses], [2, [alice.address]]);
+  a.ws.close();
+  b.ws.close();
+});
+
+test("hello: a signature from 23 h ago is still good (reused across reloads); a bad hello tells the sender why", async () => {
+  const w = await connect(port);
+  w.send(await hello(alice, Math.floor(Date.now() / 1000) - 23 * 3600));
+  await until(() => w.events.some((e) => e.type === "presence" && (e.addresses as string[]).includes(alice.address)));
+  w.send({ type: "hello", address: rando.address, at: Math.floor(Date.now() / 1000), signature: "0x01" });
+  const err = await w.next("error");
+  assert.equal(err.action, "hello");
+  assert.match(String(err.message), /hello not verified/);
+  w.ws.close();
+});
+
+test("hello: a hello whose socket closes while it is being verified leaves no ghost in presence", async () => {
+  const msg = await hello(alice);
+  for (let i = 0; i < 5; i++) {
+    const w = await connect(port);
+    w.send(msg);
+    w.ws.terminate();
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  const s = (await (await fetch(`http://127.0.0.1:${port}/rooms/${encodeURIComponent(ROOM)}/state`)).json()) as { presence: string[] };
+  assert.deepEqual(s.presence, []);
+});
+
+test("decline: a declined applicant can't re-apply for the same job; a new job lets them; no duplicate declined rows", async () => {
+  const w = await connect(port);
+  w.send(await applyMsg(alice));
+  await w.next("apply.received");
+  w.send(await declineMsg(client));
+  await w.next("apply.declined");
+  w.send(await applyMsg(alice));
+  assert.match(String((await w.next("error")).message), /your application to this room was declined/);
+  assert.deepEqual(store.room(ROOM).applications.map((a) => a.status), ["declined"]);
+  assert.equal(w.events.filter((e) => e.type === "apply.received").length, 1);
+  // survives a restart (persisted with the room)
+  await restart();
+  const w2 = await connect(port);
+  w2.send(await applyMsg(alice));
+  assert.match(String((await w2.next("error")).message), /declined/);
+  // a new job in the room resets it
+  store.room(ROOM).jobId = "2";
+  w2.send(await applyMsg(alice));
+  await w2.next("apply.received");
+  w2.send(await declineMsg(client));
+  await w2.next("apply.declined");
+  assert.deepEqual(store.room(ROOM).applications.map((a) => a.status), ["declined"], "one declined row per cert name");
+  w.ws.close();
+  w2.ws.close();
+});
+
+test("decline: a cert whose member name already resolves (approved on chain) can't be declined", async () => {
+  const w = await connect(port);
+  w.send(await applyMsg(alice));
+  await w.next("apply.received");
+  ens.addr.set(MEMBER, alice.address); // approve txs landed, member.added not sent yet
+  w.send(await declineMsg(client));
+  assert.match(String((await w.next("error")).message), /already a member: remove the member name instead/);
+  assert.equal(store.room(ROOM).applications[0]?.status, "pending");
+  w.ws.close();
+});
+
+test("decline: the registrar role is read fresh, so a revoked lead is refused at once", async () => {
+  const lead = privateKeyToAccount(`0x${"0e".repeat(32)}`);
+  ens.registrars.add(lead.address.toLowerCase());
+  const w = await connect(port);
+  w.send(await applyMsg(alice));
+  await w.next("apply.received");
+  w.send(await declineMsg(lead, "bob.certified.guildhall.eth")); // allowed role, nothing pending for bob
+  assert.match(String((await w.next("error")).message), /no pending application/);
+  ens.registrars.delete(lead.address.toLowerCase()); // the client takes decisions back
+  w.send(await declineMsg(lead));
+  assert.match(String((await w.next("error")).message), /registrar role/);
+  w.ws.close();
+});
+
+test("a captured Decline can't be replayed after a restart (nonces persisted until expiry)", async () => {
+  const w = await connect(port);
+  w.send(await applyMsg(alice));
+  await w.next("apply.received");
+  const d = await declineMsg(client);
+  w.send(d);
+  await w.next("apply.declined");
+  await restart();
+  store.room(ROOM).jobId = "2"; // a new job: alice may apply again
+  const w2 = await connect(port);
+  w2.send(await applyMsg(alice));
+  await w2.next("apply.received");
+  w2.send(d);
+  assert.match(String((await w2.next("error")).message), /replayed/);
+  assert.equal(store.room(ROOM).applications.at(-1)?.status, "pending");
+  w.ws.close();
+  w2.ws.close();
 });

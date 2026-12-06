@@ -64,3 +64,13 @@ export function checkConfig(env: NodeJS.ProcessEnv): ConfigCheck {
   }
   return { missing, fake };
 }
+
+/**
+ * Whether startup must insist on an encrypted agent key store (assertKeyStoreEncrypted): outside ALLOW_FAKE, and
+ * only when there is a key store to protect (the file exists) or a passphrase says one is meant to be used. A server
+ * with no fleet keys starts without AGENT_KEYS_PASSPHRASE.
+ */
+export function keyStoreMustBeEncrypted(env: NodeJS.ProcessEnv, keyFileExists: boolean): boolean {
+  if (env.ALLOW_FAKE === "1") return false;
+  return keyFileExists || !!env.AGENT_KEYS_PASSPHRASE?.trim();
+}

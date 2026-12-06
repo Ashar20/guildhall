@@ -28,6 +28,8 @@ function line(e: ServerEvent): ReactNode | null {
     case "playbook.lesson": return <>New lesson #{e.id} from {e.from}: {e.rule}</>;
     case "apply.received": return <>{e.certName} asked to steer</>;
     case "member.approved": return <>{e.member} approved</>;
+    case "apply.declined": return <>{e.certName}'s request was declined</>;
+    case "device.revoked": return <>{e.by} stopped steering from {e.device}: the device was removed</>;
     case "lead.invited": return <>Lead invited: <Identity address={e.lead} /></>;
     case "job.funded": return <>Escrow funded (job {e.jobId})</>;
     case "steer.credited": return <>{e.certName} credited {e.points} point{e.points === 1 ? "" : "s"}</>;
@@ -76,8 +78,8 @@ function who(type: ServerEvent["type"]): string {
 function tone(type: ServerEvent["type"]): string | undefined {
   switch (type) {
     case "finding.proven": return "proven";
-    case "agent.error": case "error": case "relay.failed": case "score.failed": case "control.rejected": case "steer.blocked": case "job.rejected": return "alert";
-    case "agent.thinking": case "finding.unproven": case "steer.unverified": case "apply.received": return "quiet";
+    case "agent.error": case "error": case "relay.failed": case "score.failed": case "control.rejected": case "steer.blocked": case "job.rejected": case "device.revoked": return "alert";
+    case "agent.thinking": case "finding.unproven": case "steer.unverified": case "apply.received": case "apply.declined": return "quiet";
     case "agent.testing": return "test";
     case "steer.received": return "steer";
     case "job.started": case "job.funded": case "job.approved": case "agent.feedback": case "steer.credited": case "score.updated": case "agent.verdict": case "steer.confirmed": return "mark";

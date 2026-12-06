@@ -642,6 +642,26 @@ test("faucet: at most perHour mints overall", async () => {
   assert.equal(mints(), 2);
 });
 
+test("faucet: the hourly cap window survives a restart; mints older than an hour are pruned on load", async () => {
+  await srv.close();
+  await start({ faucet: { perHour: 2, cooldownMs: 0 } });
+  assert.equal((await faucet({ address: alice.address })).status, 200);
+  assert.equal((await faucet({ address: rando.address })).status, 200);
+  await srv.close(); // saves the store
+  store = createStore(storeFile);
+  await store.load();
+  await start({ faucet: { perHour: 2, cooldownMs: 0 } });
+  const third = await faucet({ address: carol.address });
+  assert.equal(third.status, 429, "a restart must not reopen the hourly window");
+  assert.match(((await third.json()) as { error: string }).error, /hourly limit/);
+  await srv.close();
+  store = createStore(storeFile);
+  await store.load(Date.now() + 3600_000); // an hour later: the old mints are pruned
+  assert.equal(store.recentMints().length, 0);
+  await start({ faucet: { perHour: 2, cooldownMs: 0 } });
+  assert.equal((await faucet({ address: carol.address })).status, 200);
+});
+
 test("faucet: no mint to a wallet that already holds FAUCET_CAP; a failed balance read mints nothing", async () => {
   relay.balances.set(alice.address.toLowerCase(), 1_000_000_000n);
   const res = await faucet({ address: alice.address });

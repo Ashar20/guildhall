@@ -14,8 +14,10 @@
  * missing ones for in-memory fakes and says so. ADMIN_TOKEN enables POST /jobs; STEER_INTERVAL_MS sets
  * the per-member steer rate limit (default 30 s).
  * Devices: DEVICE_KEEPER_ADDRESS (+ PASSKEY_RP_ID, PASSKEY_ORIGINS) enables device passes and session-key
- * steers (config.ts deviceConfig); device lists are cached 60 s, device records are read fresh (room-server.ts deviceDeps).
+ * steers (config.ts deviceConfig); device lists are cached 60 s, device records are read fresh (room-server.ts deviceDeps), and
+ * DeviceKeeper's DeviceAdded/DeviceRemoved events are watched (deviceKeeperWatcher, ~4 s polling) so changes apply at once.
  */
+import { existsSync } from "node:fs";
 import { createWalletClient, getAddress, http, isAddress, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
@@ -23,15 +25,16 @@ import { TachiClient } from "@tachibtc/tachi-sdk-ts";
 import { ensClient, listDevices, readDevice } from "@guildhall/ens";
 import { SEPOLIA_CHAIN_ID, TACHI_SALT } from "@guildhall/steer";
 import { createStore, ROOM_STORE_FILE } from "./store.js";
-import { createRoomServer, deviceDeps } from "./room-server.js";
+import { createRoomServer, deviceDeps, deviceKeeperWatcher } from "./room-server.js";
+import { forgeSandboxMode } from "./forge.js";
 import { fakeRelay, type EscrowRelay } from "./relay.js";
 import { tachiRelay } from "./tachi-relay.js";
 import { ensScores, fakeScores, type ScoreWriter } from "./scores.js";
 import { agentDirectory, tachiLogSource, type AgentDirectory } from "./agents.js";
-import { AGENT_KEYS_FILE, loadAgentKeys } from "./agent-keys.js";
+import { AGENT_KEYS_FILE, assertKeyStoreEncrypted, loadAgentKeys } from "./agent-keys.js";
 import { ensAgentRecords, type AgentRecordWriter } from "./agent-records.js";
 import { fleetAccountReader, type FleetAccountView } from "./fleet-account.js";
-import { UNUSED_SECRETS, checkConfig, deviceConfig } from "./config.js";
+import { UNUSED_SECRETS, checkConfig, deviceConfig, keyStoreMustBeEncrypted } from "./config.js";
 import type { RoomServerDeps } from "./room-server.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -82,7 +85,9 @@ const scoresMissing = config.missing.scores;
 if (scoresMissing.length === 0) {
   const account = privateKeyToAccount(secret("SCORER_KEY"));
   const wallet = createWalletClient({ account, chain: sepolia, transport: http(env.SEPOLIA_RPC_URL) });
-  scores = ensScores({ client: ens, wallet });
+  // The last-written score floor (1 h) lives in the room store; `store` is loaded before any add, and the floor is
+  // saved by the save that the score.updated broadcast right after add() triggers.
+  scores = ensScores({ client: ens, wallet, memory: { get: (n) => store.scoreWritten(n), set: (n, v) => store.setScoreWritten(n, v) } });
   console.log(`scores: guild.score on Sepolia, written by ${account.address}`);
 } else {
   scores = fakeScores();
@@ -100,6 +105,10 @@ if (agentsMissing.length === 0) {
   console.warn(`agents: none (ALLOW_FAKE=1), GET /agents returns [] (missing ${agentsMissing.join(", ")})`);
 }
 if (config.missing.llm.length) console.warn("agent LLM: ANTHROPIC_API_KEY missing (ALLOW_FAKE=1): audits and steers will fail with agent.error");
+
+// Outside ALLOW_FAKE the agent key store must be encrypted at rest (AGENT_KEYS_PASSPHRASE; npm run keys:encrypt),
+// when there is one (the file exists or a passphrase is set); a server with no fleet keys starts without it.
+if (keyStoreMustBeEncrypted(env, existsSync(AGENT_KEYS_FILE))) await assertKeyStoreEncrypted();
 
 // Always built: a key store written after startup (seed, or a fleet spawn) is re-read on a lookup miss.
 let initialKeys = {};
@@ -132,6 +141,7 @@ if (FLEET_ACCOUNT && FLEET_BOT) {
 
 // Optional: steer devices (DeviceKeeper). Without it, every steerer steers with their wallet.
 let devices: RoomServerDeps["devices"];
+let deviceEvents: RoomServerDeps["deviceEvents"];
 const deviceCfg = deviceConfig(env);
 if (deviceCfg) {
   const keeper = getAddress(deviceCfg.keeper);
@@ -140,13 +150,15 @@ if (deviceCfg) {
     deviceCfg.rpId,
     deviceCfg.origins,
   );
-  console.log(`devices: DeviceKeeper ${keeper} on Sepolia, passkeys for ${deviceCfg.rpId} from ${deviceCfg.origins.join(", ")}`);
+  deviceEvents = deviceKeeperWatcher(ens, keeper); // DeviceAdded/DeviceRemoved, polled every 4 s; the 60 s re-check stays as a fallback
+  console.log(`devices: DeviceKeeper ${keeper} on Sepolia, passkeys for ${deviceCfg.rpId} from ${deviceCfg.origins.join(", ")}, events watched`);
 } else {
   console.log("devices: none, every steerer steers with their wallet (set DEVICE_KEEPER_ADDRESS)");
 }
 
 const store = createStore(ROOM_STORE_FILE);
 await store.load();
-const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, fleetAccount, adminToken, steerIntervalMs, devices });
+const server = createRoomServer({ ens, store, chainId: CHAIN_ID, escrow, registry, relay, scores, agents, agentRecords, fleetAccount, adminToken, steerIntervalMs, devices, deviceEvents });
+console.log(`forge sandbox: ${forgeSandboxMode()}`);
 const port = await server.listen(PORT);
 console.log(`Guildhall room server on :${port} (rooms in ${ROOM_STORE_FILE}; escrow relay ${RELAY_ADDRESS ?? "not configured"})`);

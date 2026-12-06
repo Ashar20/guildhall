@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Address, Hex } from "viem";
-import type { AcceptLead, ClientMsg, CreateJobReq, ServerEvent } from "@guildhall/steer";
+import type { Address, Hex, WalletClient } from "viem";
+import { HELLO_MAX_AGE_SECONDS, helloText, type AcceptLead, type ClientMsg, type CreateJobReq, type ServerEvent } from "@guildhall/steer";
 import { serverUrl } from "./config";
 
 const BIG = /^-?\d+n$/;
@@ -70,6 +70,11 @@ export function liveRoom(s: RoomSnapshot, events: ServerEvent[]): RoomSnapshot {
       case "apply.received":
         r.applications = [...r.applications.filter((a) => !(a.certName === e.certName && a.status === "pending")), { certName: e.certName, wallet: e.wallet, at: e.at, status: "pending" }];
         break;
+      case "apply.declined": {
+        const i = r.applications.findLastIndex((a) => a.certName === e.certName && a.status === "pending");
+        if (i >= 0) r.applications[i] = { ...r.applications[i]!, status: "declined" };
+        break;
+      }
       case "member.approved": {
         const i = r.applications.findLastIndex((a) => a.certName === e.certName);
         if (i >= 0) r.applications[i] = { ...r.applications[i]!, status: "approved" };
@@ -98,6 +103,48 @@ export function liveRoom(s: RoomSnapshot, events: ServerEvent[]): RoomSnapshot {
     }
   }
   return r;
+}
+
+/** A signed hello is reused for this long (localStorage, per server, room and address), inside the server's 24 h window. */
+export const HELLO_REUSE_S = HELLO_MAX_AGE_SECONDS - 600;
+
+type HelloMsg = Extract<ClientMsg, { type: "hello" }>;
+
+const helloKey = (room: string, address: Address) => `guildhall.hello|${serverUrl("")}|${room}|${address.toLowerCase()}`;
+
+/** The saved signed hello for this room and address, if it is still fresh; never prompts. */
+export function cachedHello(room: string, address: Address, nowS = Math.floor(Date.now() / 1000)): HelloMsg | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(helloKey(room, address)) ?? "null") as { at?: unknown; signature?: unknown } | null;
+    if (saved && typeof saved.at === "number" && typeof saved.signature === "string" && nowS - saved.at >= 0 && nowS - saved.at < HELLO_REUSE_S) {
+      return { type: "hello", address, at: saved.at, signature: saved.signature as Hex };
+    }
+  } catch { /* no storage */ }
+  return null;
+}
+
+/** One open prompt per room and address: a second call while the wallet is asking gets the same promise. */
+const signing = new Map<string, Promise<HelloMsg>>();
+
+/**
+ * Presence is listed only for a hello the wallet signed (EIP-191 personal_sign over helloText; the server accepts it
+ * for 24 h). Call this only from a user action (Presence's button): it reuses a fresh saved signature, otherwise asks
+ * the wallet once and saves the result. Rejects if the wallet refuses.
+ */
+export function signHello(wallet: WalletClient, room: string, address: Address, nowS = Math.floor(Date.now() / 1000)): Promise<HelloMsg> {
+  const saved = cachedHello(room, address, nowS);
+  if (saved) return Promise.resolve(saved);
+  const key = helloKey(room, address);
+  const open = signing.get(key);
+  if (open) return open;
+  const run = (async (): Promise<HelloMsg> => {
+    if (!wallet.account) throw new Error("wallet client has no account");
+    const signature = await wallet.signMessage({ account: wallet.account, message: helloText(room, address, nowS) });
+    try { localStorage.setItem(key, JSON.stringify({ at: nowS, signature })); } catch { /* fine */ }
+    return { type: "hello", address, at: nowS, signature };
+  })().finally(() => signing.delete(key));
+  signing.set(key, run);
+  return run;
 }
 
 export function useRoom(name: string) {
@@ -151,8 +198,15 @@ export function useRoom(name: string) {
   const send = useCallback((msg: ClientMsg) => {
     const sock = ws.current;
     if (!sock || sock.readyState !== 1) throw new Error("room socket not open");
+    // Presence needs the wallet's signature, and a signature needs the user's click (Presence's button). A bare
+    // hello (sent on connect) goes out with the saved signature for this room, or not at all: anonymous viewer.
+    if (msg.type === "hello" && msg.signature === undefined) {
+      const saved = cachedHello(name, msg.address);
+      if (saved) sock.send(serializeBigInts(saved));
+      return;
+    }
     sock.send(serializeBigInts(msg));
-  }, []);
+  }, [name]);
 
   return { state, events, error, send, connected };
 }

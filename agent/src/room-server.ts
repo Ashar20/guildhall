@@ -54,6 +54,25 @@
  *                                 pending = the room where this client already has an unfunded draft, or null
  *   WS   /rooms/<ens-name>        live feed; ClientMsg in, ServerEvent out (see @guildhall/steer room.ts)
  *
+ * Presence: `hello` lists the wallet's address only with its EIP-191 personal_sign over helloText(room, address, at),
+ * `at` within HELLO_MAX_AGE_SECONDS (24 h, so the browser signs once on the user's click and reuses it), at most 60 s
+ * ahead; an unsigned, stale or foreign hello (and a wallet-less socket) is an anonymous viewer, counted in
+ * presence.viewers but not listed in addresses (a bad hello un-lists that socket and gets error { action: "hello" }).
+ * Presence is broadcast only when the listing changes (and on connect/close).
+ *
+ * Applications: `apply` (signed Apply) adds a pending one (apply.received); `member.added` approves after the member
+ * name resolves (member.approved); `decline` (signed Decline) from a holder of ROLE_REGISTRAR on the room's member
+ * registry (the client, or a lead after the hand-off; canApproveMembers, read fresh) marks the latest pending
+ * application for that cert name "declined" (one declined row per cert name), persists it and broadcasts
+ * apply.declined { certName, wallet, by }. Refused when the cert's member name already resolves ("already a member").
+ * A declined cert name can't apply again until the room starts a new job (declinedFor = the job id at the decline).
+ *
+ * Restarts: the store persists, besides rooms, certs and faucet cooldowns, the faucet's hourly window (recent mints),
+ * the score writer's last-written floor (1 h, when server.ts wires it), live device sessions and retired session keys,
+ * and the replay guards (nonces of steers, session steers, Apply, Decline, RoomControl) until their message expires;
+ * expired or malformed entries are dropped on load, and at startup sessions whose job ended are dropped and every
+ * restored session is re-read from ENS on its first steer (DeviceKeeper events missed while down).
+ *
  * Escrow decisions (lead.accept, credit, release, lead.change) are signed by users and relayed to
  * GuildEscrowRelay; agent feedback (feedback) is signed by the finished job's client or lead and relayed
  * to AgentRegistry.giveFeedbackBySig. The server checks each signer's role first (so junk never reaches the chain),
@@ -85,6 +104,13 @@
  * name has any device, its wallet-signed steers are refused. Without deps.devices passes and session steers are
  * refused and wallet steers work as before.
  *
+ * Device events (deps.deviceEvents: deviceKeeperWatcher, viem watchContractEvent polling ~4 s on Sepolia). The cert
+ * name is `<certLabel>.CERT_PARENT`. DeviceAdded drops that cert's cached device list, so its wallet steers are refused
+ * at once. DeviceRemoved drops the list too and ends every live session on that device held by the event's owner:
+ * the session key is retired, the room sees device.revoked { by, device, reason }, and the session's next steer gets
+ * "device revoked: <device> is no longer a device of <cert>". A revocation found by the 60 s re-check takes the same
+ * path (also broadcasts device.revoked). The re-check stays as the fallback for missed events and RPC hiccups.
+ *
  * Credits: a credit names a `finding.proven` (its id) that came from that steerer's steer in the
  * current job, was not already proven by the agent on its own (findings.ts), and was not credited
  * before. Credited finding ids are persisted with the room.
@@ -101,12 +127,11 @@ import { WebSocketServer, WebSocket } from "ws";
 import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient } from "viem";
 import { namehash, normalize } from "viem/ens";
 import type { FleetAccountView } from "./fleet-account.js";
-import { CERT_PARENT, TACHI_CHAIN_ID, acceptsToken, agentRegistrationKey, cached, readTextFrom, isMember, readAgentProfile, type AgentProfile, meets, memberName, nameOwner, readCertification, readRoom, roleIn, splitDeviceName, type DeviceRecord, type RoomRules } from "@guildhall/ens";
+import { CERT_PARENT, TACHI_CHAIN_ID, acceptsToken, canApproveMembers, deviceKeeperAbi, agentRegistrationKey, cached, readTextFrom, isMember, readAgentProfile, type AgentProfile, meets, memberName, nameOwner, readCertification, readRoom, roleIn, splitDeviceName, type DeviceRecord, type RoomRules } from "@guildhall/ens";
 import {
   MAX_FEEDBACK_URI,
   escrowDomain,
   hashFeedbackUri,
-  memoryNonceStore,
   recoverAcceptLead,
   recoverCreateJob,
   recoverCredit,
@@ -124,6 +149,8 @@ import {
   flagsOf,
   verifyApply,
   verifyControl,
+  verifyDecline,
+  verifyHello,
   verifyPass,
   verifySessionSteer,
   verifySteer,
@@ -132,12 +159,13 @@ import {
   type SessionSteer,
   type SignedApply,
   type SignedControl,
+  type SignedDecline,
   type SignedSteer,
 } from "@guildhall/steer";
 import { audit, checkSteer, type Emit, type Finding, type SteerVerdict, type WaitIfPaused } from "./audit.js";
 import { addLesson, loadPlaybook, teachersOf, type Lesson } from "./playbook.js";
 import { isTarget, listTargets } from "./targets.js";
-import type { FinishedJob, LeadOffer, PendingJob, ProvenFinding, RoomEvent, RoomState, Store } from "./store.js";
+import type { DeviceSession, FinishedJob, LeadOffer, PendingJob, ProvenFinding, RoomEvent, RoomState, Store } from "./store.js";
 import { findingKey } from "./findings.js";
 import type { AgentRecordWriter } from "./agent-records.js";
 import { FAUCET_CAP, RelayError, type EscrowRelay, type EscrowTerms, type Reputation } from "./relay.js";
@@ -201,7 +229,42 @@ export type RoomServerDeps = {
     rpId: string;
     origins: string[];
   };
+  /**
+   * DeviceKeeper's DeviceAdded/DeviceRemoved events (deviceKeeperWatcher; tests fire fakes). Subscribed only with
+   * deps.devices; unsubscribed on close. Absent: device changes are seen by the 60 s re-check and list cache only.
+   */
+  deviceEvents?: DeviceEventSource;
 };
+
+/** A DeviceKeeper event: `certLabel` is the cert name's label (`<certLabel>.CERT_PARENT`), `owner` the cert holder who sent it. */
+export type DeviceKeeperEvent = { kind: "added" | "removed"; certLabel: string; deviceLabel: string; owner: Address };
+/** Subscribes `on` to DeviceKeeper events; returns the unsubscribe. */
+export type DeviceEventSource = (on: (e: DeviceKeeperEvent) => void) => () => void;
+
+/** DeviceKeeper's events on Sepolia through viem's watchContractEvent (polling, every `pollingIntervalMs`). */
+export function deviceKeeperWatcher(client: PublicClient, keeper: Address, pollingIntervalMs = 4000): DeviceEventSource {
+  return (on) =>
+    client.watchContractEvent({
+      address: keeper,
+      abi: deviceKeeperAbi,
+      poll: true,
+      pollingInterval: pollingIntervalMs,
+      onLogs: (logs) => {
+        for (const log of logs) {
+          const { eventName, args } = log as unknown as { eventName?: string; args?: { certLabel?: string; deviceLabel?: string; owner?: Address } };
+          if (eventName !== "DeviceAdded" && eventName !== "DeviceRemoved") continue;
+          if (!args?.certLabel || !args.deviceLabel || !args.owner) continue;
+          try {
+            on({ kind: eventName === "DeviceAdded" ? "added" : "removed", certLabel: args.certLabel, deviceLabel: args.deviceLabel, owner: args.owner });
+          } catch (e) {
+            console.error("device event handler failed:", e);
+          }
+        }
+      },
+      // missed polls are covered by the 60 s re-check and the list cache's expiry
+      onError: (e) => console.error("DeviceKeeper watch failed:", e),
+    });
+}
 
 const FAUCET_COOLDOWN_MS = 24 * 3600_000;
 const FAUCET_PER_HOUR = 30;
@@ -319,24 +382,6 @@ function asAssertion(v: unknown): PasskeyAssertion | null {
   return { authenticatorData, clientDataJSON, signature };
 }
 
-/** A live device session: one per (room, certName). Keys are lowercase hex. */
-type DeviceSession = {
-  room: string;
-  certName: string;
-  device: string;
-  /** The cert name's address (its holder) when the pass was accepted: the steers' signer. */
-  steerer: Address;
-  /** The device's passkey that signed the pass. */
-  pubkey: Hex;
-  sessionKey: Hex;
-  jobId: string;
-  /** unix seconds */
-  expiry: bigint;
-  synced: boolean;
-  /** ms, when the device was last read from ENS */
-  checkedAt: number;
-};
-
 /**
  * The room server's `devices` dep from raw ENS reads (server.ts: listDevices / readDevice). `list` is cached
  * 60 s (it only gates wallet steers); `read` is never cached, so a pass and the 60 s re-check always see the
@@ -364,10 +409,16 @@ export function createRoomServer(deps: RoomServerDeps) {
   const registrationRecord = deps.registrationRecord ?? (async (name: string, agentId: bigint, resolver: Address | null) =>
     resolver && deps.registry ? readTextFrom(resolver, name, agentRegistrationKey(TACHI_CHAIN_ID, deps.registry.address, agentId), ens) : "");
 
-  const seenSteer = memoryNonceStore();
-  const seenApply = memoryNonceStore();
-  const seenControl = memoryNonceStore();
-  const seenSession = memoryNonceStore();
+  /**
+   * Replay guards, kept in the store (persisted, pruned once the message has expired): device sessions and
+   * applications survive a restart, so a captured steer, Apply or Decline must not replay after one.
+   */
+  const nonces = (kind: string, expiry: unknown) => (signer: string, nonce: bigint) => {
+    const exp = typeof expiry === "bigint" ? Number(expiry) : Math.floor(now() / 1000) + 600;
+    const seen = store.seenNonce(kind, signer, nonce, exp, Math.floor(now() / 1000));
+    if (!seen) persist();
+    return seen;
+  };
 
   // Caches. Role and membership share one key per (room, certName, wallet) so member.added can drop both.
   // certName is normalized by the callers, so "Alice.certified…" and "alice.certified…" share one entry.
@@ -389,6 +440,11 @@ export function createRoomServer(deps: RoomServerDeps) {
     const [room, certName, wallet] = key.split("\n") as [string, string, Address];
     return isMember(ens, room, certName, wallet);
   });
+  /**
+   * Holds ROLE_REGISTRAR on the room's member registry (who may approve or decline applicants). Read fresh on
+   * every decline (rare, and only after the signature checks out): a hand-off or take-back counts at once.
+   */
+  const isRegistrar = (room: string, wallet: Address) => canApproveMembers(room, wallet, ens);
 
   const sockets = new Map<string, Set<WebSocket>>();
   const socketsOf = (room: string) => sockets.get(room) ?? sockets.set(room, new Set()).get(room)!;
@@ -398,13 +454,13 @@ export function createRoomServer(deps: RoomServerDeps) {
   /** room|wallet -> last accepted steer (ms), for the per-member rate limit. */
   const lastSteer = new Map<string, number>();
   const steerInterval = deps.steerIntervalMs ?? STEER_INTERVAL_MS;
-  /** room|certName -> the steerer's live device session (a new pass replaces it). */
-  const sessions = new Map<string, DeviceSession>();
+  /** room|certName -> the steerer's live device session (a new pass replaces it). Kept in the store (persisted). */
+  const sessions = store.deviceSessions();
   /**
    * room|sessionKey -> pass expiry (unix s) of sessions that were replaced, expired or revoked: their passes can't
-   * start them again. Pruned once the pass has expired (verifyPass refuses it then anyway).
+   * start them again. Pruned once the pass has expired (verifyPass refuses it then anyway). Persisted with sessions.
    */
-  const retiredKeys = new Map<string, { expiry: bigint; certName: string }>();
+  const retiredKeys = store.retiredKeys();
   /** Rooms whose audit() is running (POST /jobs refuses them). */
   const auditing = new Set<string>();
   /** Finding ids whose credit is being relayed. */
@@ -481,6 +537,9 @@ export function createRoomServer(deps: RoomServerDeps) {
     return n;
   };
 
+  /** What a decline holds for: the room's current job, or "" before its first job (the draft). */
+  const jobKey = (r: RoomState) => r.jobId ?? "";
+
   /** Wallets that may never steer or apply in this room: the client, the lead (or invited lead) and the agent owner. */
   function conflictOf(r: RoomState, wallet: string): string | null {
     if (same(wallet, r.client)) return "the client can't steer";
@@ -502,9 +561,45 @@ export function createRoomServer(deps: RoomServerDeps) {
     rec.exists && !!rec.certOwner && same(rec.owner ?? undefined, rec.certOwner) && same(rec.certOwner, s.steerer) &&
     !!rec.pubkey && rec.pubkey.toLowerCase() === s.pubkey && rec.rpId === rpId;
 
+  /** room|certName -> why its session (that key) was ended by a DeviceKeeper event: told to its next steer, once. */
+  const revokedNotes = new Map<string, { sessionKey: Hex; reason: string }>();
+  /** certName -> when a DeviceAdded event for it arrived (ms): its wallet steers are refused for a minute regardless of the list. */
+  const deviceAddedAt = new Map<string, number>();
+  const revokedReason = (s: DeviceSession) => `device revoked: ${s.device} is no longer a device of ${s.certName}`;
+
+  /** Ends a session whose device is gone or changed hands: retired like any dropped session, and the room sees device.revoked. */
+  function revokeSession(key: string, s: DeviceSession): string {
+    const reason = revokedReason(s);
+    dropSession(s.room, key, s);
+    broadcast(s.room, { type: "device.revoked", by: s.certName, device: s.device, reason });
+    return reason;
+  }
+
+  /**
+   * DeviceKeeper events. Added: the cert's cached device list is dropped (its wallet steers are refused from now).
+   * Removed: the list is dropped and every live session on that device (held by the remover, the cert's holder)
+   * ends now instead of at the 60 s re-check.
+   */
+  function onDeviceEvent(e: DeviceKeeperEvent) {
+    const d = deps.devices;
+    if (!d) return;
+    const certName = normalized(`${e.certLabel}.${CERT_PARENT}`);
+    if (!certName || !isCertName(certName)) return;
+    const device = normalized(`${e.deviceLabel}.${certName}`);
+    d.invalidate?.(certName);
+    if (e.kind === "added") deviceAddedAt.set(certName, now());
+    else deviceAddedAt.delete(certName); // the list (read fresh now) decides whether a device is left
+    if (e.kind !== "removed" || !device) return;
+    for (const [key, s] of sessions) {
+      if (s.certName !== certName || s.device !== device || !same(s.steerer, e.owner)) continue;
+      revokedNotes.set(key, { sessionKey: s.sessionKey, reason: revokeSession(key, s) });
+    }
+  }
+
   function dropSession(room: string, key: string, s: DeviceSession) {
     if (sessions.get(key) === s) sessions.delete(key);
     retiredKeys.set(`${room}|${s.sessionKey}`, { expiry: s.expiry, certName: s.certName });
+    persist();
   }
 
   /** Drops expired sessions and sessions for a job that is no longer the room's job; forgets expired retired keys. */
@@ -513,14 +608,14 @@ export function createRoomServer(deps: RoomServerDeps) {
     for (const [key, s] of sessions) {
       if (s.expiry <= nowS || !store.has(s.room) || store.room(s.room).jobId !== s.jobId) dropSession(s.room, key, s);
     }
-    for (const [k, v] of retiredKeys) if (v.expiry <= nowS) retiredKeys.delete(k);
+    for (const [k, v] of retiredKeys) if (v.expiry <= nowS && retiredKeys.delete(k)) persist();
   }
 
   /** A wallet-signed steer. A cert name with any device may not steer with its wallet. */
   async function walletSteerer(room: string, signed: SignedSteer): Promise<Steerer | string> {
     let check: Awaited<ReturnType<typeof verifySteer>>;
     try {
-      check = await verifySteer(signed, { chainId, room, seenNonce: seenSteer, now: now() / 1000 });
+      check = await verifySteer(signed, { chainId, room, seenNonce: nonces("steer", signed.message?.expiry), now: now() / 1000 });
     } catch {
       return "malformed steer";
     }
@@ -534,7 +629,9 @@ export function createRoomServer(deps: RoomServerDeps) {
       } catch {
         return "couldn't read this steerer's devices from ENS; try again";
       }
-      if (list.length) return "this steerer steers from a device: start steering on a device";
+      // A DeviceAdded seen in the last minute counts even if a lagging RPC still lists no device.
+      const added = deviceAddedAt.get(certName);
+      if (list.length || (added !== undefined && now() - added < DEVICE_RECHECK_MS)) return "this steerer steers from a device: start steering on a device";
     }
     return { signer: check.signer, certName };
   }
@@ -553,6 +650,19 @@ export function createRoomServer(deps: RoomServerDeps) {
     const certName = normalized(s.certName);
     if (!certName) return "malformed steer";
     const key = `${room}|${certName}`;
+    const note = revokedNotes.get(key);
+    if (note && note.sessionKey === sess.sessionKey.toLowerCase() && sessions.get(key)?.sessionKey !== note.sessionKey) {
+      // Told only to a steer the revoked session key really signed: junk can't use the note up.
+      let check: ReturnType<typeof verifySessionSteer>;
+      try {
+        check = verifySessionSteer(s, { chainId, room, seenNonce: nonces("session", s.message?.expiry), now: now() / 1000 });
+      } catch {
+        return "malformed steer";
+      }
+      if (!check.ok) return check.reason;
+      revokedNotes.delete(key);
+      return note.reason;
+    }
     const live = sessions.get(key);
     if (!live) return START_DEVICE;
     if (live.sessionKey !== sess.sessionKey.toLowerCase()) return `this session was replaced: ${START_DEVICE}`;
@@ -572,15 +682,12 @@ export function createRoomServer(deps: RoomServerDeps) {
         return "couldn't re-check this device in ENS; try again";
       }
       if (sessions.get(key) !== live) return `this session was replaced: ${START_DEVICE}`;
-      if (!deviceStillValid(rec, live, d.rpId)) {
-        dropSession(room, key, live);
-        return `device revoked: ${live.device} is no longer a device of ${live.certName}`;
-      }
+      if (!deviceStillValid(rec, live, d.rpId)) return revokeSession(key, live);
       live.checkedAt = now();
     }
     let check: ReturnType<typeof verifySessionSteer>;
     try {
-      check = verifySessionSteer(s, { chainId, room, seenNonce: seenSession, now: now() / 1000 });
+      check = verifySessionSteer(s, { chainId, room, seenNonce: nonces("session", s.message?.expiry), now: now() / 1000 });
     } catch {
       return "malformed steer";
     }
@@ -644,6 +751,7 @@ export function createRoomServer(deps: RoomServerDeps) {
     const prev = sessions.get(key);
     if (prev && prev.sessionKey !== sessionKey) dropSession(room, key, prev);
     sessions.set(key, { room, certName, device, steerer, pubkey: rec.pubkey.toLowerCase() as Hex, sessionKey, jobId: r.jobId, expiry, synced, checkedAt: now() });
+    persist();
     // The live session's own pass sent again (a reconnect): refreshed, but the room already knows.
     // The cert name now has a device: its wallet steers are refused from here, not after the list's 60 s cache.
     d.invalidate?.(certName);
@@ -710,13 +818,18 @@ export function createRoomServer(deps: RoomServerDeps) {
   }
 
   async function onApply(room: string, ws: WebSocket, a: SignedApply) {
-    const check = await verifyApply(a, { chainId, room, seenNonce: seenApply, now: now() / 1000 });
+    const check = await verifyApply(a, { chainId, room, seenNonce: nonces("apply", a?.message?.expiry), now: now() / 1000 });
     if (!check.ok) return reply(ws, { type: "error", message: `apply rejected: ${check.reason}` });
     const certName = normalized(a.message.certName);
     if (!certName) return reply(ws, { type: "error", message: "apply rejected: bad certName" });
     const r = store.room(room);
     const conflict = conflictOf(r, check.signer);
     if (conflict) return reply(ws, { type: "error", message: `apply rejected: ${conflict}` });
+    // A decline holds for the job (or draft) it was made in; a new job in the room lets the steerer apply again.
+    const last = [...r.applications].reverse().find((x) => x.certName === certName);
+    if (last?.status === "declined" && last.declinedFor === jobKey(r)) {
+      return reply(ws, { type: "error", message: "apply rejected: your application to this room was declined" });
+    }
     const cert = await readCertification(ens, certName, check.signer);
     if (!cert || !cert.active) {
       return reply(ws, { type: "error", message: `apply rejected: ${certName} is not an active certification for ${check.signer}` });
@@ -756,8 +869,38 @@ export function createRoomServer(deps: RoomServerDeps) {
     broadcast(room, { type: "member.approved", certName: name, wallet, member });
   }
 
+  /**
+   * A signed Decline from a holder of the room's registrar role (the same people who may approve: the client,
+   * and a lead after the hand-off; read from the member registry, cached ≤ 30 s). The latest pending application
+   * for the cert name becomes "declined" (persisted) and the room sees apply.declined.
+   */
+  async function onDecline(room: string, ws: WebSocket, d: SignedDecline) {
+    const fail = (message: string) => reply(ws, { type: "error", action: "decline", message });
+    if (!isObj(d) || !isObj(d.message) || !isSig(d.signature)) return fail("decline needs { message: { room, certName, nonce, expiry }, signature }");
+    const check = await verifyDecline(d, { chainId, room, seenNonce: nonces("decline", d.message.expiry), now: now() / 1000 });
+    if (!check.ok) return fail(`decline rejected: ${check.reason}`);
+    const certName = normalized(d.message.certName);
+    if (!certName) return fail("decline rejected: bad certName");
+    if (!(await isRegistrar(room, check.signer))) {
+      return fail("decline rejected: only a holder of the room's registrar role can decline");
+    }
+    const r = store.room(room);
+    const app = [...r.applications].reverse().find((x) => x.certName === certName && x.status === "pending");
+    if (!app) return fail(`decline: no pending application from ${certName}`);
+    // Membership is the member name in ENS: once it resolves, a decline would only hide a member who can steer.
+    const mkey = memberKey(room, certName, app.wallet);
+    members.invalidate(mkey);
+    if (await members(mkey)) return fail("decline: already a member: remove the member name instead");
+    if (app.status !== "pending") return fail(`decline: no pending application from ${certName}`); // changed meanwhile
+    // One declined row per cert name: older ones are dropped.
+    r.applications = r.applications.filter((x) => x === app || !(x.certName === certName && x.status === "declined"));
+    app.status = "declined";
+    app.declinedFor = jobKey(r);
+    broadcast(room, { type: "apply.declined", certName, wallet: app.wallet, by: check.signer });
+  }
+
   async function onControl(room: string, ws: WebSocket, c: SignedControl) {
-    const check = await verifyControl(c, { chainId, room, seenNonce: seenControl, now: now() / 1000 });
+    const check = await verifyControl(c, { chainId, room, seenNonce: nonces("control", c?.message?.expiry), now: now() / 1000 });
     if (!check.ok) return reply(ws, { type: "control.rejected", reason: check.reason });
     const r = store.room(room);
     if (!same(check.signer, r.client) && !same(check.signer, r.evaluator)) {
@@ -773,15 +916,31 @@ export function createRoomServer(deps: RoomServerDeps) {
     broadcast(room, { type: pause ? "agent.paused" : "agent.resumed", by: check.signer });
   }
 
-  function onHello(room: string, ws: WebSocket, address: unknown) {
-    if (typeof address !== "string" || !isAddress(address)) return reply(ws, { type: "error", message: "hello needs an address" });
-    const addr = getAddress(address);
+  /**
+   * Presence. Only a hello with the wallet's fresh personal_sign over helloText(room, address, at) lists the
+   * address; anything else (no wallet, unsigned, stale, another room, another signer) leaves the socket an
+   * anonymous viewer (counted in `viewers`) and un-lists whatever this socket said before.
+   */
+  async function onHello(room: string, ws: WebSocket, msg: Obj) {
+    const ok = await verifyHello(msg, { room, now: now() / 1000 });
+    // The socket may have closed while the signature was checked: its close already cleaned up, add nothing.
+    if (ws.readyState !== WebSocket.OPEN || !sockets.get(room)?.has(ws)) return;
     const prev = addressOf.get(ws);
-    addressOf.set(ws, addr);
     const r = view(room);
-    if (prev && prev !== addr) dropPresence(room, r, prev);
-    if (!r.presence.includes(addr)) r.presence.push(addr);
-    presence(room);
+    const before = r.presence.join();
+    if (!ok) {
+      reply(ws, { type: "error", action: "hello", message: "hello not verified (needs a personal_sign over helloText from the last 24 h): you are an anonymous viewer" });
+      if (prev) {
+        addressOf.delete(ws);
+        dropPresence(room, r, prev);
+      }
+    } else {
+      const addr = getAddress(msg.address as string);
+      addressOf.set(ws, addr);
+      if (prev && prev !== addr) dropPresence(room, r, prev);
+      if (!r.presence.includes(addr)) r.presence.push(addr);
+    }
+    if (r.presence.join() !== before) presence(room); // only a changed listing goes to the room
   }
 
   function dropPresence(room: string, r: RoomState, addr: Address) {
@@ -1421,7 +1580,8 @@ export function createRoomServer(deps: RoomServerDeps) {
   const cooldownMs = deps.faucet?.cooldownMs ?? FAUCET_COOLDOWN_MS;
   const perHour = deps.faucet?.perHour ?? FAUCET_PER_HOUR;
   let mintInFlight = false;
-  const recentMints: number[] = []; // attempt times (ms) in the last hour
+  /** Attempt times (ms) in the last hour; kept in the store, so a restart doesn't reopen the hourly cap. */
+  const recentMints = store.recentMints();
 
   async function postFaucet(req: IncomingMessage, res: ServerResponse) {
     if (!deps.relay) return json(res, 503, { error: "faucet unavailable" });
@@ -1454,6 +1614,7 @@ export function createRoomServer(deps: RoomServerDeps) {
       }
       if (balance >= FAUCET_CAP) return json(res, 409, { error: "this address already holds 1000 tUSD or more" });
       recentMints.push(t);
+      persist();
       const { tx } = await deps.relay.mint(to, FAUCET_CAP);
       store.setFaucetAt(to, now());
       persist();
@@ -1774,7 +1935,7 @@ export function createRoomServer(deps: RoomServerDeps) {
         return reply(ws, { type: "error", message: "bad message" });
       }
       const toSender = (e: unknown) => reply(ws, { type: "error", message: String(e) });
-      if (msg?.type === "hello") return onHello(room, ws, msg.address);
+      if (msg?.type === "hello") return void onHello(room, ws, msg).catch(toSender);
       // Everything else acts on a posted room; an unposted name keeps nothing (no disk, no history).
       if (!store.has(room)) return reply(ws, { type: "error", message: "this room has no posted task on this server" });
       switch (msg?.type) {
@@ -1789,6 +1950,8 @@ export function createRoomServer(deps: RoomServerDeps) {
           return void onApply(room, ws, msg.apply as SignedApply).catch(toSender);
         case "member.added":
           return void onMemberAdded(room, ws, msg.certName).catch(toSender);
+        case "decline":
+          return void onDecline(room, ws, msg.decline as SignedDecline).catch(toSender);
         case "control":
           return void onControl(room, ws, msg.control as SignedControl).catch(toSender);
         case "lead.accept":
@@ -1821,6 +1984,12 @@ export function createRoomServer(deps: RoomServerDeps) {
     });
   });
 
+  // Sessions restored from the store: drop the ones that expired or whose job ended while the server was down, and
+  // re-read every other one from ENS on its first steer (a DeviceRemoved while the server was down was never seen).
+  for (const s of sessions.values()) s.checkedAt = 0;
+  pruneSessions();
+  const unwatchDevices = deps.devices && deps.deviceEvents ? deps.deviceEvents(onDeviceEvent) : undefined;
+
   return {
     http,
     wss,
@@ -1831,6 +2000,7 @@ export function createRoomServer(deps: RoomServerDeps) {
         http.listen(port, () => resolve((http.address() as AddressInfo).port));
       }),
     close: async () => {
+      unwatchDevices?.();
       for (const s of wss.clients) s.terminate();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       http.closeAllConnections();

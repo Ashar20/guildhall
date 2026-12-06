@@ -71,7 +71,8 @@ export default function RoomPage() {
     return () => { on = false; };
   }, [name, loaded, agentName]);
 
-  // Presence: say who we are once the socket is open (and again if the wallet changes).
+  // Presence: once the socket is open (and again if the wallet changes), re-send this room's saved signed hello, if any.
+  // No prompt here: signing happens only on [Show my name here] (Presence).
   useEffect(() => {
     if (connected && address) {
       try { send({ type: "hello", address }); } catch { /* socket closed meanwhile */ }
@@ -131,7 +132,7 @@ export default function RoomPage() {
                   {live.evaluator && <div><dt>Lead</dt><dd><Identity address={live.evaluator} /></dd></div>}
                 </dl>
               )}
-              <Presence addresses={live.presence} />
+              <Presence addresses={live.presence} room={name} me={address} send={send} />
             </section>
             <section aria-labelledby="rules-title" className={`card ${styles.panel}`}><Rules rules={rules} /></section>
             {address && (role === "client" || role === "lead") && (

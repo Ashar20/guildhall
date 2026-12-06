@@ -4,7 +4,7 @@ import { decodeFunctionData, getAddress, type Address, type Hex } from "viem";
 import { namehash } from "viem/ens";
 import { privateKeyToAccount } from "viem/accounts";
 import { ENS_V2, ROLE_REGISTRAR, dnsEncode, factoryAbi, registryAbi, resolverAbi } from "@guildhall/ens";
-import { verifyPass, verifySessionSteer, TACHI_SALT, escrowDomain, hashFeedbackUri, recoverCredit, recoverFeedback, recoverRelease, registryDomain, type ServerEvent } from "@guildhall/steer";
+import { verifyDecline, verifyHello, verifyPass, verifySessionSteer, TACHI_SALT, escrowDomain, hashFeedbackUri, recoverCredit, recoverFeedback, recoverRelease, registryDomain, type ServerEvent } from "@guildhall/steer";
 import type { RoomSnapshot } from "../lib/room-client";
 
 const clientKey = privateKeyToAccount(`0x${"0c".repeat(32)}`);
@@ -34,12 +34,13 @@ const sendTransaction = vi.fn(async (tx: { to: Address; data: Hex }) => {
   return `0x${"11".repeat(32)}` as Hex;
 });
 const signTypedData = vi.fn((args: Parameters<typeof clientKey.signTypedData>[0]) => keys[viewer.address!]!.signTypedData(args));
+const signMessage = vi.fn(({ message }: { message: string }) => keys[viewer.address!]!.signMessage({ message }));
 vi.mock("wagmi", async (orig) => ({
   ...(await orig<typeof import("wagmi")>()),
   useAccount: () => ({ address: viewer.address, chainId: 11155111, isConnected: !!viewer.address }),
   useSwitchChain: () => ({ switchChain: vi.fn() }),
   useConnect: () => ({ connect: vi.fn(), connectors: [] }),
-  useWalletClient: () => ({ data: viewer.address ? { account: { address: viewer.address, type: "json-rpc" }, chain: { id: 11155111 }, sendTransaction, signTypedData } : undefined }),
+  useWalletClient: () => ({ data: viewer.address ? { account: { address: viewer.address, type: "json-rpc" }, chain: { id: 11155111 }, sendTransaction, signTypedData, signMessage } : undefined }),
 }));
 vi.mock("@guildhall/ens", async (orig) => ({
   ...(await orig<typeof import("@guildhall/ens")>()),
@@ -176,7 +177,7 @@ beforeEach(() => {
   room.state = baseState();
   room.events = [];
   search.value = "";
-  for (const f of [sendTransaction, signTypedData, fetchMock, room.send]) f.mockClear();
+  for (const f of [sendTransaction, signTypedData, signMessage, fetchMock, room.send]) f.mockClear();
   vi.stubGlobal("fetch", fetchMock);
   resetViewerCache();
 });
@@ -214,6 +215,29 @@ describe("/[room] page", () => {
     render(<RoomPage />);
     const here = await screen.findByLabelText("Here now");
     await waitFor(() => expect(here.textContent).toMatch(/…[0-9a-f]{4}, \S/i));
+  });
+
+  it("presence never prompts on its own; [Show my name here] signs once and sends the signed hello", async () => {
+    viewer.address = CAROL; // connected, not listed
+    render(<RoomPage />);
+    const show = await screen.findByRole("button", { name: "Show my name here" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(signMessage).not.toHaveBeenCalled();
+    expect(sent("hello").filter((m: { signature?: string }) => m.signature)).toEqual([]); // only the bare connect hello
+    fireEvent.click(show);
+    const signed = () => sent("hello").filter((m: { signature?: string }) => m.signature);
+    await waitFor(() => expect(signed()).toHaveLength(1));
+    const h = signed()[0] as { address: Address; at: number; signature: Hex };
+    expect(h.address).toBe(CAROL);
+    expect(await verifyHello(h, { room: ROOM })).toBe(true);
+    expect(signMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("a listed viewer sees no [Show my name here]", async () => {
+    viewer.address = ALICE; // in baseState's presence
+    render(<RoomPage />);
+    await screen.findByLabelText("Here now");
+    expect(screen.queryByRole("button", { name: "Show my name here" })).toBeNull();
   });
 
   it("the rules panel is a region named by its heading, before and after the rules load", async () => {
@@ -383,6 +407,34 @@ describe("/[room] page", () => {
     const setAddr = decodeFunctionData({ abi: resolverAbi, data: txs[2]!.data });
     expect(setAddr.functionName).toBe("setAddress");
     expect(setAddr.args).toEqual([dnsEncode(`carol.${ROOM}`), 60n, CAROL.toLowerCase()]);
+  });
+
+  it("[Decline] signs a Decline for the applicant and sends it; the row stays until the server's apply.declined", async () => {
+    viewer.address = CLIENT;
+    const { rerender } = render(<RoomPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Decline" }));
+    await waitFor(() => expect(sent("decline")).toHaveLength(1));
+    const d = sent("decline")[0] as { decline: { message: { room: string; certName: string; nonce: bigint; expiry: bigint }; signature: Hex } };
+    expect(d.decline.message.room).toBe(ROOM);
+    expect(d.decline.message.certName).toBe("carol.certified.guildhall.eth");
+    const signer = await verifyDecline(d.decline, { chainId: 11155111, room: ROOM, seenNonce: () => false });
+    expect(signer).toEqual({ ok: true, signer: CLIENT });
+    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(screen.getByText("carol.certified.guildhall.eth")).toBeInTheDocument();
+    room.events = [ev({ type: "apply.declined", certName: "carol.certified.guildhall.eth", wallet: CAROL, by: CLIENT })];
+    rerender(<RoomPage />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Decline" })).toBeNull());
+    expect(screen.getByText("No pending requests.")).toBeInTheDocument();
+  });
+
+  it("a declined application (catch-up state) is not shown to anyone", async () => {
+    viewer.address = CLIENT;
+    room.state = baseState({
+      applications: [{ certName: "carol.certified.guildhall.eth", wallet: CAROL, at: 2, status: "declined" }],
+    });
+    render(<RoomPage />);
+    expect(await screen.findByText("No pending requests.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Decline" })).toBeNull();
   });
 
   it("a second approval reuses the approver's resolver (no redeploy)", async () => {

@@ -4,10 +4,16 @@
  *
  *   Apply(string room,string certName,uint256 nonce,uint64 expiry)        a certified steerer asks to join
  *   RoomControl(string room,string action,uint256 nonce,uint64 expiry)    "pause" | "resume", client or lead only
+ *   Decline(string room,string certName,uint256 nonce,uint64 expiry)      a holder of the room's registrar role turns down
+ *                                                                         an applicant's pending request (the approver's no)
+ *
+ * Presence: `hello` may carry an EIP-191 personal_sign by the wallet over helloText(room, address, at) (at = unix s);
+ * the server lists the address only when that signature verifies and `at` is within HELLO_MAX_AGE_SECONDS (24 h).
+ * Only EOA signatures (ECDSA) verify: smart-contract wallets (ERC-1271/6492) stay anonymous, like the EIP-712 messages.
  *
  * On the wire, bigints are strings like "123n" (the server revives them and sends them the same way).
  */
-import { recoverTypedDataAddress, type Address, type Hex, type LocalAccount, type WalletClient } from "viem";
+import { getAddress, isAddress, isHex, recoverTypedDataAddress, verifyMessage, type Address, type Hex, type LocalAccount, type WalletClient } from "viem";
 import { MAX_EXPIRY_SECONDS, STEER_DOMAIN, type SignedSteer } from "./index.js";
 import type { AcceptLead, Credit, Feedback, Release, SetEvaluator } from "./escrow.js";
 import type { DevicePass, PasskeyAssertion, SessionSteer } from "./device.js";
@@ -25,12 +31,20 @@ export const ROOM_TYPES = {
     { name: "nonce", type: "uint256" },
     { name: "expiry", type: "uint64" },
   ],
+  Decline: [
+    { name: "room", type: "string" },
+    { name: "certName", type: "string" },
+    { name: "nonce", type: "uint256" },
+    { name: "expiry", type: "uint64" },
+  ],
 } as const;
 
 export type ApplyMessage = { room: string; certName: string; nonce: bigint; expiry: bigint };
 export type RoomAction = "pause" | "resume";
 export type RoomControlMessage = { room: string; action: RoomAction; nonce: bigint; expiry: bigint };
 export type SignedApply = { message: ApplyMessage; signature: Hex };
+export type DeclineMessage = { room: string; certName: string; nonce: bigint; expiry: bigint };
+export type SignedDecline = { message: DeclineMessage; signature: Hex };
 export type SignedControl = { message: RoomControlMessage; signature: Hex };
 
 type Signer = WalletClient | LocalAccount;
@@ -46,6 +60,7 @@ function sign(signer: Signer, chainId: number, primaryType: Primary, message: Re
 
 export const signApply = (s: Signer, chainId: number, m: ApplyMessage) => sign(s, chainId, "Apply", m);
 export const signControl = (s: Signer, chainId: number, m: RoomControlMessage) => sign(s, chainId, "RoomControl", m);
+export const signDecline = (s: Signer, chainId: number, m: DeclineMessage) => sign(s, chainId, "Decline", m);
 
 export type RoomMsgCheck =
   | { ok: true; signer: Address }
@@ -78,6 +93,34 @@ async function verify(primaryType: Primary, m: { room: string; nonce: bigint; ex
 /** Checks room, expiry, signature and nonce; returns the signer (the applicant's wallet). */
 export const verifyApply = (s: SignedApply, o: VerifyOpts) => verify("Apply", s.message, s.signature, o);
 
+/** Checks room, expiry, signature and nonce; returns the signer. Whether the signer holds the registrar role is the caller's check. */
+export const verifyDecline = (s: SignedDecline, o: VerifyOpts) => verify("Decline", s.message, s.signature, o);
+
+/**
+ * A signed hello stays good this long (24 h), so the browser signs once (on the user's click) and reuses it on
+ * reloads and reconnects. Older, or more than a minute in the future, and the socket is an anonymous viewer.
+ */
+export const HELLO_MAX_AGE_SECONDS = 86_400;
+
+/** The text a wallet personal_signs (EIP-191) to be listed as present in a room. */
+export const helloText = (room: string, address: Address, at: number) =>
+  `Guildhall presence\nroom: ${room}\naddress: ${getAddress(address)}\nat: ${at}`;
+
+export type SignedHello = { address: Address; at: number; signature: Hex };
+
+/** True when `signature` is `address`'s personal_sign over helloText(room, address, at) and `at` is fresh. */
+export async function verifyHello(h: { address?: unknown; at?: unknown; signature?: unknown }, o: { room: string; now?: number }): Promise<boolean> {
+  const now = Math.floor(o.now ?? Date.now() / 1000);
+  const { address, at, signature } = h;
+  if (typeof address !== "string" || !isAddress(address) || typeof signature !== "string" || !isHex(signature)) return false;
+  if (typeof at !== "number" || !Number.isInteger(at) || at < now - HELLO_MAX_AGE_SECONDS || at > now + 60) return false;
+  try {
+    return await verifyMessage({ address, message: helloText(o.room, address, at), signature });
+  } catch {
+    return false;
+  }
+}
+
 /** As verifyApply, and the action must be "pause" or "resume". Who may control is the caller's check. */
 export function verifyControl(s: SignedControl, o: VerifyOpts): Promise<RoomMsgCheck> {
   if (s.message.action !== "pause" && s.message.action !== "resume") return Promise.resolve({ ok: false, reason: "bad-action" });
@@ -98,15 +141,19 @@ export function verifyControl(s: SignedControl, o: VerifyOpts): Promise<RoomMsgC
  *   feedback     the client's or the lead's Feedback for the agent of the room's finished (approved or
  *                rejected) job, signed with `registryDomain` (AgentRegistry address); `uri` is the note whose
  *                keccak256 is feedback.uriHash. Once per party per job; relayed to giveFeedbackBySig.
+ *   hello        presence: the wallet's address, listed only with a fresh personal_sign over helloText (at, signature);
+ *                without one the socket is an anonymous viewer
+ *   decline      a registrar-role holder's signed Decline of a pending application
  *   device.pass  a device's passkey assertion over a DevicePass: starts (or replaces) the steerer's session
  *                in this room; steers then carry `session` (a SessionSteer) signed by the pass's session key
  */
 export type ClientMsg =
-  | { type: "hello"; address: Address }
+  | { type: "hello"; address: Address; at?: number; signature?: Hex }
   | { type: "steer"; steer: SignedSteer | SessionSteer }
   | { type: "device.pass"; pass: DevicePass; assertion: PasskeyAssertion }
   | { type: "apply"; apply: SignedApply }
   | { type: "member.added"; certName: string }
+  | { type: "decline"; decline: SignedDecline }
   | { type: "control"; control: SignedControl }
   | { type: "lead.accept"; leadSig: Hex; leadNonce: bigint; leadExpiry: bigint }
   | { type: "credit"; credit: Credit; sig: Hex; findingId: string }
@@ -149,6 +196,10 @@ export type ServerEvent =
   | E<"playbook.lesson", { id: number; rule: string; from: string; agent?: string }>
   | E<"apply.received", { certName: string; wallet: Address }>
   | E<"member.approved", { certName: string; wallet: Address; member: string }>
+  /** A holder of the room's registrar role declined the application (signed Decline). */
+  | E<"apply.declined", { certName: string; wallet: Address; by: Address }>
+  /** A device's session ended because DeviceKeeper removed the device (or the re-check found it gone). */
+  | E<"device.revoked", { by: string; device: string; reason: string }>
   // Escrow (relayed). relay.failed changes no state: the same signed message can be retried.
   | E<"lead.invited", { lead: Address; client: Address }>
   /** reconciled: our tx reverted but the job exists (someone submitted the signed call first). */

@@ -42,7 +42,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import { TachiClient } from "@tachibtc/tachi-sdk-ts";
 import { TACHI_CHAIN_ID, acceptsToken, canApproveMembers, isMember, meets, nameOwner, nameResolver, readAgentProfile, readCertification, readTextFrom, resolverAbi, setAddrCalldata, setTextCalldata, AGENT_KEYS, addDeviceCalldata, removeDeviceCalldata, listDevices, readDevice } from "@guildhall/ens";
-import { buildSteer, passChallenge, scriptedAuthenticator, signSessionSteer, type ClientMsg, type DevicePass, type ServerEvent } from "@guildhall/steer";
+import { buildSteer, helloText, passChallenge, scriptedAuthenticator, signSessionSteer, type ClientMsg, type DevicePass, type ServerEvent } from "@guildhall/steer";
 import { config, serverUrl } from "../web/lib/config";
 import { browserEnsClient } from "../web/lib/ens-client";
 import { certNameOf, checkAvailable, labelError, postCert, registerTxs } from "../web/lib/register";
@@ -209,8 +209,8 @@ class RoomSocket {
   private waiters = new Set<() => void>();
   constructor(readonly who: string, readonly room: string) {}
 
-  /** GET /rooms/<name>/state, then WS /rooms/<name>, then hello (as the room page does). */
-  async open(address?: Address) {
+  /** GET /rooms/<name>/state, then WS /rooms/<name>, then a signed hello (as the room page does after [Show my name here]). */
+  async open(address?: Address, signHello?: (text: string) => Promise<Hex>) {
     const res = await fetch(serverUrl(`/rooms/${this.room}/state`));
     assert(res.ok, `${this.who}: state ${res.status}`);
     this.snapshot = reviveBigInts<RoomSnapshot>(await res.json());
@@ -227,7 +227,10 @@ class RoomSocket {
       this.ws.onopen = () => resolve();
       this.ws.onerror = () => reject(new Error(`${this.who}: socket error`));
     });
-    if (address) this.send({ type: "hello", address });
+    if (address && signHello) {
+      const at = Math.floor(Date.now() / 1000);
+      this.send({ type: "hello", address, at, signature: await signHello(helloText(this.room, address, at)) });
+    }
     return this;
   }
 
@@ -516,8 +519,17 @@ async function journey() {
   record.room = room;
   const sockets: RoomSocket[] = [];
   const open = async (who: string, address?: Address) => {
-    const s = await new RoomSocket(who, room).open(address);
+    const w = address && KEYS.map(walletOf).find((x) => same(x.account.address, address));
+    const s = await new RoomSocket(who, room).open(address, w ? (text) => w.account.signMessage({ message: text }) : undefined);
     sockets.push(s);
+    if (w) {
+      // The signed hello must put this wallet on the room's presence list (an unsigned one would stay anonymous).
+      const t0 = Date.now();
+      const listed = () => s.events.some((e) => e.type === "presence" && (e as { addresses?: string[] }).addresses?.some((a) => same(a as Address, address!)));
+      while (!listed() && Date.now() - t0 < 15_000) await new Promise((r) => setTimeout(r, 200));
+      assert(listed(), `${who}: signed hello did not list ${address} in presence`);
+      console.log(`      ${who}: listed in presence after a signed hello`);
+    }
     return s;
   };
 
@@ -813,13 +825,15 @@ async function journey() {
 
   }
 
-  // 7b. Device run: the steerer removes the device; within 60 s the room drops its session. This runs before the
+  // 7b. Device run: the steerer removes the device; the DeviceRemoved event makes the room drop its session at once. This runs before the
   //     payout: releasing the job closes it and drops every device session of the room, so a later steer would
   //     only say "start steering on this device", not "device revoked".
   if (device) {
-    await step(`device: steerer removes ${device.name} (removeDevice), waits for the 60 s re-check → a session steer is blocked (device revoked)`, async (log) => {
+    await step(`device: steerer removes ${device.name} (removeDevice) → the room server sees the DeviceRemoved event and revokes the session within 30 s (before its 60 s re-check) → a session steer is blocked (device revoked)`, async (log) => {
       const certLabel = certs.steerer.split(".")[0]!;
+      const revokedFrom = ss.cursor;
       const hashes = await sendTxs(steerer, SEPOLIA_CHAIN_ID, [removeDeviceCalldata(device.keeper, certLabel, device.label)], c);
+      const t0 = Date.now(); // sendTxs returns once the removal is mined
       log(`DeviceKeeper.removeDevice("${certLabel}", "${device.label}") ${SEPOLIA_TX(hashes[0]!)}`);
       sepoliaTxs.push({ what: `removeDevice ${device.name}`, hash: hashes[0]! });
       const rec = await retry("device gone", 8, 3000, async () => {
@@ -828,8 +842,8 @@ async function journey() {
         return r;
       }, log);
       assert(!rec.exists, "device still exists");
-      log("removed in ENS; waiting 61 s for the room server's 60 s re-check");
-      await sleep(61_000);
+      const revoked = await ss.waitFor("device.revoked", revokedFrom, (e) => e.type === "device.revoked", 30_000);
+      log(`device.revoked ${((Date.now() - t0) / 1000).toFixed(1)} s after the removal was mined: ${JSON.stringify(revoked).slice(0, 160)}`);
       const from = ss.cursor;
       ss.send({ type: "steer", steer: sessionSteer(jobId, certs.steerer, STEER_TEXT) });
       const blocked = await ss.waitFor("steer.blocked", from, (e) => e.type === "steer.blocked", 30_000);

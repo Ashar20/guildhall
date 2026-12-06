@@ -129,7 +129,9 @@ A **device** closes that: a passkey (WebAuthn) registered as an ENS name under t
   and the feed shows "alice… is now steering from `laptop.alice…`" with a "(synced passkey)" tag when the passkey is backed up. Someone who lends
   their seat lends a passkey the room can see; nothing stops them.
 - **Revocation.** The steerer removes the device on the Devices page, an ENS transaction from the cert name's wallet. The room
-  server re-reads ENS and refuses that device's steers within 60 s of the removal.
+  server watches DeviceKeeper's `DeviceRemoved` events (polled every 4 s) and ends that device's session as soon as the removal
+  is mined: the next steer gets "device revoked" and the room sees `device.revoked`. A fresh ENS re-check every 60 s is the
+  fallback if an event is missed.
 
 **A synced passkey covers all of the account's devices.** Most platform passkeys sync (iCloud Keychain, Google Password Manager),
 so one device name can be usable from every device signed in to that account. (In Guildhall's UI a device steers from the browser that
@@ -169,13 +171,10 @@ deploy [`0xc9fd0490…`](https://sepolia.etherscan.io/tx/0xc9fd0490c822560a0c033
   the pass's expiry and the job's escrow deadline (the pass itself is still accepted). A pass is also bound to one job id, and the
   server drops it when that job is released or refunded. Admin jobs without a deadline are capped by the pass only.
 - **Seat sharing is visible, not impossible,** and **a synced passkey covers all of the account's devices** (above).
-- **Revocation takes effect within 60 s, not instantly.** The server re-reads the device from ENS when a session's last check is
-  60 s old; the device list that gates wallet steers is cached for 60 s as well.
-- **After a device is added the wallet path stays open for up to 60 s, until its first accepted pass.** The room server caches a
-  cert name's device list for 60 s (it only gates wallet steers); an accepted pass drops that cache entry, so the window only
-  covers the time between the add and the first pass.
-- **Sessions and retired keys live in memory,** so after a room-server restart a replaced pass can be re-sent and accepted within
-  its validity.
+- **Device changes take effect when the event is seen, about 4 s after the block.** A `DeviceAdded` event closes the cert name's
+  wallet path at once (for 60 s even if a lagging RPC still lists no device); a `DeviceRemoved` event ends the device's session.
+- **Sessions, retired keys and replay nonces survive a restart** (saved in the room server's store); sessions restored at startup
+  re-read ENS on their first steer.
 - **The session key lives in memory,** so a page reload needs a new passkey tap.
 - **A device is tied to a site.** Its rpId is stored in its record; moving from `localhost` to a hosted domain needs new devices.
 
@@ -274,10 +273,13 @@ write lands and `agent.records.failed` when it does not.
 
 **The fleet job.** `npm run fleet` (`scripts/fleet.ts`, run by the operator) reads every agent's ratings from AgentRegistry and
 its fleet records from ENS, then plans:
-- **Spawn** a child of an agent with at least 2 ratings and an average of +50 or more. One child per parent, ever. The child gets
+- **Eligibility.** An agent is judged only once its ratings come from at least 2 distinct finished jobs with 2 distinct escrow
+  clients. Each job counts once (the mean of its client's and lead's ratings); the average is over jobs. The output says why an
+  agent isn't eligible yet (e.g. `needs ratings from 2 clients (has 1)`). Live runs 5 and 8 used the earlier rule (2 ratings).
+- **Spawn** a child of an eligible agent averaging +50 or more. One child per parent, ever. The child gets
   a new key in the key store, a copy of the parent's playbook, a few sats from the relay key, registers itself on AgentRegistry
   and gets its own ENS name with the ENSIP-25 record.
-- **Retire** an agent with at least 2 ratings and an average below 0: the deployer writes `guild.status = retired`. The room
+- **Retire** an eligible agent averaging below 0: `guild.status = retired` (through the Bloxchain account when it is set up). The room
   server then hides it from `GET /agents` and refuses drafts for it.
 - A budget guard stops any spawn when the deployer holds under 0.01 ETH or the relay under 10,000 sats.
 
@@ -527,6 +529,23 @@ retires it through the account. Job A passed **32/32 in 5.5 min**, job B **30/30
 Cost: about 0.003 Sepolia ETH (the deployer's treasury top-up; the child's 0.002 ETH left the treasury on the owner's approval) and
 2,563 sats.
 
+### Live run 9 (2026-12-06): the hardening pass, live
+After closing these limits (signed decline, signed presence, restart-safe state,
+event-driven device revocation, OS-level forge sandbox, encrypted agent key store, distinct-client fleet rule, refund button),
+the room server restarted on the new code and logged `forge sandbox: os (sandbox-exec, network denied) + proxy block`,
+`events watched` for DeviceKeeper, and 5 agent keys loaded from the encrypted store. `E2E_DEVICE=1 npm run e2e` with a second
+client wallet passed **32/32 in 4.0 min** (job 12, room `vulnerablevault-lp17.rooms.guildhall.eth`).
+
+| Step | Result / tx |
+|---|---|
+| Client, lead and steerer each sign a hello (EIP-191) → each listed in the room's presence | off-chain |
+| Room opened | [`0x0f484193…`](https://sepolia.etherscan.io/tx/0x0f48419386e2f71154e982b5fe6fbd5df42dac639743a812bc96a29bbd144fd4) |
+| alice adds device `e2e245c` | [`0xe1044063…`](https://sepolia.etherscan.io/tx/0xe10440635ce18a0aff59fe934865e6c781e92dd31b2ce10d9bb74cd1f4baf570) |
+| Job 12 funded; the device-session steer is proven (`J12-1`) by forge running under `sandbox-exec (deny network*)` | [`0a21121997…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
+| alice removes the device → `device.revoked` reaches the room **0.4 s after the removal is mined** (was ~61 s); the next steer is blocked "device revoked" | [`0x1d89636c…`](https://sepolia.etherscan.io/tx/0x1d89636ce134f8a258e6cac8dfef9f1787630a58fe57a09235be70d293514f7e) |
+| Payout approved, split checked | [`3f8706d53e…`](https://signet.tachibtcscan.com/evm/address/0x9CD173c8A338F7185F279ea4172158B6b19C53b1) |
+| `guildhall.eth` renewed to 2028-01-02 | [`0x8d068c18…`](https://sepolia.etherscan.io/tx/0x8d068c1826d31b420d585a7ca44c7e3bd6f41a3a012641248cf56751ef72fb26) |
+
 ### Agentic Markets Finalist (top 10)
 Per person: 3–5 people → 1,000 USDC + 500 USDC travel; 2 people → 250 + 250; solo → 250.
 
@@ -589,7 +608,7 @@ and on the relay's page: [signet.tachibtcscan.com/evm/address/0x9CD173c8…](htt
 
 **Known limits** are listed under [Known limits](#known-limits) below; the ones that matter most for safety: credits are bound
 to proven findings by the room server (a lead could still submit credits to the relay directly), and the forge sandbox blocks
-the network through proxy settings rather than OS-level isolation.
+the container needs a seccomp profile that allows user namespaces for its OS-level network block (below).
 
 **Details**
 - The fleet's Sepolia authority is a governed Bloxchain account (retires are rule-bound, child funding waits for the owner; see above). The agents' own keys are *not* under Bloxchain, so a leaked agent key is still not limited by it (per-job caps and whitelisted payees on agent keys are not built).
@@ -597,8 +616,10 @@ the network through proxy settings rather than OS-level isolation.
 - Steers are **hints, not commands**: the agent tests every claim; contradicted steers are rejected and flagged.
 - No wallet can hold two roles on one job (enforced in `GuildEscrow`).
 - Generated exploit tests are untrusted code, so forge runs with an empty environment (only PATH, HOME and Foundry's paths:
-  no server key is readable through `vm.env*`), `ffi` off, no file permissions, `--offline` and HTTP(S) proxies pointed at a
-  closed port (fork and `vm.rpc` requests fail). A source check also rejects env/fork/rpc/file cheatcodes and foreign imports,
+  no server key is readable through `vm.env*`), `ffi` off, no file permissions, `--offline`, and **no network at the OS level**:
+  `sandbox-exec (deny network*)` on macOS, `unshare -rn` (an empty network namespace) on Linux, with HTTP(S) proxies pointed at a
+  closed port on top. `FORGE_SANDBOX=os` refuses to start without the OS block; the default `auto` falls back to proxy-only with a
+  warning (the server logs which one is active). A source check also rejects env/fork/rpc/file cheatcodes and foreign imports,
   but it is defence in depth only: a test can assemble a cheatcode call from string pieces. The sandbox is what holds; a test
   could still burn CPU for up to the 90 s timeout.
 - Each service gets only its own secrets (docs/DEPLOY.md): the room server holds the Tachi relay key, the scorer key (only
@@ -613,38 +634,48 @@ the network through proxy settings rather than OS-level isolation.
 - `.env` is git-ignored. **Testnet keys only.**
 
 ## Known limits
-- **The forge sandbox's network block is proxy-based.** Fork and `vm.rpc` requests go through HTTP(S) proxies pointed at a closed
-  port, so they fail; there is no OS-level network isolation (`--network none` / `unshare -n`). Add it before hosting the agent for
-  untrusted users.
-- **Decline is browser-local.** [Decline] hides an application in that browser only; the server keeps it pending.
-- **Member records live in the approver's resolver.** A lead who approved members (records on the lead's resolver) and is then
-  replaced, or whose registrar role the client takes back, can wipe those members' address records. The client can re-approve.
-- **Revocation can be sidestepped** by registering a new cert label (it starts at score 0). Rooms that care should set a score floor
-  (`guild.steer` / `guild.evaluate` with `score>=N`).
-- **In-memory state:** the faucet's hourly cap and the score writer's `lastWritten` cache reset on restart (the per-address faucet
-  cooldown and credited findings are persisted).
+These remain after the 2026-12-06 hardening pass; each is either outside what code here can change or needs a contract redeploy.
+
+**Outside this codebase**
+- **Bloxchain governs the fleet on Sepolia only.** Bloxchain has no deployment on Tachi, so the escrow, payouts and ratings there
+  are enforced by Guildhall's own contracts, not by an account. The agents' own keys aren't under an account either: a leaked agent
+  key can't rewrite its ENS records (EAC) but can move what the agent was paid on Tachi.
+- **Native payouts can't be whitelisted by recipient** in Bloxchain Engine 1.1.0, so the owner's approval is the only check on a
+  child's funding.
+- **The deployer key still does platform setup** (resolver deploys, name mints, role grants, treasury top-ups); the account
+  governs the fleet's routine actions.
+- **One machine holds every key in this demo** (owner, broadcaster, recovery, fleet bot, relay, scorer). A real deployment
+  separates them. The agent key store is encrypted at rest (scrypt + AES-256-GCM, `AGENT_KEYS_PASSPHRASE`), but the passphrase
+  sits in the server's environment, so this protects the file, not a compromised host.
+- **At most 15 holders per role** in each ENSv2 registry/resolver (EAC): rooms can hand ROLE_REGISTRAR to a limited number of
+  leads over time.
+- **The container's OS network block needs user namespaces.** Docker's default seccomp profile blocks `unshare`; run the room
+  server with a profile that allows it, or forge falls back to the proxy block (`FORGE_SANDBOX=os` refuses instead).
+
+**By design**
+- **The cert name's wallet is the root of its devices.** Whoever holds it can remove devices and steer with the wallet again, or
+  add their own device. Code running on the Guildhall origin can put its own session key into a pass before the user's tap; it
+  still needs the tap, and the session is limited to one room, one job and at most 4 h.
+- **Faking a spawn or retire costs real money, but is possible.** The fleet counts ratings only from 2 distinct finished jobs with
+  2 distinct escrow clients (each job once), and the registry accepts ratings only from a job's client or lead; one party with two
+  wallets can still fund two jobs.
+- **The fleet shows the mechanism, not that children are better.** A child starts from its parent's lessons; nothing here measures
+  improvement.
+
+**Needs a contract redeploy (not done: the live contracts hold state)**
 - **Credits are bound off-chain.** The finding-id rule and the score write are enforced by the room server. A lead can still sign
-  Credits and submit them to `GuildEscrowRelay` directly (1-3 points per call on chain), shifting the steerers' share among members;
-  `guild.score` only moves through the server.
-- **The retire threshold counts ratings, not distinct raters.** Two ratings below 0 retire an agent, and two ratings above +50
-  let it spawn, so colluding parties (or one party with two wallets) can push an agent either way.
-- **Agent keys control what they receive on Tachi; the EAC limits cover ENS records only.** A leaked agent key cannot rewrite its
-  description or payment preference on ENS, but it can move whatever the agent has been paid on Tachi.
-- **The fleet demo shows the mechanism, not that children are better.** A child starts from its parent's playbook and the
-  rating thresholds are small; the live run does not measure improvement.
-- **Agent keys are in a plain file** (`AGENT_KEYS_FILE`, testnet keys, mode 0600, git-ignored); there is no key custody beyond that.
-- **Presence can be spoofed:** `hello` is unsigned, so the viewer list is a hint, not an identity.
-- **`guildhall.eth` expires around 2027-01-02** (28-day registration); renew it before then (docs/DEPLOY.md).
-- **At most 15 holders per role** in each ENSv2 registry/resolver (EAC limit): rooms can hand ROLE_REGISTRAR to a limited number of
-  leads over time, and the platform resolver's slots are shared by CertRegistrar, RoomRegistrar and the scorer.
-- **Agent owner on Tachi is `0x7554Bf3Be785553C8F1472DB24E7a772161C8921`**, not `AGENT_OWNER_ADDRESS`: its key's point has odd Y,
-  and Tachi uses the even-Y (BIP-340) identity (docs/DEPLOY.md).
-- **Job #1 on the retired escrow is stranded.** Live run 1 (`vulnerablevault-kg8m.rooms.guildhall.eth`) funded 100 tUSD into
-  `0x3F2614F7…E56E`, whose `refundExpired` is client-only; the client is a Sepolia wallet whose Tachi identity differs (odd Y), so
-  nobody can refund it. The redeployed escrow lets anyone trigger the refund after the deadline (`POST /jobs/<room>/refund`).
-- Drafts may set an escrow deadline at most 7 days ahead.
+  Credits and submit them to `GuildEscrowRelay` directly (1-3 points per call on chain), shifting the steerers' share among
+  members; `guild.score` only moves through the server.
+- **Member records live in the approver's resolver.** A lead who approved members and is then replaced can wipe those members'
+  address records. The client can re-approve.
+- **Revocation can be sidestepped** by registering a new cert label (it starts at score 0). Rooms that care set a score floor
+  (`guild.steer` / `guild.evaluate` with `score>=N`).
+
+**History**
+- **Job #1 on the retired escrow is stranded.** Live run 1 funded 100 tUSD into `0x3F2614F7…E56E`, whose `refundExpired` is
+  client-only, and the client's Tachi identity differs (odd Y). The redeployed escrow lets anyone refund after the deadline (the
+  room page's **Refund the client** button).
 
 ## Not built yet
 - Bloxchain roles for the agents' own keys (per-job cap, whitelisted payees); only the fleet's account is governed today.
 - Public hosting of the room server and web app (steps in docs/DEPLOY.md).
-- A refund button in the web app: refunds after the deadline go through `POST /jobs/<room>/refund` (no signature needed).

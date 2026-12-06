@@ -18,7 +18,7 @@ import {
 } from "@guildhall/steer";
 import { splitDeviceName, type DeviceRecord } from "@guildhall/ens";
 import { createStore, type Store } from "../src/store.js";
-import { createRoomServer, deviceDeps, type AgentRunner } from "../src/room-server.js";
+import { createRoomServer, deviceDeps, deviceKeeperWatcher, type AgentRunner, type DeviceKeeperEvent } from "../src/room-server.js";
 import type { Lesson } from "../src/playbook.js";
 
 const CHAIN = 11155111;
@@ -157,9 +157,27 @@ const agent: AgentRunner = {
   addLesson: async (l) => ({ ...l, id: ++lessons, status: "probation", hits: 0 }) as Lesson,
 };
 
+/** A stand-in for the DeviceKeeper event watcher: tests fire events by hand. */
+function fakeDeviceEvents() {
+  const ev = {
+    listener: undefined as ((e: DeviceKeeperEvent) => void) | undefined,
+    unsubscribed: false,
+    source: (on: (e: DeviceKeeperEvent) => void) => {
+      ev.listener = on;
+      return () => { ev.unsubscribed = true; };
+    },
+    fire: (e: DeviceKeeperEvent) => ev.listener!(e),
+  };
+  return ev;
+}
+let deviceEvents: ReturnType<typeof fakeDeviceEvents> | undefined;
+
 async function start(withDevices: boolean | typeof devices = true) {
   const dep = withDevices === true ? devices : withDevices || undefined;
-  srv = createRoomServer({ ens: ens.c, store, agent, now: () => clock, steerIntervalMs: 0, ...(dep ? { devices: dep } : {}) });
+  srv = createRoomServer({
+    ens: ens.c, store, agent, now: () => clock, steerIntervalMs: 0, ...(dep ? { devices: dep } : {}),
+    ...(deviceEvents ? { deviceEvents: deviceEvents.source } : {}),
+  });
   port = await srv.listen(0);
 }
 
@@ -173,6 +191,7 @@ beforeEach(async () => {
   records = new Map([[DEVICE, record(scriptedAuthenticator(PASSKEY, { rpId: RP_ID, origin: ORIGIN }).publicKey, { synced: true })]]);
   reads = 0;
   lessons = 0;
+  deviceEvents = undefined;
   await start();
 });
 afterEach(async () => { await srv.close(); });
@@ -466,4 +485,244 @@ test("an accepted pass drops the cached device list: a wallet steer right after 
   w.send(await walletSteer(alice, "wallet after the pass", CERT));
   assert.match(String((await w.next("steer.blocked")).reason), /steers from a device/);
   w.ws.close();
+});
+
+test("a restart keeps live device sessions and the retired keys of replaced passes", async () => {
+  records.set(PHONE, record(scriptedAuthenticator(PHONE_PASSKEY, { rpId: RP_ID, origin: ORIGIN }).publicKey));
+  const file = path.join(await mkdtemp(path.join(tmpdir(), "devices-")), "rooms.json");
+  await srv.close();
+  store = createStore(file);
+  Object.assign(store.room(ROOM), { jobId: "1", target: TARGET, client: client.address });
+  await start();
+  let w = await connect(port);
+  const first = devicePass(SESSION);
+  w.send(first);
+  await w.next("device.active");
+  w.send(devicePass(SESSION2, { device: PHONE }, { key: PHONE_PASSKEY })); // retires SESSION
+  await w.next("device.active");
+  w.ws.close();
+  await srv.close(); // saves the store
+
+  store = createStore(file);
+  await store.load(clock);
+  await start();
+  w = await connect(port);
+  w.send(sessionSteer(SESSION2, "after the restart"));
+  assert.equal((await w.next("steer.received")).device, PHONE, "the live session survived the restart");
+  w.send(first);
+  assert.match(String((await w.next("device.blocked")).reason), /this session was replaced/, "the replaced pass stays retired");
+  w.ws.close();
+});
+
+// ---- DeviceKeeper events (watchContractEvent): device changes apply at once, not after the 60 s re-check ----
+
+const removed = (deviceLabel = "laptop", owner: Address = alice.address): DeviceKeeperEvent => ({ kind: "removed", certLabel: "alice", deviceLabel, owner });
+const added = (deviceLabel = "laptop", owner: Address = alice.address): DeviceKeeperEvent => ({ kind: "added", certLabel: "alice", deviceLabel, owner });
+
+test("DeviceRemoved ends the device's live session at once: device.revoked, and its next steer is blocked as revoked", async () => {
+  deviceEvents = fakeDeviceEvents();
+  await srv.close();
+  await start(deviceDeps({ list: devices.list, read: devices.read }, RP_ID, [ORIGIN]));
+  const w = await connect(port);
+  const other = await connect(port);
+  w.send(devicePass(SESSION));
+  await w.next("device.active");
+  records.set(DEVICE, MISSING);
+  deviceEvents.fire(removed()); // well inside the 60 s re-check
+  const rev = await other.next("device.revoked");
+  assert.deepEqual([rev.by, rev.device], [CERT, DEVICE]);
+  assert.match(String(rev.reason), /device revoked: laptop\.alice\.certified\.guildhall\.eth is no longer a device of alice\.certified\.guildhall\.eth/);
+  w.send(sessionSteer(SESSION, "right after the removal"));
+  assert.match(String((await w.next("steer.blocked")).reason), /^device revoked: /);
+  w.send(sessionSteer(SESSION, "again"));
+  assert.match(String((await w.next("steer.blocked")).reason), /start steering on this device/);
+  assert.equal(w.events.some((e) => e.type === "steer.received"), false);
+  // the session key is retired: its pass can't start it again
+  records.set(DEVICE, record(scriptedAuthenticator(PASSKEY, { rpId: RP_ID, origin: ORIGIN }).publicKey));
+  w.send(devicePass(SESSION));
+  assert.match(String((await w.next("device.blocked")).reason), /this session was replaced/);
+  // the cert's cached device list was dropped too: with no device left, its wallet steers again at once
+  records.set(DEVICE, MISSING);
+  w.send(await walletSteer(alice, "wallet, no device left", CERT));
+  assert.equal((await w.next("steer.received")).device, undefined);
+  w.ws.close();
+  other.ws.close();
+});
+
+test("DeviceRemoved for another device, another cert or a previous owner leaves the session alone", async () => {
+  deviceEvents = fakeDeviceEvents();
+  await srv.close();
+  await start();
+  const w = await connect(port);
+  w.send(devicePass(SESSION));
+  await w.next("device.active");
+  deviceEvents.fire(removed("phone"));
+  deviceEvents.fire({ kind: "removed", certLabel: "bob", deviceLabel: "laptop", owner: bob.address });
+  deviceEvents.fire(removed("laptop", rando.address)); // removed from someone else's registry for this label
+  w.send(sessionSteer(SESSION, "still steering"));
+  assert.equal((await w.next("steer.received")).device, DEVICE);
+  assert.equal(w.events.some((e) => e.type === "device.revoked"), false);
+  w.ws.close();
+});
+
+test("DeviceAdded drops the cert's cached device list: its wallet steer right after is refused", async () => {
+  deviceEvents = fakeDeviceEvents();
+  records.delete(DEVICE); // no devices yet
+  await srv.close();
+  await start(deviceDeps({ list: devices.list, read: devices.read }, RP_ID, [ORIGIN]));
+  const w = await connect(port);
+  w.send(await walletSteer(alice, "before any device", CERT)); // caches the list as empty
+  await w.next("steer.received");
+  records.set(DEVICE, record(scriptedAuthenticator(PASSKEY, { rpId: RP_ID, origin: ORIGIN }).publicKey));
+  deviceEvents.fire(added());
+  w.send(await walletSteer(alice, "wallet after the device was added", CERT));
+  assert.match(String((await w.next("steer.blocked")).reason), /steers from a device/);
+  w.ws.close();
+});
+
+test("the watcher is unsubscribed when the server closes; without devices it is never subscribed", async () => {
+  deviceEvents = fakeDeviceEvents();
+  await srv.close();
+  await start();
+  assert.ok(deviceEvents.listener);
+  await srv.close();
+  assert.equal(deviceEvents.unsubscribed, true);
+  deviceEvents = fakeDeviceEvents();
+  await start(false);
+  assert.equal(deviceEvents.listener, undefined);
+});
+
+test("deviceKeeperWatcher polls DeviceKeeper's events every 4 s and maps DeviceAdded/DeviceRemoved logs", () => {
+  const KEEPER: Address = "0x00000000000000000000000000000000000000d7";
+  let opts: { address: Address; poll: boolean; pollingInterval: number; onLogs: (logs: unknown[]) => void } | undefined;
+  let stopped = false;
+  const client = { watchContractEvent: (o: typeof opts) => { opts = o; return () => { stopped = true; }; } } as unknown as PublicClient;
+  const got: DeviceKeeperEvent[] = [];
+  const stop = deviceKeeperWatcher(client, KEEPER)((e) => got.push(e));
+  assert.deepEqual([opts!.address, opts!.poll, opts!.pollingInterval], [KEEPER, true, 4000]);
+  opts!.onLogs([
+    { eventName: "DeviceAdded", args: { certLabel: "alice", deviceLabel: "laptop", owner: alice.address } },
+    { eventName: "DeviceRemoved", args: { certLabel: "alice", deviceLabel: "phone", owner: alice.address } },
+    { eventName: "Other", args: {} },
+  ]);
+  assert.deepEqual(got, [
+    { kind: "added", certLabel: "alice", deviceLabel: "laptop", owner: alice.address },
+    { kind: "removed", certLabel: "alice", deviceLabel: "phone", owner: alice.address },
+  ]);
+  stop();
+  assert.equal(stopped, true);
+});
+
+test("a restored session is re-read from ENS on its first steer: a device removed while the server was down is refused at once", async () => {
+  const file = path.join(await mkdtemp(path.join(tmpdir(), "devices-")), "rooms.json");
+  await srv.close();
+  store = createStore(file);
+  Object.assign(store.room(ROOM), { jobId: "1", target: TARGET, client: client.address });
+  await start();
+  let w = await connect(port);
+  w.send(devicePass(SESSION));
+  await w.next("device.active");
+  w.ws.close();
+  await srv.close();
+  records.set(DEVICE, MISSING); // removed during the downtime: no event will come
+  store = createStore(file);
+  await store.load(clock);
+  await start();
+  w = await connect(port);
+  w.send(sessionSteer(SESSION, "first steer after the restart")); // no clock advance
+  assert.match(String((await w.next("steer.blocked")).reason), /^device revoked: /);
+  w.ws.close();
+});
+
+test("at startup a restored session whose job changed while the server was down is dropped and its key retired", async () => {
+  const file = path.join(await mkdtemp(path.join(tmpdir(), "devices-")), "rooms.json");
+  await srv.close();
+  store = createStore(file);
+  Object.assign(store.room(ROOM), { jobId: "1", target: TARGET, client: client.address });
+  await start();
+  const w = await connect(port);
+  w.send(devicePass(SESSION));
+  await w.next("device.active");
+  w.ws.close();
+  await srv.close();
+  store = createStore(file);
+  await store.load(clock);
+  store.room(ROOM).jobId = "2";
+  await start();
+  assert.equal(store.deviceSessions().size, 0);
+  assert.ok(store.retiredKeys().has(`${ROOM}|${sessionPub(SESSION)}`));
+});
+
+test("the 60 s re-check path broadcasts device.revoked too", async () => {
+  const w = await connect(port);
+  const other = await connect(port);
+  w.send(devicePass(SESSION));
+  await w.next("device.active");
+  records.set(DEVICE, MISSING);
+  clock += 61_000;
+  w.send(sessionSteer(SESSION, "after the re-check"));
+  assert.match(String((await w.next("steer.blocked")).reason), /device revoked/);
+  const rev = await other.next("device.revoked");
+  assert.deepEqual([rev.by, rev.device], [CERT, DEVICE]);
+  w.ws.close();
+  other.ws.close();
+});
+
+test("a junk steer naming a revoked session key doesn't use up the revocation message", async () => {
+  deviceEvents = fakeDeviceEvents();
+  await srv.close();
+  await start();
+  const w = await connect(port);
+  w.send(devicePass(SESSION));
+  await w.next("device.active");
+  records.set(DEVICE, MISSING);
+  deviceEvents.fire(removed());
+  await w.next("device.revoked");
+  const real = sessionSteer(SESSION, "the real device");
+  const junk = { ...real, steer: { ...real.steer, session: { ...real.steer.session, signature: `0x${"11".repeat(64)}1b` } } };
+  w.send(junk);
+  assert.doesNotMatch(String((await w.next("steer.blocked")).reason), /device revoked/);
+  w.send(real);
+  assert.match(String((await w.next("steer.blocked")).reason), /^device revoked: /);
+  w.ws.close();
+});
+
+test("after DeviceAdded a lagging RPC that still lists no device can't reopen the wallet path for a minute", async () => {
+  deviceEvents = fakeDeviceEvents();
+  records.delete(DEVICE);
+  await srv.close();
+  await start(deviceDeps({ list: devices.list, read: devices.read }, RP_ID, [ORIGIN]));
+  const w = await connect(port);
+  deviceEvents.fire(added()); // the lagging backend still returns []
+  w.send(await walletSteer(alice, "wallet, list lags", CERT));
+  assert.match(String((await w.next("steer.blocked")).reason), /steers from a device/);
+  clock += 61_000;
+  w.send(await walletSteer(alice, "a minute later the list decides", CERT));
+  assert.equal((await w.next("steer.received")).device, undefined);
+  w.ws.close();
+});
+
+test("deviceKeeperWatcher: a throwing handler is logged and the next log still goes out; RPC errors are logged", () => {
+  let opts: { onLogs: (logs: unknown[]) => void; onError: (e: Error) => void } | undefined;
+  const client = { watchContractEvent: (o: typeof opts) => { opts = o; return () => {}; } } as unknown as PublicClient;
+  const logged: unknown[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => void logged.push(a.join(" "));
+  try {
+    const got: string[] = [];
+    deviceKeeperWatcher(client, "0x00000000000000000000000000000000000000d7")((e) => {
+      if (e.deviceLabel === "bad") throw new Error("boom");
+      got.push(e.deviceLabel);
+    });
+    opts!.onLogs([
+      { eventName: "DeviceRemoved", args: { certLabel: "alice", deviceLabel: "bad", owner: alice.address } },
+      { eventName: "DeviceRemoved", args: { certLabel: "alice", deviceLabel: "phone", owner: alice.address } },
+    ]);
+    opts!.onError(new Error("filter not found"));
+    assert.deepEqual(got, ["phone"]);
+    assert.match(String(logged.join("\n")), /device event handler failed: Error: boom/);
+    assert.match(String(logged.join("\n")), /DeviceKeeper watch failed: Error: filter not found/);
+  } finally {
+    console.error = orig;
+  }
 });

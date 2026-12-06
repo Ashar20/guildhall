@@ -54,3 +54,29 @@ test("expiry more than 600 s ahead is rejected (apply, control, steer)", async (
   const signature = await alice.signTypedData({ domain: STEER_DOMAIN(CHAIN), types: STEER_TYPES, primaryType: "Steer", message: msg });
   assert.deepEqual(await verifySteer({ message: msg, text: "hi", signature, certName: "a" }, opts()), { ok: false, reason: "expiry too far" });
 });
+
+test("decline: type string, sign and verify", async () => {
+  const { signDecline, verifyDecline } = await import("../src/room.js");
+  const str = `Decline(${ROOM_TYPES.Decline.map((f) => `${f.type} ${f.name}`).join(",")})`;
+  assert.equal(str, "Decline(string room,string certName,uint256 nonce,uint64 expiry)");
+  const m = { room: ROOM, certName: "carol.certified.guildhall.eth", nonce: 9n, expiry: BigInt(NOW + 60) };
+  const d = { message: m, signature: await signDecline(alice, CHAIN, m) };
+  const seen = memoryNonceStore();
+  assert.deepEqual(await verifyDecline(d, { chainId: CHAIN, room: ROOM, seenNonce: seen, now: NOW }), { ok: true, signer: alice.address });
+  assert.deepEqual(await verifyDecline(d, { chainId: CHAIN, room: ROOM, seenNonce: seen, now: NOW }), { ok: false, reason: "replayed" });
+  assert.deepEqual(await verifyDecline(d, { chainId: CHAIN, room: "other.eth", seenNonce: memoryNonceStore(), now: NOW }), { ok: false, reason: "wrong-room" });
+});
+
+test("hello: a fresh personal_sign over helloText verifies; stale, future, other room or other address don't", async () => {
+  const { helloText, verifyHello, HELLO_MAX_AGE_SECONDS } = await import("../src/room.js");
+  const sig = await alice.signMessage({ message: helloText(ROOM, alice.address, NOW) });
+  const h = { address: alice.address, at: NOW, signature: sig };
+  assert.equal(await verifyHello(h, { room: ROOM, now: NOW }), true);
+  assert.equal(HELLO_MAX_AGE_SECONDS, 86_400);
+  assert.equal(await verifyHello(h, { room: ROOM, now: NOW + HELLO_MAX_AGE_SECONDS - 1 }), true);
+  assert.equal(await verifyHello(h, { room: ROOM, now: NOW + HELLO_MAX_AGE_SECONDS + 1 }), false);
+  assert.equal(await verifyHello(h, { room: ROOM, now: NOW - 120 }), false);
+  assert.equal(await verifyHello(h, { room: "other.eth", now: NOW }), false);
+  assert.equal(await verifyHello({ ...h, address: "0x00000000000000000000000000000000000000aa" }, { room: ROOM, now: NOW }), false);
+  assert.equal(await verifyHello({ address: alice.address }, { room: ROOM, now: NOW }), false);
+});

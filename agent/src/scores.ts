@@ -23,13 +23,17 @@ export const isPoints = (n: unknown): n is Points => n === 1 || n === 2 || n ===
  * Real writer: read guild.score from the resolver the cert name points at, setText(score + points)
  * on that same resolver, wait for the receipt. Adds run one at a time so two credits for one cert
  * never read the same old score, and the base is max(read, last value this process wrote): a
- * lagging load-balanced RPC backend returning the previous score cannot drop a credit. Any
+ * lagging load-balanced RPC backend returning the previous score cannot drop a credit (with `memory` from
+ * the room store, not even after a restart). Any
  * failure throws (the server reports score.failed; the on-chain credit stands).
  */
-export function ensScores(deps: { client: PublicClient; wallet: WalletClient }): ScoreWriter {
+/** Where the writer keeps the last score it wrote per cert name. server.ts passes the room store's (persisted). */
+export type ScoreMemory = { get(certName: string): number | undefined; set(certName: string, score: number): void };
+
+export function ensScores(deps: { client: PublicClient; wallet: WalletClient; memory?: ScoreMemory }): ScoreWriter {
   const { client, wallet } = deps;
   let tail: Promise<unknown> = Promise.resolve();
-  const lastWritten = new Map<string, number>();
+  const lastWritten: ScoreMemory = deps.memory ?? new Map<string, number>();
 
   async function addNow(certName: string, points: Points): Promise<number> {
     const name = normalize(certName);

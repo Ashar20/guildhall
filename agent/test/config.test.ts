@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { checkConfig, deviceConfig, UNUSED_SECRETS } from "../src/config.js";
+import { checkConfig, deviceConfig, keyStoreMustBeEncrypted, UNUSED_SECRETS } from "../src/config.js";
 
 const FULL = {
   TACHI_RPC_URL: "https://tachi.test", TACHI_RELAY_KEY: "k", ESCROW_RELAY_ADDRESS: "0x0000000000000000000000000000000000000001",
@@ -64,4 +64,12 @@ test("device steering is configured only by DEVICE_KEEPER_ADDRESS; rpId and orig
     { keeper, rpId: "guildhall.example", origins: ["https://guildhall.example", "https://www.guildhall.example"] },
   );
   assert.throws(() => deviceConfig({ DEVICE_KEEPER_ADDRESS: "0x123" }), /not an address/);
+});
+
+test("the encrypted key store is required only outside ALLOW_FAKE and only with a key file or a passphrase", () => {
+  assert.equal(keyStoreMustBeEncrypted({}, false), false, "no fleet keys: the server starts without a passphrase");
+  assert.equal(keyStoreMustBeEncrypted({}, true), true, "a key file must be encrypted");
+  assert.equal(keyStoreMustBeEncrypted({ AGENT_KEYS_PASSPHRASE: "p" }, false), true);
+  assert.equal(keyStoreMustBeEncrypted({ AGENT_KEYS_PASSPHRASE: "  " }, false), false);
+  assert.equal(keyStoreMustBeEncrypted({ ALLOW_FAKE: "1" }, true), false);
 });

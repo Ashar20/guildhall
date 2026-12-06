@@ -54,7 +54,6 @@ export function Inbox(p: {
   const { data: wallet } = useWalletClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [declined, setDeclined] = useState<string[]>([]);
   const [minted, setMinted] = useState<string[]>([]);
 
   const evaluator = same(me, live.evaluator);
@@ -100,12 +99,18 @@ export function Inbox(p: {
     send({ type: "release", release: m, sig: await signer.signRelease(m) });
   });
 
+  // A signed Decline: the server marks the application declined and every viewer's row goes on apply.declined.
+  const decline = (a: Application) => run(`decline:${a.certName}`, async () => {
+    const m = { room: live.name, certName: a.certName, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) };
+    send({ type: "decline", decline: { message: m, signature: await signer.signDecline(m) } });
+  });
+
   const control = (action: "pause" | "resume") => run(action, async () => {
     const m = { room: live.name, action, nonce: randomNonce(), expiry: expiryIn(MESSAGE_TTL_S) };
     send({ type: "control", control: { message: m, signature: await signer.signControl(m) } });
   });
 
-  const pendingApps = live.applications.filter((a) => a.status === "pending" && !declined.includes(a.certName));
+  const pendingApps = live.applications.filter((a) => a.status === "pending");
   const proven = evaluator && jobId ? uncredited(feed, jobId) : [];
 
   return (
@@ -129,7 +134,7 @@ export function Inbox(p: {
                   <button type="button" className="btn-primary" disabled={!!busy} onClick={() => void approve(a)}>
                     {busy?.startsWith(`approve:${a.certName}`) ? "Approving…" : minted.includes(a.certName) ? "Confirm membership" : "Approve"}
                   </button>{" "}
-                  <button type="button" disabled={!!busy} onClick={() => setDeclined((d) => [...d, a.certName])}>Decline</button>
+                  <button type="button" disabled={!!busy} onClick={() => void decline(a)}>{busy === `decline:${a.certName}` ? "Declining…" : "Decline"}</button>
                 </ChainGuard>
                 </div>
               ) : <small>the client decides (or you, once they hand decisions to you)</small>}
